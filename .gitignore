@@ -1,0 +1,13 @@
+.gradle/
+.kotlin/
+.idea/
+**/build/
+local.properties
+.env*
+*.jks
+*.keystore
+*.apk
+*.iml
+
+.native-build/
+app/src/main/jniLibs/

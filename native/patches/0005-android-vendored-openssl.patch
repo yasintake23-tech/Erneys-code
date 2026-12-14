@@ -1,0 +1,13 @@
+--- a/codex-rs/core/Cargo.toml
++++ b/codex-rs/core/Cargo.toml
+@@ -126,6 +126,10 @@
+ core-foundation = "0.9"
+ keyring = { workspace = true, features = ["apple-native"] }
+ 
++# Bionic has no public Android NDK OpenSSL ABI.
++[target.'cfg(target_os = "android")'.dependencies]
++openssl-sys = { workspace = true, features = ["vendored"] }
++
+ # Build OpenSSL from source for musl builds.
+ [target.x86_64-unknown-linux-musl.dependencies]
+ openssl-sys = { workspace = true, features = ["vendored"] }

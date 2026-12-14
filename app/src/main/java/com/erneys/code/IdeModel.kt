@@ -1,0 +1,534 @@
+package com.erneys.code
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.room.Room
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.*
+import java.io.File
+import java.time.LocalDate
+
+enum class Page { HOME, PROJECTS, FILES, EDITOR, CHAT, AGENT, GIT, ACTIONS, SETTINGS, USAGE }
+data class Tab(val path: String, val original: String, val text: String)
+@Serializable
+data class ConversationArchive(val conversation: Conversation, val messages: List<Message>)
+
+class IdeModel(private val app: Application) : AndroidViewModel(app) {
+    private val db = Room.databaseBuilder(app, IdeDatabase::class.java, "erneys.db").build()
+    val dao = db.dao()
+    val prefs = Preferences(app)
+    val vault by lazy { Vault(app) }
+    private val profiles by lazy { Profiles(prefs, vault) }
+    val workspace = Workspace(File(app.filesDir, "projects"), File(app.noBackupFilesDir, "workspace"))
+    val github = GitHub()
+    private val inference = Inference()
+    val page = MutableStateFlow(Page.HOME)
+    val project = MutableStateFlow("")
+    val projects = MutableStateFlow(emptyList<String>())
+    val files = MutableStateFlow(emptyList<Pair<String, Boolean>>())
+    val folder = MutableStateFlow("")
+    val tabs = MutableStateFlow(emptyList<Tab>())
+    val currentTab = MutableStateFlow("")
+    val active = MutableStateFlow<Conversation?>(null)
+    val conversations = dao.conversations().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val messages = active.flatMapLatest { if (it == null) flowOf(emptyList()) else dao.messages(it.id) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val usage = dao.allUsage().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val allProfiles = MutableStateFlow(emptyList<ProviderProfile>())
+    val selected = MutableStateFlow<ProviderProfile?>(null)
+    val working = MutableStateFlow(false)
+    val reading = MutableStateFlow(false)
+    val status = MutableStateFlow("")
+    val response = MutableStateFlow("")
+    val agentText = MutableStateFlow("")
+    val reasoning = MutableStateFlow("")
+    val toolHistory = MutableStateFlow(emptyList<String>())
+    val changes = MutableStateFlow(emptyList<Change>())
+    val checkpointList = MutableStateFlow(emptyList<Checkpoint>())
+    val session = MutableStateFlow("")
+    val textOutput = MutableStateFlow("")
+    val rows = MutableStateFlow(emptyList<JsonObject>())
+    val downloaded = MutableStateFlow<File?>(null)
+    private var task: Job? = null
+    private var workspaceTask: Job? = null
+    private val draftTasks = mutableMapOf<String, Job>()
+    private var runtime: CodexRuntime? = null
+    private var sessionCost = 0.0
+    private var rememberedProfile = ""
+    private var activeAgentThread = ""
+    private var activeAgentTurn = ""
+
+    init {
+        operation {
+            projects.value = workspace.names()
+            allProfiles.value = profiles.list()
+            val last = prefs.get("active-profile")
+            selected.value = allProfiles.value.firstOrNull { it.id == last } ?: allProfiles.value.firstOrNull()
+            val previous = prefs.get("active-project")
+            if (previous in projects.value) openProjectInternal(previous, false)
+        }
+    }
+
+    fun notice(message: String) { status.value = message }
+    private fun failure(error: Throwable): String = when (error) {
+        is ProviderFailure, is RpcFailure, is IllegalArgumentException, is IllegalStateException -> error.message.orEmpty().take(240)
+        is java.net.SocketTimeoutException -> "Request timed out"
+        is java.net.UnknownHostException -> "Could not resolve the service host"
+        is java.io.IOException -> "File or network operation failed"
+        else -> "Operation failed (${error.javaClass.simpleName})"
+    }
+
+    fun operation(block: suspend () -> Unit) {
+        if (workspaceTask?.isActive == true) { notice("An operation is already running"); return }
+        workspaceTask = viewModelScope.launch(Dispatchers.IO) {
+            reading.value = true
+            try { block() } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) { notice(failure(error)) }
+            finally { reading.value = false }
+        }
+    }
+    fun cancelOperation() { workspaceTask?.cancel() }
+
+    private suspend fun openProjectInternal(name: String, navigate: Boolean = true) {
+        if (name != project.value) {
+            check(!working.value) { "Stop the current task before switching projects" }
+            tabs.value = emptyList()
+            currentTab.value = ""
+            changes.value = emptyList()
+            session.value = ""
+            active.value = null
+        }
+        require(workspace.root(name).isDirectory)
+        project.value = name
+        prefs.save("active-project", name)
+        showFolder("")
+        if (navigate) page.value = Page.FILES
+    }
+    fun openProject(name: String) = operation { openProjectInternal(name) }
+    fun createProject(name: String) = operation {
+        workspace.create(name); projects.value = workspace.names(); openProjectInternal(name)
+    }
+    fun clone(name: String, repo: String) = operation {
+        val target = workspace.root(name)
+        require(!target.exists()) { "Project already exists" }
+        try { LocalGit.clone(repo, target, vault.get("github"), currentCoroutineContext()) }
+        catch (error: Exception) { target.deleteRecursively(); throw error }
+        projects.value = workspace.names()
+        openProjectInternal(name)
+    }
+    fun importProject(name: String, uri: android.net.Uri) = operation {
+        val input = app.contentResolver.openInputStream(uri) ?: error("Document is unavailable")
+        input.use { workspace.importZip(name, it) }
+        projects.value = workspace.names()
+        openProjectInternal(name)
+    }
+    fun exportProject(uri: android.net.Uri) = operation {
+        val output = app.contentResolver.openOutputStream(uri) ?: error("Destination is unavailable")
+        output.use { workspace.exportZip(project.value, it) }
+        notice("Project exported")
+    }
+    private fun showFolder(path: String) {
+        val children = workspace.children(project.value, path)
+        folder.value = path
+        files.value = children.map { (if (path.isBlank()) it.name else "$path/${it.name}") to it.isDirectory }
+    }
+    fun browse(path: String) = operation { showFolder(path) }
+    fun find(query: String, content: Boolean) = operation {
+        files.value = workspace.search(project.value, query, content).map { it to false }
+    }
+    fun createPath(path: String, directory: Boolean) = operation {
+        if (directory) workspace.mkdir(project.value, path) else workspace.write(project.value, path, null, "")
+        showFolder(folder.value)
+    }
+    fun remove(path: String) = operation {
+        require(tabs.value.none { (it.path == path || it.path.startsWith("$path/")) && it.original != it.text }) {
+            "Save or close outstanding edits first"
+        }
+        workspace.remove(project.value, path)
+        tabs.update { items -> items.filterNot { it.path == path || it.path.startsWith("$path/") } }
+        showFolder(folder.value)
+    }
+    fun move(from: String, to: String, copy: Boolean) = operation {
+        require(copy || tabs.value.none { it.path == from || it.path.startsWith("$from/") }) { "Close open files before moving them" }
+        workspace.move(project.value, from, to, copy); showFolder(folder.value)
+    }
+
+    fun openFile(path: String) = operation {
+        if (tabs.value.none { it.path == path }) {
+            val original = workspace.read(project.value, path)
+            val draft = workspace.loadDraft(project.value, path)
+            if (draft != null && draft.before != original) notice("A saved draft conflicts with the file. The file was opened without replacing it.")
+            val text = draft?.takeIf { it.before == original }?.after ?: original
+            tabs.update { it + Tab(path, original, text) }
+        }
+        currentTab.value = path
+        page.value = Page.EDITOR
+    }
+
+    fun edit(path: String, text: String) {
+        val item = tabs.value.firstOrNull { it.path == path } ?: return
+        if (item.text == text) return
+        tabs.update { list -> list.map { if (it.path == path) it.copy(text = text) else it } }
+        val name = project.value
+        val key = "$name/$path"
+        draftTasks.remove(key)?.cancel()
+        draftTasks[key] = viewModelScope.launch {
+            delay(300)
+            withContext(Dispatchers.IO) { workspace.saveDraft(name, Change(path, item.original, text)) }
+        }
+    }
+    fun saveTab(path: String) {
+        val name = project.value
+        val pendingDraft = draftTasks.remove("$name/$path")
+        pendingDraft?.cancel()
+        operation {
+            pendingDraft?.join()
+            val tab = tabs.value.firstOrNull { it.path == path } ?: return@operation
+            workspace.write(name, path, tab.original, tab.text)
+            tabs.update { tabs -> tabs.map { if (it.path == path) it.copy(original = tab.text) else it } }
+            workspace.clearDraft(name, path)
+            notice("Saved $path")
+        }
+    }
+    fun closeTab(path: String) {
+        tabs.update { list -> list.filterNot { it.path == path } }
+        if (currentTab.value == path) currentTab.value = tabs.value.lastOrNull()?.path.orEmpty()
+    }
+
+    fun saveProfile(profile: ProviderProfile, key: String?, headers: Map<String, String>?) = operation {
+        profiles.save(profile, key, headers)
+        allProfiles.value = profiles.list()
+        selected.value = profile
+        prefs.save("active-profile", profile.id)
+        notice("Provider profile saved")
+    }
+    fun selectProfile(profile: ProviderProfile) = operation {
+        selected.value = profile
+        prefs.save("active-profile", profile.id)
+        notice("Provider selected. Review the destination before sharing existing context.")
+    }
+    fun deleteProfile(profile: ProviderProfile) = operation {
+        check(!working.value) { "Stop the current task before removing credentials" }
+        profiles.delete(profile)
+        allProfiles.value = profiles.list()
+        if (selected.value?.id == profile.id) {
+            selected.value = allProfiles.value.firstOrNull()
+            prefs.save("active-profile", selected.value?.id.orEmpty())
+        }
+    }
+    fun testProvider(profile: ProviderProfile) = operation {
+        val secret = profiles.secret(profile)
+        var received = false
+        inference.stream(profile.settings.copy(maxTokens = minOf(64, profile.settings.maxTokens)), secret.key,
+            listOf(Turn("user", "Reply with OK.")), stream = false, headers = secret.headers).collect {
+            if (it is InferenceEvent.Text && it.value.isNotBlank()) received = true
+        }
+        check(received) { "The provider returned no text" }
+        notice("Provider returned a real text response")
+    }
+    fun models(profile: ProviderProfile) = operation {
+        val secret = profiles.secret(profile)
+        textOutput.value = inference.discover(profile.settings, secret.key, secret.headers).take(500).joinToString("\n")
+        if (textOutput.value.isBlank()) notice("No models were returned")
+    }
+
+    fun conversation(title: String = "New conversation") = operation {
+        check(!working.value)
+        val thread = Conversation(title = title.ifBlank { "New conversation" }, project = project.value.ifEmpty { null })
+        dao.save(thread)
+        active.value = thread
+        page.value = Page.CHAT
+    }
+
+    fun editConversation(item: Conversation) = operation {
+        dao.save(item)
+        if (active.value?.id == item.id) active.value = item
+    }
+    fun deleteConversation(item: Conversation) = operation {
+        check(!working.value); dao.remove(item)
+        if (active.value?.id == item.id) active.value = null
+    }
+    fun exportConversation(thread: Conversation, uri: android.net.Uri, markdown: Boolean) = operation {
+        val archive = ConversationArchive(thread, dao.messages(thread.id).first())
+        val output = if (markdown) "# ${thread.title}\n\n" + archive.messages.joinToString("\n\n") { "## ${it.role}\n\n${it.body}" }
+        else json.encodeToString(archive)
+        app.contentResolver.openOutputStream(uri)?.use { it.write(output.toByteArray()) } ?: error("Destination unavailable")
+        notice("Conversation exported")
+    }
+    fun importConversation(uri: android.net.Uri) = operation {
+        val raw = app.contentResolver.openInputStream(uri)?.use { it.readNBytes(8_000_001) } ?: error("Document unavailable")
+        require(raw.size <= 8_000_000) { "Conversation file exceeds 8 MB" }
+        val archive = json.decodeFromString<ConversationArchive>(raw.decodeToString())
+        require(archive.messages.all { it.role in setOf("user", "assistant") } && archive.conversation.title.length <= 200)
+        val new = archive.conversation.copy(id = id(), project = project.value.ifBlank { null })
+        dao.importConversation(new, archive.messages)
+        active.value = new
+    }
+
+    private fun runTask(block: suspend () -> Unit) {
+        if (task?.isActive == true) return
+        task = viewModelScope.launch(Dispatchers.IO) {
+            working.value = true
+            try { block() }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) { notice(failure(error)) }
+            finally { working.value = false; response.value = ""; activeAgentTurn = "" }
+        }
+    }
+    private fun startOfDay() = LocalDate.now().atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+    fun send(prompt: String, replaceFrom: Long? = null, existingUser: Boolean = false) = runTask {
+        val profile = selected.value ?: error("Select a provider profile")
+        val settings = profile.settings
+        val secret = profiles.secret(profile)
+        val thread = active.value ?: Conversation(title = prompt.take(70), project = project.value.ifBlank { null }).also {
+            dao.save(it)
+            active.value = it
+        }
+        require(prompt.isNotBlank() && roughTokens(prompt) <= settings.context / 2) { "Message exceeds the configured context budget" }
+        val history = dao.tail(thread.id).asReversed().filter { replaceFrom == null || it.sequence < replaceFrom }
+        val context = mutableListOf(Turn("user", prompt))
+        var remaining = settings.context - roughTokens(prompt) - minOf(settings.maxTokens, settings.context / 3)
+        val preceding = if (existingUser && history.lastOrNull()?.role == "user") history.dropLast(1) else history
+        for (message in preceding.asReversed()) {
+            remaining -= roughTokens(message.body) + 8
+            if (remaining < 0) break
+            context.add(0, Turn(message.role, message.body))
+        }
+        while (context.first().role == "assistant") context.removeAt(0)
+        val predictedInput = context.sumOf { roughTokens(it.text) + 8 }
+        enforceBudget(settings, predictedInput, sessionCost, dao.spend(startOfDay()))
+        if (replaceFrom != null) dao.truncate(thread.id, replaceFrom)
+        if (!existingUser) dao.append(Message(thread.id, "user", prompt))
+        val accumulator = StringBuilder()
+        var counts = Tokens()
+        val assistant = Message(thread.id, "assistant", "")
+        var saved = 0L
+        var lastSave = 0L
+        try {
+            inference.stream(settings, secret.key, context, headers = secret.headers).collect { event ->
+                when (event) {
+                    is InferenceEvent.Text -> {
+                        accumulator.append(event.value)
+                        val now = System.currentTimeMillis()
+                        if (now - lastSave > 180) {
+                            val body = accumulator.toString()
+                            if (saved == 0L) saved = dao.append(assistant.copy(body = body))
+                            else dao.update(assistant.copy(sequence = saved, body = body))
+                            response.value = body
+                            lastSave = now
+                        }
+                    }
+                    is InferenceEvent.Count -> counts = counts.merge(event.value)
+                }
+            }
+            check(accumulator.isNotEmpty()) { "The provider returned no text" }
+        } finally {
+            withContext(NonCancellable) {
+                val returned = accumulator.toString()
+                if (returned.isNotEmpty()) {
+                    if (saved == 0L) dao.append(assistant.copy(body = returned))
+                    else dao.update(assistant.copy(sequence = saved, body = returned))
+                }
+                val input = counts.input ?: predictedInput
+                val output = counts.output ?: roughTokens(returned)
+                val cost = estimate(settings, input, output)
+                sessionCost += cost ?: 0.0
+                dao.record(Usage(thread.id, settings.provider.name, settings.model, input, output, counts.cached ?: 0, cost))
+            }
+        }
+    }
+
+    fun saveGithub(token: String) = operation {
+        require(token.isNotBlank())
+        val account = github.get("user", token).jsonObject.str("login")
+        check(account.isNotBlank()) { "GitHub account could not be identified" }
+        vault.put("github", token)
+        notice("Connected as $account")
+    }
+    fun disconnectGithub() = operation { vault.remove("github"); notice("GitHub credential removed") }
+    fun ghList(path: String, field: String? = null, page: Int = 1, query: Map<String, String> = emptyMap()) = operation {
+        val result = github.get(path, vault.get("github"), page, query)
+        rows.value = (if (field == null) result as? JsonArray ?: JsonArray(emptyList()) else result.jsonObject.arr(field))
+            .mapNotNull { it as? JsonObject }
+    }
+    fun ghWrite(path: String, payload: JsonObject) = operation {
+        val result = github.post(path, vault.get("github"), payload)
+        notice((result as? JsonObject)?.str("html_url")?.ifBlank { "GitHub accepted the request" } ?: "GitHub accepted the request")
+    }
+    fun jobLog(repo: String, job: Long) = operation {
+        val log = github.jobLog(repo, job, vault.get("github"))
+        textOutput.value = log.replace(Regex("(?i)(github_pat_|gh[pousr]_|sk-(?:ant-)?|ABS)[A-Za-z0-9_+/=-]{12,}"), "[redacted]")
+    }
+    fun download(repo: String, artifact: Long) = operation {
+        downloaded.value = github.extractApk(repo, artifact, vault.get("github"), File(app.cacheDir, "apks"))
+        notice("APK downloaded")
+    }
+    fun git(action: String, value: String = "", name: String = "", email: String = "") = operation {
+        val git = LocalGit(workspace.root(project.value))
+        textOutput.value = when (action) {
+            "status" -> git.status().joinToString("\n").ifBlank { "Working tree clean" }
+            "branches" -> git.branches().joinToString("\n")
+            "log" -> git.log().joinToString("\n")
+            "diff", "staged" -> git.diff(value, action == "staged").ifBlank { "No changes" }
+            "stage" -> { workspace.resolve(project.value, value); require(value.isNotBlank()); git.stage(value); "Staged $value" }
+            "unstage" -> { workspace.resolve(project.value, value); require(value.isNotBlank()); git.unstage(value); "Unstaged $value" }
+            "checkout", "branch" -> { require(tabs.value.none { it.original != it.text }); git.branch(value, action == "branch"); tabs.value = emptyList(); showFolder(""); "Switched to $value" }
+            "fetch" -> { git.fetch(vault.get("github"), currentCoroutineContext()); "Fetched origin" }
+            "pull" -> { require(tabs.value.none { it.original != it.text }); git.pull(vault.get("github"), currentCoroutineContext()).also { tabs.value = emptyList(); showFolder("") } }
+            "commit" -> git.commit(value, name, email)
+            "push" -> git.push(vault.get("github"), currentCoroutineContext())
+            else -> error("Unsupported Git operation")
+        }
+    }
+
+    fun agent(prompt: String, mode: AgentMode, resume: String? = null) = runTask {
+        val profile = selected.value ?: error("Select a Responses API provider")
+        val settings = profile.settings
+        val name = project.value.ifBlank { error("Open a workspace first") }
+        require(prompt.isNotBlank() && roughTokens(prompt) <= settings.context / 3)
+        check(changes.value.isEmpty()) { "Review outstanding changes before starting another turn" }
+        val secret = profiles.secret(profile)
+        val toolHost = WorkspaceTools(workspace, name, listOf(secret.key, vault.get("github")) + secret.headers.values)
+        toolHost.mode = mode
+        // Reserve for all brokered steps up front because a Codex turn may make multiple inference calls.
+        val ceiling = settings.copy(maxTokens = Math.multiplyExact(settings.maxTokens, 13))
+        enforceBudget(ceiling, settings.context.toLong() * 13, sessionCost, dao.spend(startOfDay()))
+        runtime?.close()
+        val native = CodexRuntime.start(app, viewModelScope, profile, secret) { method, params ->
+            withContext(Dispatchers.IO) {
+                try { toolHost.handle(method, params) }
+                finally {
+                    if (toolHost.steps > 12) launch { interruptAgent() }
+                }
+            }
+        }
+        runtime = native
+        agentText.value = ""
+        reasoning.value = ""
+        toolHistory.value = emptyList()
+        var counts = Tokens()
+        val finished = CompletableDeferred<Unit>()
+        val collector = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+            native.rpc.notifications.collect { event ->
+                val data = event.params
+                when (event.method) {
+                    "turn/started" -> activeAgentTurn = data.child("turn").str("id")
+                    "item/agentMessage/delta" -> agentText.update { (it + data.str("delta")).takeLast(240_000) }
+                    "item/reasoning/summaryTextDelta" -> reasoning.update { (it + data.str("delta")).takeLast(24_000) }
+                    "item/completed" -> {
+                        val item = data.child("item")
+                        if (item.str("type") == "dynamicToolCall") toolHistory.update {
+                            it + "${item.str("tool")} · ${item.str("status")}"
+                        }
+                    }
+                    "thread/tokenUsage/updated" -> {
+                        val usage = data.child("tokenUsage").child("last")
+                        fun token(field: String) = (usage[field] as? JsonPrimitive)?.longOrNull ?: 0
+                        counts = Tokens((counts.input ?: 0) + token("inputTokens"),
+                            (counts.output ?: 0) + token("outputTokens"), (counts.cached ?: 0) + token("cachedInputTokens"))
+                    }
+                    "turn/completed" -> {
+                        val turn = data.child("turn")
+                        if (turn.str("status") == "failed") finished.completeExceptionally(ProviderFailure(
+                            redact(turn.child("error").str("message"), listOf(secret.key, vault.get("github")) + secret.headers.values)
+                                .ifBlank { "Codex turn failed" }.take(220)
+                        )) else finished.complete(Unit)
+                    }
+                }
+            }
+        }
+        try {
+            withTimeout(settings.timeout.toLong() * 1000 * 3) {
+                native.rpc.initialize()
+                val existing = resume ?: session.value.takeIf { rememberedProfile == profile.id && it.isNotBlank() }
+                val thread = native.thread(existing, settings, toolHost.schema())
+                val threadId = thread.str("id")
+                check(threadId.isNotBlank()) { "Codex did not return a session ID" }
+                session.value = threadId
+                rememberedProfile = profile.id
+                activeAgentThread = threadId
+                prefs.save("session-${profile.id}-$name", threadId)
+                fun scopedPrompt(): String {
+                    val allowed = when (mode) {
+                        AgentMode.ASK -> "Answer using the read-only project tools as needed."
+                        AgentMode.PLAN -> "Inspect the project and write an implementation plan. Do not propose changes."
+                        AgentMode.AGENT -> "Use list_files, read_file, search_code, git_status and git_diff. Queue changes using propose_file for user approval."
+                        AgentMode.REVIEW -> "Review the current Git changes. Report findings with file references. Do not propose changes."
+                    }
+                    val memory = redact(workspace.memory(name).take(2000), listOf(secret.key, vault.get("github")) + secret.headers.values)
+                    return "$allowed\nProject notes:\n$memory\n\nUser request:\n$prompt"
+                }
+                val turn = native.rpc.call("turn/start", buildJsonObject {
+                    put("threadId", threadId)
+                    putJsonArray("input") { addJsonObject { put("type", "text"); put("text", scopedPrompt()) } }
+                })
+                activeAgentTurn = turn.child("turn").str("id")
+                finished.await()
+            }
+        } finally {
+            collector.cancel()
+            changes.value = synchronized(toolHost) { toolHost.proposals.values.toList() }
+            withContext(NonCancellable) {
+                val input = counts.input ?: 0
+                val output = counts.output ?: 0
+                if (input + output > 0) {
+                    val cost = estimate(settings, input, output)
+                    sessionCost += cost ?: 0.0
+                    dao.record(Usage(session.value, settings.provider.name, settings.model, input, output, counts.cached ?: 0, cost))
+                }
+            }
+            native.close()
+            if (runtime === native) runtime = null
+        }
+    }
+
+    fun resumeAgent(prompt: String, mode: AgentMode) {
+        viewModelScope.launch {
+            val provider = selected.value ?: return@launch
+            val existing = prefs.get("session-${provider.id}-${project.value}")
+            if (existing.isBlank()) notice("No saved Codex session for this project and provider") else agent(prompt, mode, existing)
+        }
+    }
+    private suspend fun interruptAgent() {
+        val native = runtime ?: return
+        val turn = activeAgentTurn.ifBlank { return }
+        withTimeoutOrNull(2_500) {
+            runCatching { native.rpc.call("turn/interrupt", buildJsonObject {
+                put("threadId", activeAgentThread); put("turnId", turn)
+            }) }
+        }
+    }
+    fun stop() { viewModelScope.launch { interruptAgent(); task?.cancel() } }
+    fun applyChanges(items: List<Change>) = operation {
+        require(items.none { change -> tabs.value.any { it.path == change.path && it.original != it.text } }) {
+            "Save local edits before applying overlapping changes"
+        }
+        workspace.apply(project.value, items)
+        tabs.update { list -> list.filterNot { tab -> items.any { it.path == tab.path } } }
+        changes.update { it - items.toSet() }
+        notice("Changes applied with a checkpoint")
+    }
+    fun reject(items: List<Change>) { changes.update { it - items.toSet() } }
+    fun checkpoints() = operation { checkpointList.value = workspace.checkpoints(project.value) }
+    fun restore(checkpoint: Checkpoint) = operation {
+        require(checkpoint.changes.none { change -> tabs.value.any { it.path == change.path && it.original != it.text } })
+        workspace.restore(project.value, checkpoint)
+        tabs.update { list -> list.filterNot { tab -> checkpoint.changes.any { it.path == tab.path } } }
+        notice("Checkpoint restored")
+    }
+    fun memory(value: String?) = operation {
+        if (value == null) textOutput.value = workspace.memory(project.value)
+        else { workspace.saveMemory(project.value, value); notice("Project memory saved") }
+    }
+}
+
+private fun redact(text: String, secrets: List<String>): String {
+    var result = text
+    secrets.filter { it.length >= 4 }.forEach { result = result.replace(it, "[redacted]") }
+    return result.replace(Regex("(?i)(github_pat_|gh[pousr]_|sk-(?:ant-)?|ABS)[A-Za-z0-9_+/=-]{12,}"), "[redacted]")
+}

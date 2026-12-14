@@ -1,0 +1,38 @@
+--- a/codex-rs/codex-api/src/endpoint/responses.rs
++++ b/codex-rs/codex-api/src/endpoint/responses.rs
+@@ -81,6 +81,22 @@
+ 
+         let mut body = serde_json::to_value(&request)
+             .map_err(|e| ApiError::Stream(format!("failed to encode responses request: {e}")))?;
++        #[cfg(target_os = "android")]
++        {
++            use std::sync::atomic::{AtomicUsize, Ordering};
++            static REQUESTS: AtomicUsize = AtomicUsize::new(0);
++            if REQUESTS.fetch_add(1, Ordering::Relaxed) >= 13 {
++                return Err(ApiError::Stream("Android turn request budget reached".to_owned()));
++            }
++            let max_output_tokens = std::env::var("ERNEYS_MAX_OUTPUT_TOKENS")
++                .ok()
++                .and_then(|value| value.parse::<u64>().ok())
++                .filter(|value| (1..=65_536).contains(value))
++                .unwrap_or(2048);
++            body["max_output_tokens"] = serde_json::Value::from(max_output_tokens);
++            body["store"] = serde_json::Value::Bool(false);
++            body["parallel_tool_calls"] = serde_json::Value::Bool(false);
++        }
+         if request.store && self.session.provider().is_azure_responses_endpoint() {
+             attach_item_ids(&mut body, &request.input);
+         }
+--- a/codex-rs/codex-client/src/custom_ca.rs
++++ b/codex-rs/codex-client/src/custom_ca.rs
+@@ -271,6 +271,10 @@
+     env_source: &dyn EnvSource,
+     mut builder: reqwest::ClientBuilder,
+ ) -> Result<reqwest::Client, BuildCustomCaTransportError> {
++    #[cfg(target_os = "android")]
++    {
++        builder = builder.no_proxy().redirect(reqwest::redirect::Policy::none());
++    }
+     if let Some(bundle) = env_source.configured_ca_bundle() {
+         let certificates = bundle.load_certificates()?;
+ 

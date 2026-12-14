@@ -1,0 +1,23 @@
+--- a/codex-rs/core/src/tools/spec.rs
++++ b/codex-rs/core/src/tools/spec.rs
+@@ -2537,6 +2537,20 @@
+     use crate::tools::handlers::multi_agents::WaitAgentHandler;
+     use std::sync::Arc;
+ 
++    // The Android host brokers workspace tools over the App Server protocol.
++    // Desktop shell, filesystem, MCP, and network tools must never be registered.
++    #[cfg(target_os = "android")]
++    {
++        let mut android_builder = ToolRegistryBuilder::new();
++        for tool in dynamic_tools {
++            if let Ok(converted) = dynamic_tool_to_openai_tool(tool) {
++                android_builder.push_spec(ToolSpec::Function(converted));
++                android_builder.register_handler(tool.name.clone(), Arc::new(DynamicToolHandler));
++            }
++        }
++        return android_builder;
++    }
++
+     let mut builder = ToolRegistryBuilder::new();
+ 
+     let shell_handler = Arc::new(ShellHandler);

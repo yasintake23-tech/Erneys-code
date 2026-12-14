@@ -1,0 +1,132 @@
+name: ERNEYS CODE Android
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  android-checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/wrapper-validation@v4
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - run: ./gradlew --stacktrace testDebugUnitTest lintDebug
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-test-and-lint-reports
+          path: |
+            app/build/reports/tests/
+            app/build/reports/lint-results-debug.*
+            app/build/test-results/
+
+  native-android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-linux-android
+            abi: arm64-v8a
+          - target: x86_64-linux-android
+            abi: x86_64
+    env:
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager 'ndk;28.2.13676358'
+      - run: rustup toolchain install 1.98.0 --profile minimal --target ${{ matrix.target }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .native-build/target
+          key: codex-android-${{ matrix.abi }}-${{ hashFiles('native/codex-revision', 'native/codex-source.sha256', 'native/patches/*.patch', 'native/build.sh') }}
+      - name: Build pinned Codex Core and App Server
+        shell: bash
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          ./native/build.sh "${{ matrix.target }}" 2>&1 | tee "native-${{ matrix.abi }}.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: codex-native-log-${{ matrix.abi }}
+          path: native-${{ matrix.abi }}.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codex-native-${{ matrix.abi }}
+          path: app/src/main/jniLibs/${{ matrix.abi }}/libcodex_app_server.so
+          if-no-files-found: error
+
+  apk:
+    needs: [android-checks, native-android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - uses: actions/download-artifact@v4
+        with:
+          name: codex-native-arm64-v8a
+          path: app/src/main/jniLibs/arm64-v8a
+      - uses: actions/download-artifact@v4
+        with:
+          name: codex-native-x86_64
+          path: app/src/main/jniLibs/x86_64
+      - run: ./gradlew --stacktrace assembleDebug
+      - name: Verify and name APK
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/ERNEYS-CODE-V1.0.apk
+          test -s dist/ERNEYS-CODE-V1.0.apk
+          for abi in arm64-v8a x86_64; do
+            unzip -p dist/ERNEYS-CODE-V1.0.apk "lib/$abi/libcodex_app_server.so" > "/tmp/codex-$abi"
+            readelf -h "/tmp/codex-$abi"
+            readelf -l "/tmp/codex-$abi" | grep -F '/system/bin/linker64'
+          done
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs dist/ERNEYS-CODE-V1.0.apk
+      - name: Enable KVM for the emulator
+        run: |
+          test -c /dev/kvm
+          sudo chmod a+rw /dev/kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          script: ./gradlew --stacktrace connectedDebugAndroidTest
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-emulator-reports
+          path: |
+            app/build/reports/androidTests/
+            app/build/outputs/androidTest-results/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ERNEYS-CODE-V1.0-APK
+          path: dist/ERNEYS-CODE-V1.0.apk
+          if-no-files-found: error

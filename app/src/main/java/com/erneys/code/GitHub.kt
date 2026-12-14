@@ -1,0 +1,184 @@
+package com.erneys.code
+
+import kotlinx.coroutines.ensureActive
+import okhttp3.*
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.RequestBody.Companion.toRequestBody
+import kotlinx.serialization.json.*
+import org.eclipse.jgit.api.Git
+import org.eclipse.jgit.diff.DiffFormatter
+import org.eclipse.jgit.lib.ProgressMonitor
+import org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.zip.ZipInputStream
+import kotlin.coroutines.CoroutineContext
+
+class GitHub(private val http: OkHttpClient = safeHttp(), private val api: HttpUrl = "https://api.github.com/".toHttpUrl()) {
+    private fun target(path: String) = api.newBuilder().addPathSegments(path.trimStart('/'))
+    private fun request(url: HttpUrl, token: String, method: String, body: JsonObject?): Request =
+        Request.Builder().url(url).header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28").apply {
+                if (token.isNotBlank()) header("Authorization", "Bearer $token")
+                method(method, body?.toString()?.toRequestBody(media) ?: if (method == "POST") "{}".toRequestBody(media) else null)
+            }.build()
+
+    fun get(path: String, token: String, page: Int? = null, query: Map<String, String> = emptyMap()): JsonElement {
+        val url = target(path)
+        if (page != null) url.addQueryParameter("page", page.toString()).addQueryParameter("per_page", "30")
+        query.forEach { (name, value) -> url.addQueryParameter(name, value) }
+        return http.newCall(request(url.build(), token, "GET", null)).execute().use {
+            checkResponse(it)
+            json.parseToJsonElement(it.body!!.string())
+        }
+    }
+
+    fun post(path: String, token: String, body: JsonObject = buildJsonObject {}): JsonElement? =
+        http.newCall(request(target(path).build(), token, "POST", body)).execute().use {
+            checkResponse(it)
+            it.body?.string()?.takeIf(String::isNotBlank)?.let(json::parseToJsonElement)
+        }
+
+    fun repo(value: String): String {
+        val name = value.trim().removePrefix("https://github.com/").removeSuffix(".git").trimEnd('/')
+        require(name.matches(Regex("[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")) &&
+            name.substringAfter('/') !in setOf(".", "..")) { "Use a GitHub owner/repository name" }
+        return name
+    }
+
+    fun archive(path: String, token: String): Response {
+        val first = http.newCall(request(target(path).build(), token, "GET", null)).execute()
+        val url = first.use {
+            require(it.code in setOf(301, 302, 303, 307, 308)) { "GitHub download unavailable (HTTP ${it.code})" }
+            it.header("Location")?.toHttpUrl() ?: error("GitHub returned no download location")
+        }
+        require(url.isHttps && url.username.isEmpty() && url.password.isEmpty() &&
+            (url.host == "codeload.github.com" || url.host.endsWith(".githubusercontent.com") ||
+                url.host.endsWith(".blob.core.windows.net") || url.host.endsWith(".actions.githubusercontent.com"))) {
+            "Unexpected GitHub download host"
+        }
+        return http.newCall(Request.Builder().url(url).build()).execute().also {
+            if (!it.isSuccessful) it.use(::checkResponse)
+        }
+    }
+
+    fun jobLog(repo: String, job: Long, token: String): String = archive("repos/${repo(repo)}/actions/jobs/$job/logs", token)
+        .use { it.body!!.source().let { source -> source.request(96_000); source.buffer.readUtf8(minOf(source.buffer.size, 96_000)) } }
+
+    fun extractApk(repo: String, artifact: Long, token: String, dir: File): File {
+        dir.mkdirs()
+        val target = File.createTempFile("erneys-artifact-", ".apk", dir)
+        try {
+            archive("repos/${repo(repo)}/actions/artifacts/$artifact/zip", token).use { response ->
+                ZipInputStream(response.body!!.byteStream()).use { zip ->
+                    repeat(500) {
+                        val item = zip.nextEntry ?: error("The artifact has no APK")
+                        if (!item.isDirectory && item.name.endsWith(".apk", true)) {
+                            target.outputStream().use { output ->
+                                val buffer = ByteArray(32768)
+                                var total = 0L
+                                while (true) {
+                                    val n = zip.read(buffer)
+                                    if (n == -1) break
+                                    total += n
+                                    check(total <= 512L * 1024 * 1024) { "APK exceeds 512 MB" }
+                                    output.write(buffer, 0, n)
+                                }
+                            }
+                            check(target.length() > 0) { "Empty APK" }
+                            return target
+                        }
+                        require(item.size in 0..4_000_000) { "Unexpected archive entry size" }
+                    }
+                    error("Too many artifact entries")
+                }
+            }
+        } catch (failure: Exception) {
+            target.delete()
+            throw failure
+        }
+    }
+}
+
+class LocalGit(private val root: File) {
+    private fun open() = Git.open(root)
+    fun branches() = open().use { git -> git.branchList().call().map { it.name.removePrefix("refs/heads/") } }
+    fun status() = open().use { git ->
+        val status = git.status().call()
+        listOf("Untracked" to status.untracked, "Modified" to status.modified, "Staged" to status.added + status.changed,
+            "Missing" to status.missing, "Removed" to status.removed, "Conflicts" to status.conflicting)
+            .flatMap { (kind, paths) -> paths.sorted().map { "$kind  $it" } }.take(500)
+    }
+    fun log() = open().use { git -> git.log().setMaxCount(50).call().map { "${it.name.take(8)}  ${it.shortMessage}" } }
+    fun diff(path: String, staged: Boolean): String = open().use { git ->
+        val output = BoundedDiff()
+        DiffFormatter(output).use { formatter ->
+            formatter.setRepository(git.repository)
+            val cmd = git.diff().setCached(staged)
+            if (path.isNotBlank()) cmd.setPathFilter(org.eclipse.jgit.treewalk.filter.PathFilter.create(path))
+            cmd.call().take(100).forEach {
+                if (output.size() < 160_000) formatter.format(it)
+            }
+        }
+        output.toString(Charsets.UTF_8.name())
+    }
+    fun stage(path: String) = open().use { git -> git.add().addFilepattern(path).setUpdate(true).call(); git.add().addFilepattern(path).call() }
+    fun unstage(path: String) = open().use { it.reset().addPath(path).call() }
+    fun branch(name: String, create: Boolean) = open().use {
+        require(org.eclipse.jgit.lib.Repository.isValidRefName("refs/heads/$name")) { "Invalid branch name" }
+        it.checkout().setCreateBranch(create).setName(name).call()
+    }
+    fun commit(message: String, name: String, email: String): String = open().use {
+        require(message.isNotBlank() && name.isNotBlank() && '@' in email)
+        check(it.status().call().conflicting.isEmpty()) { "Resolve conflicts before committing" }
+        it.commit().setMessage(message).setAuthor(name, email).setCommitter(name, email).call().name
+    }
+    private fun credentials(token: String) = UsernamePasswordCredentialsProvider("x-access-token", token)
+    private fun remote(git: Git) {
+        val origin = git.repository.config.getString("remote", "origin", "url").orEmpty()
+        require(origin == "https://github.com/${GitHub().repo(origin)}.git") { "Only HTTPS GitHub remotes are supported" }
+    }
+    fun fetch(token: String, ctx: CoroutineContext) = open().use { git ->
+        remote(git)
+        git.fetch().setRemote("origin").setCredentialsProvider(credentials(token)).setProgressMonitor(monitor(ctx)).call()
+    }
+    fun pull(token: String, ctx: CoroutineContext) = open().use { git ->
+        remote(git)
+        git.pull().setRemote("origin").setCredentialsProvider(credentials(token)).setProgressMonitor(monitor(ctx))
+            .setFastForward(org.eclipse.jgit.api.MergeCommand.FastForwardMode.FF_ONLY).call().toString()
+    }
+    fun push(token: String, ctx: CoroutineContext): String = open().use { git ->
+        remote(git)
+        val branch = git.repository.fullBranch
+        require(branch.startsWith("refs/heads/")) { "Checkout a local branch first" }
+        val updates = git.push().setRemote("origin").setRefSpecs(org.eclipse.jgit.transport.RefSpec("$branch:$branch"))
+            .setCredentialsProvider(credentials(token)).setProgressMonitor(monitor(ctx)).call().flatMap { it.remoteUpdates }
+        check(updates.isNotEmpty() && updates.all { it.status.name in setOf("OK", "UP_TO_DATE") }) {
+            "Push rejected: ${updates.joinToString { it.status.name }}"
+        }
+        updates.joinToString { "${it.remoteName} ${it.status}" }
+    }
+
+    companion object {
+        fun clone(repo: String, target: File, token: String, ctx: CoroutineContext) {
+            val name = GitHub().repo(repo)
+            val cmd = Git.cloneRepository().setURI("https://github.com/$name.git").setDirectory(target)
+                .setNoTags().setCloneAllBranches(false).setDepth(1).setProgressMonitor(monitor(ctx))
+            if (token.isNotBlank()) cmd.setCredentialsProvider(UsernamePasswordCredentialsProvider("x-access-token", token))
+            cmd.call().close()
+        }
+    }
+}
+
+private class BoundedDiff : ByteArrayOutputStream() {
+    override fun write(b: Int) { if (size() < 160_000) super.write(b) }
+    override fun write(b: ByteArray, off: Int, len: Int) { super.write(b, off, minOf(len, 160_000 - size())) }
+}
+private fun monitor(ctx: CoroutineContext) = object : ProgressMonitor {
+    override fun start(totalTasks: Int) = Unit
+    override fun beginTask(title: String, totalWork: Int) = Unit
+    override fun update(completed: Int) { ctx.ensureActive() }
+    override fun endTask() = Unit
+    override fun isCancelled() = runCatching { ctx.ensureActive() }.isFailure
+    override fun showDuration(enabled: Boolean) = Unit
+}

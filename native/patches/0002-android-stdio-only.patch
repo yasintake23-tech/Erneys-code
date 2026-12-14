@@ -1,0 +1,31 @@
+--- a/codex-rs/app-server/src/main.rs
++++ b/codex-rs/app-server/src/main.rs
+@@ -23,6 +23,28 @@
+     listen: AppServerTransport,
+ }
+ 
++#[cfg(target_os = "android")]
++fn main() -> anyhow::Result<()> {
++    // Only private stdio is available in the Android package. No argv[0] helper
++    // dispatch, local HTTP listener or executable aliases are installed.
++    tokio::runtime::Builder::new_multi_thread()
++        .worker_threads(2)
++        .enable_all()
++        .build()?
++        .block_on(run_main_with_transport(
++            Arg0DispatchPaths {
++                codex_linux_sandbox_exe: None,
++                main_execve_wrapper_exe: None,
++            },
++            CliConfigOverrides::default(),
++            LoaderOverrides::default(),
++            false,
++            AppServerTransport::Stdio,
++        ))?;
++    Ok(())
++}
++
++#[cfg(not(target_os = "android"))]
+ fn main() -> anyhow::Result<()> {
+     arg0_dispatch_or_else(|arg0_paths: Arg0DispatchPaths| async move {
+         let args = AppServerArgs::parse();

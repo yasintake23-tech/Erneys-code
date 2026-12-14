@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">ERNEYS CODE</string>
+    <string name="home">Ana Sayfa</string><string name="projects">Projeler</string>
+    <string name="files">Dosyalar</string><string name="editor">Düzenleyici</string>
+    <string name="chat">YZ Sohbet</string><string name="agent">YZ Ajanı</string>
+    <string name="git">Kaynak Kontrolü</string><string name="actions">GitHub Actions</string>
+    <string name="settings">Ayarlar</string><string name="usage">Kullanım</string>
+</resources>
