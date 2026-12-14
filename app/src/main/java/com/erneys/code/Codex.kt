@@ -7,10 +7,12 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.serialization.json.*
 import java.io.Closeable
 import java.io.File
+import java.io.IOException
 import java.io.Reader
 import java.io.Writer
 import java.security.KeyStore
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 class RpcFailure(val code: Int, message: String) : Exception(message)
@@ -29,6 +31,7 @@ class CodexRpc(
     private val counter = AtomicLong()
     private val events = MutableSharedFlow<RpcEvent>(extraBufferCapacity = 64)
     val notifications = events.asSharedFlow()
+    private val closed = AtomicBoolean(false)
     private val source = reader.buffered()
     private val reading = scope.launch {
         try {
@@ -61,13 +64,20 @@ class CodexRpc(
                     }
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            // Android process teardown can interrupt a blocking pipe read.
+            // Report disconnect through pending RPCs, not an uncaught coroutine exception.
         } finally {
+            closed.set(true)
             pending.values.forEach { it.completeExceptionally(RpcFailure(-1, "Codex App Server disconnected")) }
         }
     }
 
     @Synchronized
     private fun send(message: JsonObject) {
+        check(!closed.get()) { "Codex App Server disconnected" }
         writer.write(message.toString())
         writer.write("\n")
         writer.flush()
@@ -78,6 +88,7 @@ class CodexRpc(
         val result = CompletableDeferred<JsonObject>()
         pending[id] = result
         try {
+            if (closed.get()) throw RpcFailure(-1, "Codex App Server disconnected")
             send(buildJsonObject { put("id", id); put("method", method); put("params", params) })
             withTimeout(35_000) { result.await() }
         } finally { pending.remove(id) }
@@ -95,6 +106,7 @@ class CodexRpc(
     }
 
     override fun close() {
+        closed.set(true)
         pending.values.forEach { it.cancel() }
         reading.cancel()
         scope.cancel()
@@ -126,8 +138,8 @@ class CodexRuntime private constructor(
     }
 
     override fun close() {
-        process.destroyForcibly()
         rpc.close()
+        process.destroyForcibly()
     }
 
     companion object {

@@ -5,6 +5,11 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
+
+concurrency:
+  group: android-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   android-checks:
@@ -50,12 +55,43 @@ jobs:
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v4
+      - name: Restore packaged native binary
+        id: native-cache
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/jniLibs/${{ matrix.abi }}/libcodex_app_server.so
+          key: codex-binary-v1-linux-rust1.98.0-ndk28.2.13676358-${{ matrix.abi }}-${{ hashFiles('native/**') }}
+      - name: Reuse verified native output from run 7
+        if: steps.native-cache.outputs.cache-hit != 'true' && github.event_name != 'pull_request' && github.repository == 'yasintake23-tech/Erneys-code'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ABI: ${{ matrix.abi }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Only reuse the known successful build for identical native sources.
+          if [[ $(git rev-parse HEAD:native) != 8cdc11470edaab09966307ab2fff2d1b6b45d375 ]]; then exit 0; fi
+          dest="app/src/main/jniLibs/$ABI"
+          mkdir -p "$dest"
+          tmp=$(mktemp -d)
+          if gh run download 49225029151 --repo "$GITHUB_REPOSITORY" --name "codex-native-$ABI" --dir "$tmp" && test -s "$tmp/libcodex_app_server.so"; then
+            install -m 0755 "$tmp/libcodex_app_server.so" "$dest/libcodex_app_server.so"
+          fi
+          rm -rf "$tmp"
+      - name: Check native availability
+        id: native-ready
+        shell: bash
+        run: |
+          if test -s "app/src/main/jniLibs/${{ matrix.abi }}/libcodex_app_server.so"; then echo 'ready=true' >> "$GITHUB_OUTPUT"; else echo 'ready=false' >> "$GITHUB_OUTPUT"; fi
       - uses: android-actions/setup-android@v3
+        if: steps.native-ready.outputs.ready != 'true'
         with:
           packages: 'platform-tools ndk;28.2.13676358'
           log-accepted-android-sdk-licenses: false
       - run: rustup toolchain install 1.98.0 --profile minimal --target ${{ matrix.target }}
+        if: steps.native-ready.outputs.ready != 'true'
       - uses: actions/cache@v4
+        if: steps.native-ready.outputs.ready != 'true'
         with:
           path: |
             ~/.cargo/registry
@@ -63,12 +99,22 @@ jobs:
             .native-build/target
           key: codex-android-${{ matrix.abi }}-${{ hashFiles('native/codex-revision', 'native/codex-source.sha256', 'native/patches/*.patch', 'native/build.sh', 'native/android_chat.rs') }}
       - name: Build pinned Codex Core and App Server
+        if: steps.native-ready.outputs.ready != 'true'
         shell: bash
         run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
           ./native/build.sh "${{ matrix.target }}" 2>&1 | tee "native-${{ matrix.abi }}.log"
+      - name: Verify native binary architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="app/src/main/jniLibs/${{ matrix.abi }}/libcodex_app_server.so"
+          test -s "$bin"
+          case '${{ matrix.abi }}' in arm64-v8a) arch=AArch64 ;; x86_64) arch='Advanced Micro Devices X86-64' ;; esac
+          readelf -h "$bin" | grep -F "$arch"
+          readelf -l "$bin" | grep -F '/system/bin/linker64'
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && steps.native-ready.outputs.ready != 'true'
         with:
           name: codex-native-log-${{ matrix.abi }}
           path: native-${{ matrix.abi }}.log
