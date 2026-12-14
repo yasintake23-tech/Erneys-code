@@ -1,0 +1,77 @@
+package com.erneys.code
+
+import kotlinx.serialization.json.*
+import org.eclipse.jgit.api.Git
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class V15ScopedAutonomyTest {
+    @get:Rule val temp = TemporaryFolder()
+    private fun call(host: WorkspaceTools, tool: String, vararg args: Pair<String, String>) =
+        host.handle("item/tool/call", buildJsonObject {
+            put("tool", tool)
+            putJsonObject("arguments") { args.forEach { (key, value) -> put(key, value) } }
+        })
+    private fun ok(value: JsonObject) = value["success"]!!.jsonPrimitive.boolean
+
+    @Test fun permissionQuestionsRemainReadOnlyButReportSavedCapability() {
+        val ws = Workspace(temp.newFolder(), temp.newFolder())
+        ws.create("demo")
+        ws.write("demo", "a.txt", null, "original")
+        val host = WorkspaceTools(ws, "demo", emptyList(), WorkspacePolicy(DevelopmentPolicy.TRUSTED, allowDelete = true))
+        val result = call(host, "workspace_permissions")
+        val info = json.parseToJsonElement(result.arr("contentItems").single().jsonObject.str("text")).jsonObject
+        assertTrue(info["direct_file_edits"]!!.jsonPrimitive.boolean)
+        assertFalse(info["current_turn_file_edits"]!!.jsonPrimitive.boolean)
+        assertFalse(ok(call(host, "terminal", "command" to "rm a.txt")))
+        assertEquals("original", ws.read("demo", "a.txt"))
+        assertEquals(AutoAction.INSPECT, routeObvious("Yazma yetkin var mı?", true, null))
+        assertEquals(AutoAction.AGENT, routeObvious("Github'a geri gönder", true, null))
+        assertTrue(explicitPush("Düzelt ve pushla"))
+    }
+
+    @Test fun fullScopeAndBatchDeletionPreserveRecovery() {
+        val ws = Workspace(temp.newFolder(), temp.newFolder())
+        ws.create("demo")
+        ws.write("demo", "a.txt", null, "a")
+        ws.write("demo", "b.txt", null, "b")
+        val host = WorkspaceTools(ws, "demo", emptyList(), WorkspacePolicy(DevelopmentPolicy.TRUSTED, allowDelete = true))
+        host.mode = AgentMode.AGENT
+        assertFalse(ok(call(host, "terminal", "command" to "git rm -r .")))
+        assertTrue(ok(call(host, "delete_files_batch", "paths" to """["a.txt","b.txt"]""")))
+        assertFalse(ws.resolve("demo", "a.txt").exists())
+        ws.restore("demo", ws.checkpoints("demo").single())
+        assertEquals("a", ws.read("demo", "a.txt"))
+        assertEquals("b", ws.read("demo", "b.txt"))
+        val full = fullScopedPolicy(WorkspacePolicy(repository = "owner/repo", branch = "main", account = "owner"))
+        assertTrue(full.allowDelete && full.allowCommit && full.allowPush && full.allowDefaultPush && full.allowExistingChanges)
+        assertFalse(scopedExecutionPolicy(full, "owner/repo", "other", "owner").allowPush)
+    }
+
+    @Test fun autonomousTerminalStagesCommitsAndPushesToControlledRemote() {
+        val ws = Workspace(temp.newFolder(), temp.newFolder())
+        ws.create("demo")
+        ws.write("demo", "a.txt", null, "old")
+        val root = ws.root("demo")
+        val remote = temp.newFolder()
+        Git.init().setDirectory(remote).setBare(true).call().close()
+        Git.init().setDirectory(root).setInitialBranch("work").call().use { git ->
+            val config = git.repository.config
+            config.setString("remote", "origin", "url", remote.canonicalFile.toURI().toString())
+            config.save()
+            git.add().addFilepattern(".").call()
+            git.commit().setMessage("Initial").setAuthor("Fixture", "fixture@example.invalid").setCommitter("Fixture", "fixture@example.invalid").call()
+            git.push().setRemote("origin").setRefSpecs(org.eclipse.jgit.transport.RefSpec("refs/heads/work:refs/heads/work")).call()
+        }
+        val policy = fullScopedPolicy(WorkspacePolicy(repository = "fixture/demo", branch = "work", account = "fixture"))
+        val host = WorkspaceTools(ws, "demo", emptyList(), policy, identity = GitHubAccount("fixture", ""), controlledRemote = remote)
+        host.mode = AgentMode.AGENT
+        assertTrue(ok(call(host, "write_file", "path" to "a.txt", "text" to "new")))
+        assertTrue(ok(call(host, "terminal", "command" to "git add .")))
+        assertTrue(ok(call(host, "terminal", "command" to "git commit -m 'Update fixture'")))
+        assertTrue(ok(call(host, "terminal", "command" to "git push")))
+        Git.open(remote).use { assertEquals(LocalGit(root).head(), it.repository.resolve("refs/heads/work").name()) }
+    }
+}

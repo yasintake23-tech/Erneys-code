@@ -25,6 +25,22 @@ internal fun parseProjectCommand(command: String, fallback: String = "", cursor:
         cmd == "pwd" -> request("terminal_pwd")
         cmd == "git rev-parse HEAD" -> request("terminal_head")
         cmd == "git branch" || cmd == "git branch --show-current" -> request("git_branch")
+        cmd == "git fetch" || cmd == "git fetch origin" -> request("git_fetch")
+        cmd == "git pull" || cmd == "git pull --ff-only" -> request("git_pull")
+        cmd == "git add ." || cmd == "git add -A" || cmd == "git add --all" -> request("git_stage_all")
+        cmd.startsWith("git add ") -> request("git_stage", "path" to arg(cmd.removePrefix("git add ").removePrefix("-- ")))
+        cmd.startsWith("git commit -m ") -> request("git_commit", "message" to pathAfter("git commit -m "))
+        cmd == "git push" || cmd == "git push origin" -> request("git_push")
+        cmd.startsWith("mkdir -p ") -> request("create_directory", "path" to pathAfter("mkdir -p "))
+        cmd.startsWith("mkdir ") -> request("create_directory", "path" to pathAfter("mkdir "))
+        cmd.startsWith("git rm ") || cmd.startsWith("rm ") -> {
+            val rest = if (cmd.startsWith("git rm ")) cmd.removePrefix("git rm ") else cmd.removePrefix("rm ")
+            val path = arg(rest.removePrefix("-- "))
+            require(path.isNotBlank() && !path.startsWith("-") && path !in setOf(".", "..", "/") && path.none { it in "*?[]" }) {
+                "Recursive/root/glob deletion is not a regular-file command. Select explicit files with delete_files_batch."
+            }
+            request(if (cmd.startsWith("git rm ")) "terminal_git_rm" else "delete_file", "path" to path)
+        }
         cmd == "git status" || cmd == "git status --short" -> request("git_status")
         cmd == "git log" || cmd == "git log --oneline" -> request("git_log")
         cmd == "git diff" || cmd.startsWith("git diff ") -> request("git_diff", "path" to pathAfter("git diff").removePrefix("-- "))
@@ -44,4 +60,4 @@ internal fun parseProjectCommand(command: String, fallback: String = "", cursor:
     }
 }
 
-internal const val PROJECT_TERMINAL_HELP = "pwd | ls [path] | tree [path] | cat path | stat path | find name | grep text | rg text | lines START COUNT PATH | git status | git diff [path] | git log | git branch | git rev-parse HEAD | git checkout BRANCH (agent approval). Scoped broker, not Bash."
+internal const val PROJECT_TERMINAL_HELP = "pwd | ls [path] | tree [path] | cat path | stat path | find name | grep text | rg text | lines START COUNT PATH | git status | git diff [path] | git log | git branch | git rev-parse HEAD | mkdir [-p] PATH | rm PATH | git rm PATH | git add PATH | git add . (task-owned only) | git commit -m MESSAGE | git fetch | git pull --ff-only | git push | git checkout BRANCH (branch approval). Saved scope applies. For bulk delete use delete_files_batch; for true Linux execution use isolated runner or SSH. Not Bash."

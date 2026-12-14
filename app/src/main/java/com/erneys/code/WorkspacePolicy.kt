@@ -16,13 +16,25 @@ internal fun scopedExecutionPolicy(saved: WorkspacePolicy, repository: String, b
         (saved.mode != DevelopmentPolicy.AUTONOMOUS || account.isNotBlank() && saved.account == account)
     if (matches) return saved
     return saved.copy(mode = DevelopmentPolicy.MANUAL, repository = repository, branch = branch,
-        account = account, allowDelete = false, allowCommit = false, allowPush = false,
+        account = account, allowDelete = false, allowCommit = false, allowPush = false, allowExistingChanges = false,
         allowDefaultPush = false, allowCi = false, allowWeb = false, approvedChange = null)
 }
 
-internal fun explicitGitWrite(prompt: String): Boolean =
-    Regex("""\b(push|commit|git push|git commit)\b|github.a (gönder|yükle)|depoya (gönder|yükle)""", RegexOption.IGNORE_CASE)
-        .containsMatchIn(prompt)
+internal fun permissionQuestion(prompt: String): Boolean {
+    val text = prompt.trim().lowercase(java.util.Locale.forLanguageTag("tr"))
+    return Regex("""(yazma (yetki[^ ]*|izni[^ ]*)|push (yetki[^ ]*|izni[^ ]*)|write (access|permission)|push permission).*(var mı|var mi|yok mu|kontrol|neden|\?)""").containsMatchIn(text)
+}
+
+internal fun explicitPush(prompt: String): Boolean = !permissionQuestion(prompt) &&
+    Regex("""\bpush(?:la|layın|layabilir|la[rm]ısın)?\b|github[’' .a-z]*\s+(?:geri\s+)?(?:gönder|yükle)|(?:repo(?:ya|ya geri)|depoya)\s+(?:geri\s+)?(?:gönder|yükle)""", RegexOption.IGNORE_CASE).containsMatchIn(prompt)
+
+internal fun explicitGitWrite(prompt: String): Boolean = !permissionQuestion(prompt) &&
+    (explicitPush(prompt) || Regex("""\bcommit\b""", RegexOption.IGNORE_CASE).containsMatchIn(prompt))
+
+internal fun fullScopedPolicy(saved: WorkspacePolicy): WorkspacePolicy = saved.copy(
+    mode = DevelopmentPolicy.AUTONOMOUS, allowDelete = true, allowCommit = true, allowPush = true,
+    allowDefaultPush = true, allowCi = true, allowExistingChanges = true
+)
 
 internal fun explicitImplementation(prompt: String): Boolean {
     val text = prompt.trim().lowercase(java.util.Locale.forLanguageTag("tr"))
@@ -46,7 +58,8 @@ data class WorkspacePolicy(
     val account: String = "",
     val allowDefaultPush: Boolean = false,
     val approvedChange: ApprovedChange? = null,
-    val allowWeb: Boolean = false
+    val allowWeb: Boolean = false,
+    val allowExistingChanges: Boolean = false
 ) {
     fun validate() {
         require(inferenceRequests in 1..256 && minutes in 1..120 && pushes in 1..5)
@@ -96,7 +109,8 @@ internal fun routeObvious(prompt: String, hasProject: Boolean, previousMode: Age
     }
     if (Regex("(plan hazırla|geliştirme planı|implementation plan|make a plan)").containsMatchIn(text)) return AutoAction.PLAN
     if (hasProject && Regex("(yazma (yetki[^ ]*|izni[^ ]*)|write (access|permission)).*(var mı|var mi|yok mu|kontrol|neden|[?])").containsMatchIn(text)) return AutoAction.INSPECT
-    if (hasProject && explicitImplementation(prompt)) return AutoAction.AGENT
+    if (hasProject && permissionQuestion(prompt)) return AutoAction.INSPECT
+    if (hasProject && (explicitImplementation(prompt) || explicitGitWrite(prompt))) return AutoAction.AGENT
     if (Regex("(derleme|build|workflow).*(başarısız|fail|neden)|(neden|why).*(derleme|build|workflow)").containsMatchIn(text)) return AutoAction.REVIEW
     if (hasProject && Regex("(hangi (branch|dal|repo|depo|commit)|branch.e bakt|dala bakt|hangi dosya|which (branch|commit|repository)|git status|git log|git diff|branchleri|dalları|github.*(bak|incele)|kaynak kod|source code)").containsMatchIn(text)) return AutoAction.INSPECT
     if (hasProject && Regex("(bu kod|this code|which file|hangi dosya|nerede tanımlı|repo.*(ne hakkında|ne işe|analiz et|incele)|depo.*(ne hakkında|analiz et|incele)|projeyi (analiz et|incele)|proje ne hakkında|analyze (the )?(repo|project)|what is (this|the) (repo|project))").containsMatchIn(text)) return AutoAction.INSPECT

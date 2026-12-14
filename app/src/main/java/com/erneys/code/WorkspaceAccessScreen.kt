@@ -36,6 +36,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
     var allowCi by rememberSaveable(saved) { mutableStateOf(saved.allowCi) }
     var allowWeb by rememberSaveable(saved) { mutableStateOf(saved.allowWeb) }
     var allowDefaultPush by rememberSaveable(saved) { mutableStateOf(saved.allowDefaultPush) }
+    var allowExisting by rememberSaveable(saved) { mutableStateOf(saved.allowExistingChanges) }
     var advanced by rememberSaveable { mutableStateOf(false) }
     var requests by rememberSaveable(saved) { mutableStateOf(saved.inferenceRequests.toString()) }
     var minutes by rememberSaveable(saved) { mutableStateOf(saved.minutes.toString()) }
@@ -51,7 +52,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
             }
             if (slug.isNotBlank() && branch.isNotBlank()) TextButton(onClick = {
                 mode = DevelopmentPolicy.AUTONOMOUS; allowCommit = true; allowPush = true; allowCi = true
-            }) { Text(t("Always allow scoped edits, commit and push", "Bu kapsamda düzenleme, commit ve push'a sürekli izin ver")) }
+                allowDelete = true; allowDefaultPush = true; allowExisting = true
+            }) { Text(t("Full scoped autonomy · edits, deletion, existing edits, commit and push", "Tam Otonom · yazma, silme, mevcut değişiklikler, commit ve push")) }
+            if (slug.isNotBlank() && branch.isNotBlank()) Text(t("Only this repository, branch and connected account. No extra prompts for ordinary authorized edits. GitHub protection and unsaved editor changes still apply.", "Yalnızca bu depo, dal ve bağlı hesap. Normal yetkili işlemlerde ek onay yok. GitHub dal koruması ve kaydedilmemiş editör değişiklikleri korunur."), color = muted)
             DevelopmentPolicy.entries.forEach { value ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     RadioButton(selected = value == mode, onClick = { mode = value },
@@ -80,6 +83,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
                     Checkbox(allowDefaultPush, { allowDefaultPush = it })
                     Text(t("Also authorize the default branch (no force push)", "Varsayılan dala da izin ver (force push yok)"))
                 }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(allowExisting, { allowExisting = it })
+                    Text(t("Allow task-related saved existing edits to be adopted without per-file approval", "Görevle ilgili kaydedilmiş mevcut değişiklikleri dosya başına onaysız devral"))
+                }
                 if (saved.approvedChange != null) Text(t("Approved existing file: ", "Onaylı mevcut dosya: ") + saved.approvedChange.path, color = mint)
                 TextButton(onClick = { vm.page.value = Page.GIT; close() }) { Text(t("Review and adopt existing edits", "Mevcut değişiklikleri incele ve devret")) }
             }
@@ -101,7 +108,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
                 vm.saveWorkspacePolicy(WorkspacePolicy(mode, slug, branch, allowDelete, mode == DevelopmentPolicy.AUTONOMOUS && allowCommit,
                     mode == DevelopmentPolicy.AUTONOMOUS && allowCommit && allowPush, requests.toInt(), minutes.toInt(), pushes.toInt(), allowCi,
                     allowDefaultPush = mode == DevelopmentPolicy.AUTONOMOUS && allowCommit && allowPush && allowDefaultPush,
-                    approvedChange = saved.approvedChange, allowWeb = allowWeb))
+                    approvedChange = saved.approvedChange, allowWeb = allowWeb,
+                    allowExistingChanges = mode == DevelopmentPolicy.AUTONOMOUS && allowExisting))
                 close()
             }, enabled = (requests.toIntOrNull() ?: 0) in 1..256 && (minutes.toIntOrNull() ?: 0) in 1..120 && (pushes.toIntOrNull() ?: 0) in 1..5) {
                 Text(t("Save persistent permission for this scope", "Bu kapsam için sürekli izni kaydet"))

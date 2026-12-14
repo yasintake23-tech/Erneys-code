@@ -29,6 +29,7 @@ private val tools = listOf(
     ToolSpec("edit_files_batch", "Apply related edits to up to 12 regular files in ONE atomic checkpoint. edits is a JSON array encoded as a string: [{\"path\":\"a.kt\",\"op\":\"replace\",\"old\":\"exact\",\"text\":\"new\"},{\"path\":\"b.kt\",\"op\":\"create\",\"text\":\"content\"}]. Also supports op patch with patch field. Repeated paths are sequential. All edits validated before writing. No deletes, workflows, or sensitive paths.", listOf("edits")),
     ToolSpec("create_directory", "Create a workspace directory", listOf("path")),
     ToolSpec("delete_file", "Delete an authorized regular file with recovery", listOf("path")),
+    ToolSpec("delete_files_batch", "Delete 1–20 explicitly selected regular files in one recoverable checkpoint. paths is a JSON array string of project-relative paths. No root, glob, recursive directory or protected paths.", listOf("paths")),
     ToolSpec("rename_file", "Rename a scoped regular file", listOf("path", "destination")),
     ToolSpec("move_file", "Move a scoped regular file", listOf("path", "destination")),
     ToolSpec("git_status", "List working tree changes", optional = listOf("cursor")),
@@ -39,7 +40,8 @@ private val tools = listOf(
     ToolSpec("git_checkout", "Switch to an existing branch after user approval, only with a clean worktree. Different branch is read-only for the rest of this task.", listOf("branch")),
     ToolSpec("git_fetch", "Fetch the authorized Git origin"),
     ToolSpec("git_pull", "Fast-forward the authorized branch before changing files"),
-    ToolSpec("git_stage", "Stage only an unchanged task-owned file", listOf("path")),
+    ToolSpec("git_stage", "Stage one task-owned file, or adopt a saved existing file under the persistent policy", listOf("path")),
+    ToolSpec("git_stage_all", "Stage all task-owned changed files, not unrelated changes. No extra approval under saved autonomous commit permission."),
     ToolSpec("git_commit", "Commit only task-owned staged files", listOf("message")),
     ToolSpec("git_push", "Push a verified task commit to the authorized unprotected branch"),
     ToolSpec("terminal", "Scoped project terminal: help, pwd, ls/path, tree, cat, stat, find, grep/rg literal, lines START COUNT PATH, git status/diff/log/branch/rev-parse and approved checkout. Not Bash; no arbitrary process execution.", listOf("command"), listOf("path", "cursor")),
@@ -63,7 +65,7 @@ private val tools = listOf(
     ToolSpec("github_artifacts", "Read artifact metadata for an Actions run in this repository", listOf("run"), listOf("cursor"))
 )
 private val writeTools = setOf("propose_file", "create_file", "write_file", "apply_patch", "replace_text", "edit_files_batch", "create_directory",
-    "delete_file", "rename_file", "move_file", "git_fetch", "git_pull", "git_stage", "git_commit", "git_push", "github_dispatch", "github_terminal_run", "github_cancel_run", "github_rerun_failed", "github_download_apk", "web_download")
+    "delete_file", "delete_files_batch", "rename_file", "move_file", "git_fetch", "git_pull", "git_stage", "git_stage_all", "git_commit", "git_push", "github_dispatch", "github_terminal_run", "github_cancel_run", "github_rerun_failed", "github_download_apk", "web_download")
 
 private val actionTools = setOf("github_terminal_run", "github_dispatch", "github_cancel_run", "github_rerun_failed", "github_download_apk")
 
@@ -85,7 +87,8 @@ class WorkspaceTools(
     private val showWebPage: ((WebPage) -> Unit)? = null,
     private val saveWebFile: ((String, String) -> WebDownload)? = null,
     private val deadline: Long = taskDeadline(policy.minutes),
-    private val remainingBudget: () -> Long = { remainingTaskMillis(deadline) }
+    private val remainingBudget: () -> Long = { remainingTaskMillis(deadline) },
+    private val explicitExistingPush: Boolean = false
 ) {
     var mode: AgentMode = AgentMode.ASK
     var steps = 0
@@ -124,9 +127,10 @@ class WorkspaceTools(
             (tool.name != "web_download" || saveWebFile != null) &&
             (tool.name !in actionTools || approve != null && policy.mode == DevelopmentPolicy.AUTONOMOUS) &&
             (tool.name != "github_download_apk" || artifactDownload != null) &&
-            (policy.mode == DevelopmentPolicy.AUTONOMOUS || tool.name !in setOf( "git_fetch", "git_pull", "git_stage", "git_commit", "git_push")) &&
-            (policy.allowCommit || tool.name !in setOf("git_stage", "git_commit")) &&
+            (policy.mode == DevelopmentPolicy.AUTONOMOUS || tool.name !in setOf( "git_fetch", "git_pull", "git_stage", "git_stage_all", "git_commit", "git_push")) &&
+            (policy.allowCommit || tool.name !in setOf("git_stage", "git_stage_all", "git_commit")) &&
             (policy.allowPush || tool.name != "git_push") &&
+            (policy.allowDelete || policy.mode == DevelopmentPolicy.MANUAL || tool.name !in setOf("delete_file", "delete_files_batch", "rename_file", "move_file")) &&
             (!compact || tool.name !in setOf("rename_file", "propose_file"))
         }.forEach { tool -> addJsonObject {
             put("name", tool.name)
@@ -183,6 +187,12 @@ class WorkspaceTools(
     }
 
     private fun execute(name: String, args: JsonObject, context: CoroutineContext): String {
+        // Terminal aliases must go through the same authorization as direct calls.
+        context.ensureActive()
+        check(remainingBudget() > 0L) { "Task time budget reached" }
+        check(mode == AgentMode.AGENT || name !in writeTools && name != "git_checkout") { "This turn is read-only; saved permission applies to implementation turns" }
+        check(!name.startsWith("github_") || policy.allowCi) { "GitHub access is outside the saved policy" }
+        check(!name.startsWith("web_") || policy.allowWeb && publicWeb != null && approve != null) { "Web access is outside the saved policy" }
         fun argument(key: String) = (args[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
             ?: error("Missing or invalid string parameter '$key' for $name. Required: ${tools.firstOrNull { it.name == name }?.required?.joinToString().orEmpty()}")
         fun cursor() = args.str("cursor").ifBlank { "0" }.toInt().also { require(it >= 0) }
@@ -388,8 +398,23 @@ class WorkspaceTools(
                 workspace.mkdir(project, target())
                 "Directory created"
             }
+            "delete_files_batch" -> {
+                if (policy.mode != DevelopmentPolicy.MANUAL) check(policy.allowDelete) { "Deletion is outside the saved policy" }
+                val entries = json.parseToJsonElement(argument("paths")).jsonArray
+                require(entries.size in 1..20) { "Select 1–20 explicit regular files" }
+                chargeBatch(entries.size)
+                val paths = entries.map { entry ->
+                    val relative = (entry as? JsonPrimitive)?.takeIf { it.isString }?.content ?: error("Each path must be a string")
+                    regularPath(relative, true)
+                    require(workspace.resolve(project, relative).isFile) { "Not a regular file: $relative" }
+                    relative
+                }
+                require(paths.distinct().size == paths.size) { "Duplicate deletion paths" }
+                apply(paths.map { relative -> Change(relative, before(relative) ?: error("File missing: $relative"), null) }, context)
+            }
             "delete_file" -> {
                 val relative = target()
+                require(workspace.resolve(project, relative).isFile || relative in proposals) { "Select an explicit regular file; use delete_files_batch for multiple files" }
                 if (policy.mode != DevelopmentPolicy.MANUAL) check(policy.allowDelete) { "Deletion is outside the saved policy" }
                 check(before(relative) != null) { "File does not exist" }
                 write(relative, null)
@@ -407,7 +432,21 @@ class WorkspaceTools(
                     "terminal_help" -> PROJECT_TERMINAL_HELP
                     "terminal_pwd" -> "$project/"
                     "terminal_head" -> git.head()
-                    else -> execute(command.tool, command.args, context)
+                    "terminal_git_rm" -> {
+                        check(mode == AgentMode.AGENT && policy.mode == DevelopmentPolicy.AUTONOMOUS && policy.allowDelete && policy.allowCommit) { "git rm needs saved deletion and commit permission in an implementation turn" }
+                        assertScope(true)
+                        val relative = command.args.str("path")
+                        val result = execute("delete_file", command.args, context)
+                        validateTouched(relative)
+                        git.stage(relative)
+                        "$result · staged $relative"
+                    }
+                    else -> {
+                        check(mode == AgentMode.AGENT || command.tool !in writeTools && command.tool != "git_checkout") { "This turn is read-only; use an implementation request in Auto or Agent mode" }
+                        val result = execute(command.tool, command.args, context)
+                        if (command.tool in writeTools) workspace.audit(project, "$taskId ok terminal/${command.tool}")
+                        result
+                    }
                 }
             }
             "git_status" -> resultPage(git.status().asSequence(), cursor())
@@ -454,6 +493,16 @@ class WorkspaceTools(
                 git.stage(relative)
                 "Staged $relative"
             }
+            "git_stage_all" -> {
+                assertScope(true)
+                check(policy.allowCommit) { "Commit permission is disabled" }
+                val paths = touched.keys.filter { it in git.dirtyPaths() }.sorted()
+                check(paths.isNotEmpty()) { "No task-owned changed files. For saved existing edits use git_stage with explicit paths." }
+                paths.forEach { validateTouched(it) }
+                chargeBatch(paths.size)
+                paths.forEach { relative -> context.ensureActive(); git.stage(relative) }
+                "Staged ${paths.size} task-owned files"
+            }
             "git_commit" -> {
                 assertScope(true)
                 check(policy.allowCommit && identity != null) { "Allow task commits and connect an identified GitHub account" }
@@ -469,7 +518,11 @@ class WorkspaceTools(
             }
             "git_push" -> {
                 assertScope(true)
-                check(policy.allowPush && lastCommit.isNotBlank() && git.head() == lastCommit) { "A task commit and push permission are required" }
+                check(policy.allowPush) { "Push permission is disabled; enable persistent scoped autonomy" }
+                val candidate = git.head()
+                check(candidate.isNotBlank() && (candidate == lastCommit || explicitExistingPush && candidate == baseline && git.dirtyPaths().isEmpty())) {
+                    "Create a task commit first, or explicitly request pushing an existing clean local commit"
+                }
                 if (controlledRemote == null) {
                     val repo = github.get("repos/${policy.repository}", token).jsonObject
                     val branch = github.branchInfo(policy.repository, policy.branch, token)
@@ -480,16 +533,22 @@ class WorkspaceTools(
                     }
                 }
                 val remote = git.remoteHead(token, policy.branch, context)
-                if (remote != lastCommit) {
+                if (remote != candidate) {
                     check(pushCount < policy.pushes) { "The saved task push budget is exhausted" }
                     val expected = lastPushed.ifBlank { baseline }
-                    check(remote == expected) { "The remote branch no longer matches the task baseline" }
-                    git.push(token, context, expected)
+                    if (remote != expected) {
+                        check(explicitExistingPush && remote.isNotBlank()) { "The remote branch no longer matches the task baseline" }
+                        git.fetch(token, context)
+                        check(git.remoteHead(token, policy.branch, context) == remote && git.isAncestor(remote, candidate)) {
+                            "Remote branch diverged or changed; synchronize without force push"
+                        }
+                    }
+                    git.push(token, context, remote)
                     pushCount++
-                    lastPushed = lastCommit
+                    lastPushed = candidate
                 }
-                check(git.remoteHead(token, policy.branch, context) == lastCommit) { "Remote verification did not confirm the task commit" }
-                buildJsonObject { put("commit", lastCommit); put("branch", policy.branch); put("verified", true); put("url", "https://github.com/${policy.repository}/commit/$lastCommit") }.toString()
+                check(git.remoteHead(token, policy.branch, context) == candidate) { "Remote verification did not confirm the commit" }
+                buildJsonObject { put("commit", candidate); put("branch", policy.branch); put("verified", true); put("url", "https://github.com/${policy.repository}/commit/$candidate") }.toString()
             }
             "web_search", "web_open", "web_download" -> {
                 val web = publicWeb ?: error("Web unavailable")
@@ -712,7 +771,8 @@ class WorkspaceTools(
         val scopeOk = policy.branch == actualBranch &&
             (policy.repository.isBlank() || controlledRemote != null || actualOrigin == "https://github.com/${policy.repository}.git")
         val localWritable = workspace.root(project).canWrite()
-        val localEdit = mode == AgentMode.AGENT && scopeOk && localWritable && policy.mode != DevelopmentPolicy.MANUAL
+        val localEdit = scopeOk && localWritable && policy.mode != DevelopmentPolicy.MANUAL
+        val executingEdits = mode == AgentMode.AGENT && localEdit
         val gitScoped = scopeOk && policy.mode == DevelopmentPolicy.AUTONOMOUS && token.isNotBlank() &&
             policy.account.isNotBlank() && identity?.login == policy.account
         var advertised: Boolean? = null
@@ -738,14 +798,25 @@ class WorkspaceTools(
         return buildJsonObject {
             put("mode", mode.name); put("policy", policy.mode.name); put("project", project); put("branch", actualBranch)
             put("scope_matches", scopeOk); put("filesystem_writable", localWritable); put("direct_file_edits", localEdit)
+            put("current_turn_file_edits", executingEdits)
             put("proposals_available", mode == AgentMode.AGENT && policy.mode == DevelopmentPolicy.MANUAL)
+            put("delete_policy", localEdit && policy.allowDelete)
             put("commit_policy", localEdit && gitScoped && policy.allowCommit)
             put("push_policy", localEdit && gitScoped && policy.allowPush)
+            put("current_turn_push", executingEdits && gitScoped && policy.allowPush)
+            put("saved_existing_edit_adoption", localEdit && policy.allowExistingChanges)
+            put("push_preflight", when {
+                !gitScoped || !policy.allowPush -> "not_granted"
+                remoteCheck != "checked" -> "unverified"
+                advertised == false || protected == true || defaultBranch == actualBranch && !policy.allowDefaultPush -> "blocked_by_github_or_branch_policy"
+                advertised == true && protected == false -> "available_subject_to_remote_verification"
+                else -> "unverified"
+            })
             put("remote_check", remoteCheck)
             put("github_advertises_push", advertised?.let { JsonPrimitive(it) } ?: JsonNull)
             put("branch_protected", protected?.let { JsonPrimitive(it) } ?: JsonNull)
             put("default_branch_allowed", defaultBranch.isNotBlank() && (defaultBranch != actualBranch || policy.allowDefaultPush))
-            put("note", "Native read-only sandbox does not disable brokered writes. GitHub metadata is not a push guarantee; actual push must be verified.")
+            put("note", "direct_file_edits and push_policy describe saved capabilities, not the current intent. current_turn_* describes this request. A read-only question must not mutate files, but a later Auto implementation can use the saved grant without extra approval. Native sandbox is separate. GitHub preflight is not a push receipt.")
         }
     }
 
@@ -778,13 +849,14 @@ class WorkspaceTools(
     }
 
     private fun adopt(path: String, context: CoroutineContext) {
-        check(approve != null && policy.allowCommit && path in originalDirty && !hasOpenEdits(path)) { "File is not owned by this task" }
+        check((approve != null || policy.allowExistingChanges) && policy.allowCommit && path in originalDirty && !hasOpenEdits(path)) { "File is not owned by this task" }
         check(allowedPath(path, true) || isWorkflowPath(path))
         check(git.head() == lastCommit.ifBlank { baseline } && git.stagedPaths().isEmpty()) { "Review existing staged changes first" }
         val current = workspace.read(project, path, editableBytes)
         val diff = git.diff(path, false)
         check(diff.isNotBlank() && diff.length < 15000 && protect(diff) == diff && protect(current) == current) { "Review this change manually in Source Control" }
-        confirmAction("Adopt existing file", "$project / ${policy.branch} / $path", diff, context)
+        if (!policy.allowExistingChanges) confirmAction("Adopt existing file", "$project / ${policy.branch} / $path", diff, context)
+        else workspace.audit(project, "$taskId adopted saved change under scoped policy: ${protect(path)}")
         assertScope(true)
         check(git.head() == lastCommit.ifBlank { baseline } && git.stagedPaths().isEmpty() &&
             !hasOpenEdits(path) && workspace.read(project, path, editableBytes) == current && git.diff(path, false) == diff) { "File changed during approval" }
@@ -817,13 +889,18 @@ class WorkspaceTools(
             return "Proposed ${changes.joinToString { it.path }}; later reads see the proposal. Disk is unchanged."
         }
         assertScope()
-        check(changes.none { it.path in originalDirty }) { "Existing changes require user adoption in Source Control. A comment or whitespace edit cannot acquire ownership." }
+        val existing = changes.filter { it.path in originalDirty }
+        check(existing.isEmpty() || policy.mode == DevelopmentPolicy.AUTONOMOUS && policy.allowExistingChanges) {
+            "Existing changes require adoption in Source Control or persistent existing-edit permission"
+        }
+        check(existing.none { isWorkflowPath(it.path) || protect(it.before.orEmpty()) != it.before.orEmpty() }) { "Review sensitive or workflow changes manually" }
         check(changes.all { it.path !in touched || touched[it.path] == it.before }) { "A file changed outside this task" }
         check(workspace.recoveryBytes(project) <= 64L * 1024 * 1024) { "Checkpoint storage budget reached; review or clear older records" }
         context.ensureActive()
         check(remainingBudget() > 0L)
         val checkpoint = workspace.apply(project, changes, editableBytes)
         changes.forEach { touched[it.path] = it.after }
+        originalDirty = originalDirty - existing.map { it.path }.toSet()
         return "Updated ${changes.joinToString { it.path }} · checkpoint ${checkpoint.id}"
     }
 

@@ -145,6 +145,13 @@ class LocalGit(private val root: File, private val controlledRemote: File? = nul
     fun currentBranch(): String = open().use { it.repository.branch.orEmpty() }
     fun head(): String = open().use { it.repository.resolve("HEAD")?.name().orEmpty() }
     fun origin(): String = open().use { it.repository.config.getString("remote", "origin", "url").orEmpty() }
+    fun isAncestor(ancestor: String, descendant: String): Boolean = open().use { git ->
+        RevWalk(git.repository).use { walk ->
+            val a = git.repository.resolve(ancestor) ?: return@use false
+            val b = git.repository.resolve(descendant) ?: return@use false
+            walk.isMergedInto(walk.parseCommit(a), walk.parseCommit(b))
+        }
+    }
     fun dirtyPaths(): Set<String> = open().use {
         val status = it.status().call()
         status.untracked + status.modified + status.missing + status.changed + status.added + status.removed + status.conflicting
