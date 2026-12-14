@@ -110,7 +110,8 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
     var confirm by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
-    val visible = if (moments) messages.filter(Message::bookmarked) else messages
+    val currentMessages = messages.filter { it.conversationId == conversation?.id }
+    val visible = if (moments) currentMessages.filter(Message::bookmarked) else currentMessages
     val showingAgent = liveAgent && agent == conversation?.id && agent.isNotBlank() && !moments
     var followLatest by remember(conversation?.id) { mutableStateOf(true) }
     val dragged by list.interactionSource.collectIsDraggedAsState()
@@ -135,7 +136,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
     val readyFallback = profile?.let { vm.availableFallback(it, mode.isCodexMode() || mode == AgentMode.AUTO && project.isNotBlank(), attachments.any(Attachment::image), clock) }
     val levels = profile?.settings?.reasoningOptions().orEmpty()
     LaunchedEffect(profile?.id, profile?.settings?.model) { think = null }
-    LaunchedEffect(conversation?.id, visible.size, visible.lastOrNull()?.body?.length, showingAgent, agentText.length, streamed.length, busy, followLatest) {
+    LaunchedEffect(conversation?.id, visible.size, visible.lastOrNull()?.body?.length, showingAgent, agentText.length, streamed.length, busy, followLatest, reportRevision) {
         if (followLatest && !dragged) {
             withFrameNanos { }
             val end = list.layoutInfo.totalItemsCount - 1
@@ -252,6 +253,11 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
                 scope.launch { val end = list.layoutInfo.totalItemsCount - 1; if (end >= 0) list.scrollToItem(end) }
             }, modifier = Modifier.align(Alignment.BottomEnd).padding(10.dp), containerColor = raised) {
                 Icon(Icons.Outlined.KeyboardArrowDown, t("Jump to latest", "Son mesaja git"))
+            }
+        }
+        AnimatedVisibility(!busy && changes.isNotEmpty() && project.isNotBlank()) {
+            TextButton(onClick = { sheet = AiSheet.ARTIFACTS }, modifier = Modifier.padding(horizontal = 12.dp)) {
+                Text(t("Review ${changes.size} pending changes", "${changes.size} bekleyen değişikliği incele"))
             }
         }
         AnimatedVisibility(failed && !busy) {
