@@ -25,6 +25,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -135,6 +137,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
         edit = null
     }
 
+    val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     Column(Modifier.fillMaxSize().imePadding()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 5.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { sheet = AiSheet.HISTORY }) { Icon(Icons.Outlined.List, t("Conversation history", "Sohbet geçmişi")) }
@@ -179,7 +182,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
                 }
             }
         }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (!keyboardVisible) Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = { sheet = AiSheet.PROJECT }, enabled = !busy, modifier = Modifier.weight(1f)) {
                 Text(project.ifBlank { t("Choose project", "Proje seç") } + " ▾", maxLines = 1)
             }
@@ -228,7 +231,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
         if (cooldown > 0 && !canImport) Text(t("Provider rate limit · retry in ${cooldown}s or switch models", "Sağlayıcı kotası · ${cooldown} sn sonra deneyin veya model değiştirin"),
             color = mint, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 14.dp))
         Composer(prompt, vm::changeComposer, mode, busy, supported && !catalogBusy && (cooldown == 0L || canImport) && !missingVision && (prompt.isNotBlank() || attachments.isNotEmpty()),
-            think, levels.isNotEmpty(), attachments, { sheet = AiSheet.ATTACH }, { sheet = AiSheet.MODE },
+            think, levels.isNotEmpty(), profile?.settings?.model.orEmpty(), attachments, { sheet = AiSheet.ATTACH }, { sheet = AiSheet.MODE },
             { sheet = AiSheet.MODEL }, { sheet = AiSheet.THINK }, vm::removeAttachment, { image = it }, vm::stop,
             { send(prompt.ifBlank { if (attachments.any(Attachment::image)) "Describe the attached image." else "Review the attached context." }, edit) })
         if (missingVision) Text(t("Photos need Ask mode and a vision-enabled profile.", "Fotoğraflar için Sor modu ve görsel destekli profil gerekir."),
@@ -248,12 +251,15 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
             }
             AiSheet.PERMISSIONS -> PolicyEditor(vm, project, permission) { sheet = null }
             AiSheet.HISTORY -> Column(Modifier.padding(horizontal = 18.dp)) {
-                Title(t("Conversation history", "Sohbet geçmişi"))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) { Title(t("Conversation history", "Sohbet geçmişi")) }
+                    TextButton(onClick = { vm.conversation(); sheet = null }, enabled = !busy) { Text(t("+ New", "+ Yeni")) }
+                }
                 Input(search, { search = it }, t("Search conversations", "Sohbetlerde ara"))
                 TextButton(onClick = { archive = !archive }) { Text(if (archive) t("Show active", "Etkin sohbetleri göster") else t("Show archived", "Arşivi göster")) }
                 LazyColumn(Modifier.heightIn(max = 415.dp)) {
-                    items(conversations.filter { it.project == project.ifBlank { null } && it.archived == archive && it.title.contains(search, true) }, key = { it.id }) { entry ->
-                        ListItem(headlineContent = { Text(entry.title) },
+                    items(conversations.filter { it.archived == archive && (it.title.contains(search, true) || it.project.orEmpty().contains(search, true)) }, key = { it.id }) { entry ->
+                        ListItem(headlineContent = { Text(entry.title) }, supportingContent = { Text(entry.project ?: t("General chat", "Genel sohbet"), color = muted) },
                             leadingContent = if (entry.pinned) ({ Icon(Icons.Outlined.Star, null, tint = mint) }) else null,
                             modifier = Modifier.clickable(enabled = !busy) { vm.selectConversation(entry); sheet = null })
                     }
@@ -274,10 +280,12 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
             AiSheet.MODEL -> SheetColumn(t("Provider and model", "Sağlayıcı ve model")) {
                 var browsing by rememberSaveable { mutableStateOf(profile?.id.orEmpty()) }
                 val entry = profiles.firstOrNull { it.id == browsing } ?: profile ?: profiles.firstOrNull()
-                profiles.sortedByDescending { it.id == fallback }.forEach { provider ->
-                    SheetChoice(provider.name, "${provider.catalog.size} · ${provider.settings.model}", provider.id == entry?.id) {
-                        browsing = provider.id
-                        if (provider.catalog.isEmpty() && !catalogBusy) vm.models(provider)
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    profiles.sortedByDescending { it.id == profile?.id }.forEach { provider ->
+                        FilterChip(selected = provider.id == entry?.id, onClick = {
+                            browsing = provider.id
+                            if (provider.catalog.isEmpty() && !catalogBusy) vm.models(provider)
+                        }, label = { Text(provider.name, maxLines = 1) })
                     }
                 }
                 entry?.let { current ->
@@ -396,7 +404,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
 }
 
 @Composable private fun Composer(prompt: String, update: (String) -> Unit, mode: AgentMode, busy: Boolean, ready: Boolean,
-    think: String?, canThink: Boolean, attachments: List<Attachment>, onAttach: () -> Unit, onMode: () -> Unit, onModel: () -> Unit,
+    think: String?, canThink: Boolean, modelName: String, attachments: List<Attachment>, onAttach: () -> Unit, onMode: () -> Unit, onModel: () -> Unit,
     onThink: () -> Unit, onRemove: (Attachment) -> Unit, onPreview: (Attachment) -> Unit, onStop: () -> Unit, onSend: () -> Unit) {
     Surface(color = surface, shape = RoundedCornerShape(19.dp), modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp)) {
         Column(Modifier.animateContentSize().padding(start = 10.dp, end = 9.dp, top = 10.dp, bottom = 3.dp)) {
@@ -418,14 +426,15 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
                 IconButton(onClick = onAttach, enabled = !busy, modifier = Modifier.size(41.dp)) {
                     Icon(Icons.Outlined.Add, t("Attach or add project context", "Ek veya proje bağlamı ekle"), tint = muted)
                 }
-                TextButton(onClick = onMode, enabled = !busy, contentPadding = PaddingValues(horizontal = 5.dp)) { Text(mode.label() + " ▾") }
-                IconButton(onClick = onModel, enabled = !busy, modifier = Modifier.size(41.dp)) {
-                    Icon(Icons.Outlined.Settings, t("Provider and model", "Sağlayıcı ve model"), tint = muted, modifier = Modifier.size(18.dp))
+                Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = onMode, enabled = !busy, contentPadding = PaddingValues(horizontal = 5.dp)) { Text(mode.label() + " ▾") }
+                    TextButton(onClick = onModel, enabled = !busy, contentPadding = PaddingValues(horizontal = 5.dp)) {
+                        Text(modelName.substringAfterLast('/').ifBlank { t("Model", "Model") }.take(24) + " ▾", maxLines = 1)
+                    }
+                    if (canThink) TextButton(onClick = onThink, enabled = !busy, contentPadding = PaddingValues(horizontal = 5.dp)) {
+                        Text(if (!think.isNullOrBlank()) t("Think · on", "Düşün · açık") else t("Think", "Düşün"), maxLines = 1)
+                    }
                 }
-                TextButton(onClick = onThink, enabled = !busy && canThink, contentPadding = PaddingValues(horizontal = 5.dp)) {
-                    Text(if (!think.isNullOrBlank()) t("Think · on", "Düşün · açık") else t("Think", "Düşün"), maxLines = 1)
-                }
-                Spacer(Modifier.weight(1f))
                 FilledIconButton(onClick = if (busy) onStop else onSend, enabled = busy || ready, modifier = Modifier.size(40.dp)) {
                     AnimatedContent(targetState = busy, label = "send-stop") { working ->
                         Icon(if (working) Icons.Outlined.Close else Icons.Outlined.Send, if (working) t("Stop", "Durdur") else t("Send", "Gönder"), Modifier.size(18.dp))

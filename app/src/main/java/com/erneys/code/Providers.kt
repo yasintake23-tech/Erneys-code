@@ -148,11 +148,13 @@ internal fun normalizeProviderKey(value: String): String = value.trim().removeSu
     .replaceFirst(Regex("^(Authorization:\\s*)?Bearer\\s+", RegexOption.IGNORE_CASE), "").trim()
 
 internal fun ProviderFailure.rateRetryDelay(): Long? {
+    if (status in setOf(502, 503, 504)) return (retryAfterSeconds ?: 3L).takeIf { it in 1..30 }
     if (status != 429 || !retryableRateLimit) return null
     return (retryAfterSeconds ?: 60L).takeIf { it in 1..90 }?.plus(1)
 }
 
 internal fun suggestedProvider(key: String): Provider? = when {
+    key.startsWith("csk-") -> Provider.CEREBRAS
     key.startsWith("gsk_") -> Provider.GROQ
     key.startsWith("hf_") -> Provider.HUGGING_FACE
     key.startsWith("sk-ant-") -> Provider.ANTHROPIC
@@ -163,6 +165,11 @@ internal fun suggestedProvider(key: String): Provider? = when {
     key.startsWith("xai-") -> Provider.XAI
     key.startsWith("ABSK") -> Provider.BEDROCK
     else -> null // Generic sk- keys are ambiguous. Never guess their destination.
+}
+
+internal fun quickProviderSettings(provider: Provider): ProviderSettings {
+    val base = ProviderSettings(provider = provider, timeout = 180, autoContext = true, autoOutput = true)
+    return base.copy(protocol = base.protocols().first())
 }
 
 internal fun ProviderSettings.usesQuotaGuard() = quotaFriendly && provider == Provider.GROQ &&

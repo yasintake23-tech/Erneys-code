@@ -9,6 +9,9 @@ import org.junit.Test
 class ProviderV13Test {
     @Test fun keyDetectionAndModelMetadataDoNotInventCapabilities() {
         assertEquals(Provider.GROQ, suggestedProvider("gsk_fixture"))
+        assertEquals(Provider.CEREBRAS, suggestedProvider("csk-fixture"))
+        assertEquals("api.cerebras.ai", quickProviderSettings(Provider.CEREBRAS).base().host)
+        assertEquals(Protocol.CHAT, quickProviderSettings(Provider.CEREBRAS).protocol)
         assertEquals(Provider.HUGGING_FACE, suggestedProvider("hf_fixture"))
         assertNull(suggestedProvider("sk_generic_fixture"))
         val data = json.parseToJsonElement("""{"id":"example/model","name":"Example","context_length":32000,"top_provider":{"max_completion_tokens":4000},"architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},"supported_parameters":["tools"]}""").jsonObject

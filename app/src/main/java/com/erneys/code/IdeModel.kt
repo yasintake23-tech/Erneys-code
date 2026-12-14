@@ -619,6 +619,14 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         val secret = profiles.secret(current)
         val catalog = inference.discover(current.settings, secret.key, secret.headers)
         profiles.updateCatalog(current, catalog)
+        if (current.settings.model.isBlank()) {
+            val best = catalog.filter { it.chatUsable != false && !it.id.contains(Regex("embed|whisper|rerank|moderation|image|tts|audio|transcrib", RegexOption.IGNORE_CASE)) }
+                .sortedWith(compareByDescending<DiscoveredModel> { it.tools == true }.thenByDescending { it.chatUsable == true }).firstOrNull()
+            if (best != null) {
+                val updated = profiles.list().first { it.id == current.id }
+                profiles.save(updated.copy(settings = updated.settings.withDiscoveredModel(best)), null, null)
+            }
+        }
         allProfiles.value = profiles.list()
         if (selected.value?.id == current.id) selected.value = allProfiles.value.first { it.id == current.id }
         discoveredModels.value = catalog
@@ -649,6 +657,11 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
     fun conversation(title: String = "New conversation") = operation {
         check(!working.value)
         val thread = Conversation(title = title.ifBlank { "New conversation" }, project = project.value.ifEmpty { null })
+        changeComposer("")
+        pendingAttachments.value = emptyList()
+        saveAttachmentDraft()
+        composerMode.value = AgentMode.AUTO
+        lastRequestFailed.value = false
         dao.save(thread)
         active.value = thread
         page.value = Page.CHAT
@@ -1052,7 +1065,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         val profile = approved ?: profileFor(mode) ?: error("Select a Responses, Chat Completions or Messages provider")
         checkCooldown(profile)
         val settings = profile.settings.requestLimits()
-        val compact = settings.usesQuotaGuard()
+        val compact = true // Prefer short workspace instructions and paged tool output for every provider.
         val name = project.value.ifBlank { error("Open a workspace first") }
         require(attachments.none(Attachment::image)) { localized("Use Ask to send photos.", "Fotoğraf göndermek için Sor modunu kullanın.") }
         val promptContext = prompt + attachmentStore.context(attachments, settings.context / 4)
@@ -1062,7 +1075,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             active.value = it
         }
         check(conversation.project == name) { "Conversation belongs to a different workspace" }
-        val earlier = selectContext(dao.tail(conversation.id).asReversed(), settings.context.toLong() / 5, prompt)
+        val earlier = selectContext(dao.tail(conversation.id).asReversed(), minOf(1600L, settings.context.toLong() / 5), prompt)
         val policy = projectPolicy.value
         policy.validate()
         agentConversation.value = conversation.id
@@ -1153,7 +1166,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 val schemaHash = java.security.MessageDigest.getInstance("SHA-256").digest(schema.toString().toByteArray())
                     .joinToString("") { "%02x".format(it) }.take(16)
                 val sessionKey = "workspace-v3-${profile.id}-${profile.destination()}-${settings.model}-$name-${conversation.id}-${mode.name}-$schemaHash-$compact"
-                val existing = resume ?: prefs.get(sessionKey).ifBlank { null }
+                val existing = if (resume != null || existingUser) resume ?: prefs.get(sessionKey).ifBlank { null } else null
                 val thread = native.thread(existing, settings, schema, compact = compact)
                 val threadId = thread.str("id")
                 check(threadId.isNotBlank()) { "Codex did not return a session ID" }

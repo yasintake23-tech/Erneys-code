@@ -19,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalDensity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.launch
@@ -105,7 +106,9 @@ private fun Ide(vm: IdeModel) {
             }
         }
     }) {
-        BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding().background(background)) {
+        val chatPage = mainPage(page) == Page.CHAT
+        val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+        BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).background(background)) {
             val wide = maxWidth >= 840.dp
             var split by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
             Row(Modifier.fillMaxSize()) {
@@ -130,13 +133,13 @@ private fun Ide(vm: IdeModel) {
                                     Text(if (page == Page.HOME) "ERNEYS CODE" else
                                         ((secondary + primary).firstOrNull { it.page == page } ?: (secondary + primary).firstOrNull { it.page == mainPage(page) })?.let { t(it.en, it.turkish) }.orEmpty(),
                                         style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                                    if (project.isNotBlank()) Text(listOf(project, branch).filter(String::isNotBlank).joinToString(" / "),
+                                    if (project.isNotBlank() && !chatPage) Text(listOf(project, branch).filter(String::isNotBlank).joinToString(" / "),
                                         color = muted, style = MaterialTheme.typography.labelSmall, maxLines = 1)
                                 }
                                 if (wide && page == Page.EDITOR) TextButton(onClick = { split = !split }) {
                                     Text(if (split) t("Close split", "Bölünmüş görünümü kapat") else t("Split view", "Bölünmüş görünüm"))
                                 }
-                                IconButton(onClick = { vm.page.value = Page.GITHUB }) {
+                                if (!chatPage) IconButton(onClick = { vm.page.value = Page.GITHUB }) {
                                     Icon(Icons.Outlined.AccountCircle, t("GitHub connection", "GitHub bağlantısı"), tint = if (account != null) mint else muted)
                                 }
                                 IconButton(onClick = { vm.page.value = Page.SETTINGS }) { Icon(Icons.Outlined.Settings, t("Settings", "Ayarlar")) }
@@ -149,7 +152,7 @@ private fun Ide(vm: IdeModel) {
                         }
                     },
                     bottomBar = {
-                        if (!wide) NavigationBar(containerColor = panel, modifier = Modifier.heightIn(min = 60.dp),
+                        if (!wide && !chatPage && !keyboardVisible) NavigationBar(containerColor = panel, modifier = Modifier.heightIn(min = 60.dp),
                             windowInsets = WindowInsets(0, 0, 0, 0)) {
                             primary.forEach { entry ->
                                 NavigationBarItem(selected = mainPage(page) == entry.page, onClick = { vm.page.value = entry.page },
@@ -159,7 +162,7 @@ private fun Ide(vm: IdeModel) {
                             }
                         }
                     }) { padding ->
-                    Box(Modifier.fillMaxSize().padding(padding)) {
+                    Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
                         val key = if (page == Page.AGENT) Page.CHAT else page
                         holder.SaveableStateProvider(key.name) {
                             when (page) {

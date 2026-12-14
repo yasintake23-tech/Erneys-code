@@ -55,6 +55,8 @@ import java.util.Locale
     var showModels by remember { mutableStateOf<ProviderProfile?>(null) }
     var verifyModel by remember { mutableStateOf<ProviderProfile?>(null) }
     var notices by remember { mutableStateOf(false) }
+    var quickAdd by remember { mutableStateOf(false) }
+    var advancedSettings by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
     edited?.let { current ->
         androidx.activity.compose.BackHandler { edited = null }
@@ -68,8 +70,10 @@ import java.util.Locale
     ScrollPage {
         Title(stringResource(R.string.settings), t("AI connections, credentials and language", "Yapay zekâ bağlantıları, erişim bilgileri ve dil"))
         Block {
-            Text("Provider profiles", style = MaterialTheme.typography.titleLarge)
-            profiles.sortedByDescending { it.favorite }.forEach { profile ->
+            Text(t("AI connections", "Yapay zekâ bağlantıları"), style = MaterialTheme.typography.titleLarge)
+            Button({ quickAdd = true }, enabled = !catalogBusy) { Text(t("Add provider profile", "+ API ekle")) }
+            Text(t("Paste a key; the app discovers the provider and models.", "Anahtarı yapıştır; uygulama sağlayıcıyı ve modelleri bulsun."), color = muted)
+            profiles.sortedWith(compareByDescending<ProviderProfile> { it.id == selected?.id }.thenByDescending { it.favorite }.thenBy { it.settings.provider.name }).forEach { profile ->
                 Column {
                     Text((if (profile.favorite) "★ " else "") + profile.name + if (selected?.id == profile.id) "  ·  Active" else "",
                         style = MaterialTheme.typography.titleMedium, color = mint)
@@ -111,9 +115,10 @@ import java.util.Locale
                 }
                 HorizontalDivider(color = border)
             }
-            Button({ edited = ProviderProfile() }) { Text("Add provider profile") }
+            TextButton({ edited = ProviderProfile() }) { Text(t("Manual setup", "Elle kurulum")) }
         }
-        if (profiles.isNotEmpty()) Block {
+        TextButton(onClick = { advancedSettings = !advancedSettings }) { Text(if (advancedSettings) t("Hide advanced settings", "Gelişmiş ayarları gizle") else t("Advanced settings", "Gelişmiş ayarlar")) }
+        if (advancedSettings && profiles.isNotEmpty()) Block {
             Text("Task models and fallback", style = MaterialTheme.typography.titleLarge)
             listOf(AgentMode.PLAN, AgentMode.AGENT, AgentMode.REVIEW).forEach { mode ->
                 ProfileChoice(mode.label(),
@@ -135,11 +140,16 @@ import java.util.Locale
             }
         }
         Block {
-            Text("ERNEYS CODE · 1.3.0", style = MaterialTheme.typography.titleLarge)
+            Text("ERNEYS CODE · 1.4.0", style = MaterialTheme.typography.titleLarge)
             Text("An independent Erneys Studio application incorporating the open-source OpenAI Codex engine.", color = muted)
             TextButton({ notices = true }) { Text("Open-source notices") }
         }
     }
+    if (quickAdd) QuickProviderDialog({ quickAdd = false }, { quickAdd = false; edited = it }, { profile, key ->
+        quickAdd = false
+        vm.saveProfile(profile, key, null)
+        showModels = profile
+    })
     if (notices) AlertDialog(onDismissRequest = { notices = false }, title = { Text("Codex license and notices") },
         text = {
             val text = remember {
@@ -166,6 +176,45 @@ import java.util.Locale
             { verifyModel = null }) { vm.verifyAgentProfile(model) }
     }
     deleting?.let { profile -> Confirm("Remove ${profile.name} and its stored credentials?", { deleting = null }) { vm.deleteProfile(profile) } }
+}
+
+@Composable private fun QuickProviderDialog(dismiss: () -> Unit, manual: (ProviderProfile) -> Unit,
+    save: (ProviderProfile, String) -> Unit) {
+    var key by remember { mutableStateOf("") }
+    var explicit by remember { mutableStateOf<Provider?>(null) }
+    var choose by remember { mutableStateOf(false) }
+    val inferred = suggestedProvider(normalizeProviderKey(key))
+    val provider = explicit ?: inferred
+    AlertDialog(onDismissRequest = dismiss, title = { Text(t("Provider setup", "API ekle")) }, text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(key, { key = it; explicit = null }, Modifier.fillMaxWidth(),
+                label = { Text(t("Paste API key", "API anahtarını yapıştır")) }, singleLine = true,
+                visualTransformation = PasswordVisualTransformation())
+            if (provider != null) {
+                Text(t("Detected / selected: ", "Algılanan / seçilen: ") + provider.name.replace('_', ' '), color = mint)
+                Text(runCatching { quickProviderSettings(provider).base().host }.getOrDefault(""), color = muted)
+            } else if (key.isNotBlank()) Text(t("This key has no unique provider prefix. Choose its provider; we never test a secret on unrelated services.",
+                "Bu anahtarın ayırt edici ön eki yok. Sağlayıcısını seç; anahtar başka servislere gönderilmez."), color = muted)
+            Box {
+                TextButton(onClick = { choose = true }) { Text(t("Choose provider", "Sağlayıcı seç") + " ▾") }
+                DropdownMenu(choose, { choose = false }) {
+                    Provider.entries.filter { it !in setOf(Provider.CUSTOM, Provider.OLLAMA, Provider.LM_STUDIO) }.forEach { item ->
+                        DropdownMenuItem(text = { Text(item.name.replace('_', ' ')) }, onClick = { explicit = item; choose = false })
+                    }
+                }
+            }
+            Text(t("Models are fetched after connecting. No paid inference test is sent automatically.",
+                "Bağlantı sonrası modeller listelenir. Otomatik ücretli sohbet testi yapılmaz."), color = muted)
+            TextButton(onClick = { manual(ProviderProfile(settings = provider?.let(::quickProviderSettings) ?: ProviderSettings())) }) {
+                Text(t("Custom endpoint / advanced", "Özel adres / gelişmiş"))
+            }
+        }
+    }, confirmButton = {
+        Button(onClick = {
+            val selected = provider ?: return@Button
+            save(ProviderProfile(name = selected.name.replace('_', ' '), settings = quickProviderSettings(selected)), normalizeProviderKey(key))
+        }, enabled = provider != null && normalizeProviderKey(key).isNotBlank()) { Text(t("Connect", "Bağlan")) }
+    }, dismissButton = { TextButton(dismiss) { Text(t("Cancel", "İptal")) } })
 }
 
 @Composable private fun ProfileChoice(label: String, profiles: List<ProviderProfile>, id: String,

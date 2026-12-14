@@ -23,7 +23,7 @@ internal fun ModelCatalogList(profile: ProviderProfile, busy: Boolean, refresh: 
         catalog.filter {
             (query.isBlank() || it.id.contains(query.trim(), true) || it.name.contains(query.trim(), true)) &&
                 (!onlyFavorites || it.id in profile.favoriteModels)
-        }.sortedWith(compareByDescending<DiscoveredModel> { it.id in profile.favoriteModels }.thenBy { it.id.lowercase() })
+        }.sortedWith(compareByDescending<DiscoveredModel> { it.id == profile.settings.model }.thenByDescending { it.id in profile.favoriteModels }.thenByDescending { it.tools == true }.thenBy { it.id.lowercase() })
     }
     Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
         Input(query, { query = it }, t("Search model ID or name", "Model adı veya kimliği ara"))
