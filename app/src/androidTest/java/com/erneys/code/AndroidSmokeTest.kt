@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -16,6 +17,35 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class AndroidSmokeTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    @Test fun usageMigrationRetainsExistingData() = runBlocking {
+        val name = "migration-smoke"
+        context.deleteDatabase(name)
+        val fixture = InstrumentationRegistry.getInstrumentation().context.assets
+            .open("com.erneys.code.IdeDatabase/1.json").bufferedReader().use { it.readText() }
+        val schema = json.parseToJsonElement(fixture).jsonObject.child("database")
+        context.openOrCreateDatabase(name, 0, null).use { original ->
+            schema.arr("entities").map { it.jsonObject }.forEach { table ->
+                original.execSQL(table.str("createSql").replace("\${TABLE_NAME}", table.str("tableName")))
+                table.arr("indices").map { it.jsonObject }.forEach { index ->
+                    original.execSQL(index.str("createSql").replace("\${TABLE_NAME}", table.str("tableName")))
+                }
+            }
+            original.execSQL("INSERT INTO usage (provider,model,input,output,cached,usd,timestamp) VALUES ('BEDROCK','fixture',100,40,10,0.01,10)")
+            original.version = 1
+        }
+        val updated = Room.databaseBuilder(context, IdeDatabase::class.java, name).addMigrations(usageMigration).build()
+        try {
+            val amount = withContext(Dispatchers.IO) { updated.dao().allUsage().first().single() }
+            assertEquals(100L, amount.input)
+            assertNull(amount.profileId)
+            assertEquals(0L, amount.reasoning)
+        } finally {
+            updated.close()
+            context.deleteDatabase(name)
+        }
+        Unit
+    }
 
     @Test fun launchAndRecreateActivity() {
         ActivityScenario.launch(MainActivity::class.java).use { it.recreate() }

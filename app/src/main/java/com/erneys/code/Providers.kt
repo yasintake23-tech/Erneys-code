@@ -105,8 +105,8 @@ data class ProviderSettings(
 
 @Serializable
 data class Turn(val role: String, val text: String)
-data class Tokens(val input: Long? = null, val output: Long? = null, val cached: Long? = null) {
-    fun merge(other: Tokens) = Tokens(other.input ?: input, other.output ?: output, other.cached ?: cached)
+data class Tokens(val input: Long? = null, val output: Long? = null, val cached: Long? = null, val reasoning: Long? = null) {
+    fun merge(other: Tokens) = Tokens(other.input ?: input, other.output ?: output, other.cached ?: cached, other.reasoning ?: reasoning)
 }
 sealed interface InferenceEvent {
     data class Text(val value: String) : InferenceEvent
@@ -360,12 +360,14 @@ internal fun events(protocol: Protocol, chunk: JsonObject, name: String, stream:
                 item.objectOrEmpty().arr("content").forEach { text(it.objectOrEmpty().str("text")) }
             }
             val usage = if (stream) chunk.obj("response").obj("usage") else chunk.obj("usage")
-            tokens(Tokens(usage.num("input_tokens"), usage.num("output_tokens"), usage.obj("input_tokens_details").num("cached_tokens")))
+            tokens(Tokens(usage.num("input_tokens"), usage.num("output_tokens"), usage.obj("input_tokens_details").num("cached_tokens"),
+                usage.obj("output_tokens_details").num("reasoning_tokens")))
         }
         Protocol.CHAT -> {
             chunk.arr("choices").firstOrNull()?.objectOrEmpty()?.let { text(it.obj(if (stream) "delta" else "message").str("content")) }
             val usage = chunk.obj("usage")
-            tokens(Tokens(usage.num("prompt_tokens"), usage.num("completion_tokens"), usage.obj("prompt_tokens_details").num("cached_tokens")))
+            tokens(Tokens(usage.num("prompt_tokens"), usage.num("completion_tokens"), usage.obj("prompt_tokens_details").num("cached_tokens"),
+                usage.obj("completion_tokens_details").num("reasoning_tokens")))
         }
         Protocol.MESSAGES -> {
             if (type == "content_block_delta") text(chunk.obj("delta").str("text"))
@@ -389,7 +391,7 @@ internal fun events(protocol: Protocol, chunk: JsonObject, name: String, stream:
             val usage = chunk.obj("usageMetadata")
             tokens(Tokens(usage.num("promptTokenCount"), usage.num("candidatesTokenCount")?.let {
                 it + (usage.num("thoughtsTokenCount") ?: 0)
-            }, usage.num("cachedContentTokenCount")))
+            }, usage.num("cachedContentTokenCount"), usage.num("thoughtsTokenCount")))
         }
     }
 }

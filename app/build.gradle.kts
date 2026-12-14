@@ -23,6 +23,7 @@ android {
     }
     buildFeatures { compose = true }
     sourceSets.getByName("main").assets.srcDir(rootProject.file("native/licenses"))
+    sourceSets.getByName("androidTest").assets.srcDir(file("schemas"))
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

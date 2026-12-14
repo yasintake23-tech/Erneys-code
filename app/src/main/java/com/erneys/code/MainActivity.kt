@@ -1021,17 +1021,17 @@ private fun Ide(vm: IdeModel) {
     val clock = java.time.ZoneId.systemDefault()
     val day = java.time.LocalDate.now().atStartOfDay(clock).toInstant().toEpochMilli()
     val month = java.time.LocalDate.now().withDayOfMonth(1).atStartOfDay(clock).toInstant().toEpochMilli()
-    val total = usage.sumOf { it.usd ?: 0.0 }
+    val profileSpending = usage.filter { it.profileId == profile?.id && it.profileId != null }.sumOf { it.usd ?: 0.0 }
     fun money(value: Double) = String.format(Locale.US, "\$%.5f", value)
     LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
             Title(stringResource(R.string.usage), "Device-recorded estimates from configured prices")
             Block {
                 Text("${usage.size} requests · ${usage.sumOf { it.input }} input · ${usage.sumOf { it.output }} output tokens")
-                Text("${usage.sumOf { it.cached }} cached input tokens reported")
+                Text("${usage.sumOf { it.cached }} cached input · ${usage.sumOf { it.reasoning }} reasoning tokens reported")
                 Text("Today ${money(usage.filter { it.timestamp >= day }.sumOf { it.usd ?: 0.0 })}")
                 Text("This month ${money(usage.filter { it.timestamp >= month }.sumOf { it.usd ?: 0.0 })}")
-                profile?.settings?.startingCredit?.let { Text("Estimated remaining manual credit ${money(it - total)}", color = mint) }
+                profile?.settings?.startingCredit?.let { Text("Estimated remaining manual credit ${money(it - profileSpending)}", color = mint) }
                 Text("AWS billing balance is not queried.", color = muted)
             }
         }

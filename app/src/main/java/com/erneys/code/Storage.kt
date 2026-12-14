@@ -7,6 +7,8 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.room.*
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.Serializable
@@ -56,7 +58,9 @@ data class Usage(
     val cached: Long,
     val usd: Double?,
     val timestamp: Long = System.currentTimeMillis(),
-    @PrimaryKey(autoGenerate = true) val id: Long = 0
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val profileId: String? = null,
+    @ColumnInfo(defaultValue = "0") val reasoning: Long = 0
 )
 
 @Dao
@@ -65,7 +69,7 @@ interface IdeDao {
     @Query("SELECT * FROM messages WHERE conversationId = :id ORDER BY sequence") fun messages(id: String): Flow<List<Message>>
     @Query("SELECT * FROM messages WHERE conversationId = :id ORDER BY sequence DESC LIMIT 80") suspend fun tail(id: String): List<Message>
     @Query("SELECT * FROM usage ORDER BY timestamp DESC") fun allUsage(): Flow<List<Usage>>
-    @Query("SELECT COALESCE(SUM(usd), 0) FROM usage WHERE timestamp >= :since") suspend fun spend(since: Long): Double
+    @Query("SELECT COALESCE(SUM(usd), 0) FROM usage WHERE timestamp >= :since AND profileId = :profile") suspend fun spend(since: Long, profile: String): Double
     @Upsert suspend fun save(conversation: Conversation)
     @Insert suspend fun append(message: Message): Long
     @Update suspend fun update(message: Message)
@@ -82,7 +86,14 @@ interface IdeDao {
     }
 }
 
-@Database(entities = [Conversation::class, Message::class, Usage::class], version = 1, exportSchema = true)
+internal val usageMigration = object : Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE usage ADD COLUMN profileId TEXT")
+        db.execSQL("ALTER TABLE usage ADD COLUMN reasoning INTEGER NOT NULL DEFAULT 0")
+    }
+}
+
+@Database(entities = [Conversation::class, Message::class, Usage::class], version = 2, exportSchema = true)
 abstract class IdeDatabase : RoomDatabase() {
     abstract fun dao(): IdeDao
 }

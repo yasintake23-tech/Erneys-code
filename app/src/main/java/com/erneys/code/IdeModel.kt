@@ -19,7 +19,7 @@ data class Tab(val path: String, val original: String, val text: String)
 data class ConversationArchive(val conversation: Conversation, val messages: List<Message>)
 
 class IdeModel(private val app: Application) : AndroidViewModel(app) {
-    private val db = Room.databaseBuilder(app, IdeDatabase::class.java, "erneys.db").build()
+    private val db = Room.databaseBuilder(app, IdeDatabase::class.java, "erneys.db").addMigrations(usageMigration).build()
     val dao = db.dao()
     val prefs = Preferences(app)
     val vault by lazy { Vault(app) }
@@ -62,7 +62,11 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
     private var workspaceTask: Job? = null
     private val draftTasks = mutableMapOf<String, Job>()
     private var runtime: CodexRuntime? = null
-    private var sessionCost = 0.0
+    private val sessionCosts = java.util.concurrent.ConcurrentHashMap<String, Double>()
+    private fun costFor(profile: ProviderProfile) = sessionCosts[profile.id] ?: 0.0
+    private fun recordSessionCost(profile: ProviderProfile, cost: Double?) {
+        if (cost != null) sessionCosts.merge(profile.id, cost, Double::plus)
+    }
     private var rememberedProfile = ""
     private var activeAgentThread = ""
     private var activeAgentTurn = ""
@@ -256,7 +260,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         val secret = profiles.secret(profile)
         val settings = profile.settings.copy(maxTokens = minOf(profile.settings.maxTokens, 256))
         enforceBudget(settings.copy(maxTokens = settings.maxTokens * 3), settings.context.toLong() * 3,
-            sessionCost, dao.spend(startOfDay()))
+            costFor(profile), dao.spend(startOfDay(), profile.id))
         val challenge = "ERNEYS-" + id().take(8)
         val called = java.util.concurrent.atomic.AtomicBoolean()
         val probeTools = buildJsonArray { addJsonObject {
@@ -288,7 +292,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                             "thread/tokenUsage/updated" -> {
                                 val total = data.child("tokenUsage").child("total")
                                 fun get(name: String) = (total[name] as? JsonPrimitive)?.longOrNull
-                                usage = Tokens(get("inputTokens"), get("outputTokens"), get("cachedInputTokens"))
+                                usage = Tokens(get("inputTokens"), get("outputTokens"), get("cachedInputTokens"), get("reasoningOutputTokens"))
                             }
                             "turn/completed" -> complete.complete(data.child("turn").str("status"))
                         }
@@ -319,8 +323,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                         val output = usage.output ?: 0
                         if (input + output > 0) {
                             val cost = estimate(settings, input, output)
-                            sessionCost += cost ?: 0.0
-                            dao.record(Usage(null, settings.provider.name, settings.model, input, output, usage.cached ?: 0, cost))
+                            recordSessionCost(profile, cost)
+                            dao.record(Usage(null, settings.provider.name, settings.model, input, output, usage.cached ?: 0, cost, profileId = profile.id, reasoning = usage.reasoning ?: 0))
                         }
                     }
                 }
@@ -407,7 +411,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         }
         while (context.first().role == "assistant") context.removeAt(0)
         val predictedInput = context.sumOf { roughTokens(it.text) + 8 }
-        enforceBudget(settings, predictedInput, sessionCost, dao.spend(startOfDay()))
+        enforceBudget(settings, predictedInput, costFor(profile), dao.spend(startOfDay(), profile.id))
         if (replaceFrom != null) dao.truncate(thread.id, replaceFrom)
         if (!existingUser) dao.append(Message(thread.id, "user", prompt))
         val accumulator = StringBuilder()
@@ -443,8 +447,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 val input = counts.input ?: predictedInput
                 val output = counts.output ?: roughTokens(returned)
                 val cost = estimate(settings, input, output)
-                sessionCost += cost ?: 0.0
-                dao.record(Usage(thread.id, settings.provider.name, settings.model, input, output, counts.cached ?: 0, cost))
+                recordSessionCost(profile, cost)
+                dao.record(Usage(thread.id, settings.provider.name, settings.model, input, output, counts.cached ?: 0, cost, profileId = profile.id, reasoning = counts.reasoning ?: 0))
             }
         }
     }
@@ -503,7 +507,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         toolHost.mode = mode
         // Reserve for all brokered steps up front because a Codex turn may make multiple inference calls.
         val ceiling = settings.copy(maxTokens = Math.multiplyExact(settings.maxTokens, 13))
-        enforceBudget(ceiling, settings.context.toLong() * 13, sessionCost, dao.spend(startOfDay()))
+        enforceBudget(ceiling, settings.context.toLong() * 13, costFor(profile), dao.spend(startOfDay(), profile.id))
         runtime?.close()
         val native = CodexRuntime.start(app, viewModelScope, profile, secret) { method, params ->
             withContext(Dispatchers.IO) {
@@ -536,7 +540,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                         val usage = data.child("tokenUsage").child("last")
                         fun token(field: String) = (usage[field] as? JsonPrimitive)?.longOrNull ?: 0
                         counts = Tokens((counts.input ?: 0) + token("inputTokens"),
-                            (counts.output ?: 0) + token("outputTokens"), (counts.cached ?: 0) + token("cachedInputTokens"))
+                            (counts.output ?: 0) + token("outputTokens"), (counts.cached ?: 0) + token("cachedInputTokens"),
+                            (counts.reasoning ?: 0) + token("reasoningOutputTokens"))
                     }
                     "turn/completed" -> {
                         val turn = data.child("turn")
@@ -584,8 +589,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 val output = counts.output ?: 0
                 if (input + output > 0) {
                     val cost = estimate(settings, input, output)
-                    sessionCost += cost ?: 0.0
-                    dao.record(Usage(session.value, settings.provider.name, settings.model, input, output, counts.cached ?: 0, cost))
+                    recordSessionCost(profile, cost)
+                    dao.record(Usage(session.value, settings.provider.name, settings.model, input, output, counts.cached ?: 0, cost, profileId = profile.id, reasoning = counts.reasoning ?: 0))
                 }
             }
             native.close()
