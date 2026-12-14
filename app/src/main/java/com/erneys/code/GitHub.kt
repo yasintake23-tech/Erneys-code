@@ -7,6 +7,12 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import kotlinx.serialization.json.*
 import org.eclipse.jgit.api.Git
 import org.eclipse.jgit.diff.DiffFormatter
+import org.eclipse.jgit.dircache.DirCacheIterator
+import org.eclipse.jgit.revwalk.RevWalk
+import org.eclipse.jgit.treewalk.CanonicalTreeParser
+import org.eclipse.jgit.treewalk.EmptyTreeIterator
+import org.eclipse.jgit.treewalk.FileTreeIterator
+import org.eclipse.jgit.treewalk.filter.PathFilter
 import org.eclipse.jgit.lib.ProgressMonitor
 import org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider
 import java.io.ByteArrayOutputStream
@@ -113,12 +119,25 @@ class LocalGit(private val root: File) {
     fun diff(path: String, staged: Boolean): String = open().use { git ->
         val output = BoundedDiff()
         DiffFormatter(output).use { formatter ->
-            formatter.setRepository(git.repository)
-            val cmd = git.diff().setCached(staged)
-            if (path.isNotBlank()) cmd.setPathFilter(org.eclipse.jgit.treewalk.filter.PathFilter.create(path))
-            cmd.call().take(100).forEach {
-                if (output.size() < 160_000) formatter.format(it)
+            val repository = git.repository
+            formatter.setRepository(repository)
+            formatter.setBinaryFileThreshold(200_000)
+            if (path.isNotBlank()) formatter.pathFilter = PathFilter.create(path)
+            val index = DirCacheIterator(repository.readDirCache())
+            val entries = if (staged) {
+                val head = repository.resolve("HEAD")
+                val before = if (head == null) EmptyTreeIterator() else {
+                    RevWalk(repository).use { walk ->
+                        repository.newObjectReader().use { reader ->
+                            CanonicalTreeParser().apply { reset(reader, walk.parseCommit(head).tree) }
+                        }
+                    }
+                }
+                formatter.scan(before, index)
+            } else {
+                formatter.scan(index, FileTreeIterator(repository))
             }
+            entries.asSequence().take(100).takeWhile { output.size() < 160_000 }.forEach(formatter::format)
         }
         output.toString(Charsets.UTF_8.name())
     }

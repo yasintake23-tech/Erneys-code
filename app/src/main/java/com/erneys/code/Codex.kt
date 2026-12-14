@@ -132,14 +132,14 @@ class CodexRuntime private constructor(
 
     companion object {
         fun executable(context: Context) = File(context.applicationInfo.nativeLibraryDir, "libcodex_app_server.so")
-        fun compatible(settings: ProviderSettings) = settings.protocol in setOf(Protocol.RESPONSES, Protocol.CHAT)
+        fun compatible(settings: ProviderSettings) = settings.protocol in setOf(Protocol.RESPONSES, Protocol.CHAT, Protocol.MESSAGES)
         fun start(context: Context, scope: CoroutineScope, profile: ProviderProfile, secret: ProfileSecret,
                   requestLimit: Int = 13, onRequest: suspend (String, JsonObject) -> JsonObject): CodexRuntime {
             val binary = executable(context)
             check(binary.isFile && binary.canExecute()) { "Codex ARM64 executable is missing from this build" }
             val settings = profile.settings
             settings.validate()
-            check(compatible(settings)) { "This Codex build requires a Responses or Chat Completions profile" }
+            check(compatible(settings)) { "This Codex build requires a Responses, Chat Completions or Messages profile" }
             check(secret.key.isNotBlank() || settings.provider.optionalKey) { "Save an API key first" }
             validateHeaders(secret.headers)
             val home = File(context.noBackupFilesDir, "codex/${profile.id}-${profile.destination()}").apply { mkdirs() }
@@ -176,9 +176,14 @@ class CodexRuntime private constructor(
                 appendLine("request_max_retries = 0")
                 appendLine("stream_max_retries = 0")
                 appendLine("stream_idle_timeout_ms = ${settings.timeout * 1000}")
-                if (secret.key.isNotBlank()) appendLine("env_key = \"ERNEYS_PROVIDER_KEY\"")
-                if (secret.headers.isNotEmpty()) {
+                if (secret.key.isNotBlank() && settings.protocol != Protocol.MESSAGES) appendLine("env_key = \"ERNEYS_PROVIDER_KEY\"")
+                if (settings.protocol == Protocol.MESSAGES) {
+                    appendLine("[model_providers.erneys.http_headers]")
+                    appendLine("anthropic-version = \"2023-06-01\"")
+                }
+                if (secret.headers.isNotEmpty() || settings.protocol == Protocol.MESSAGES) {
                     appendLine("[model_providers.erneys.env_http_headers]")
+                    if (settings.protocol == Protocol.MESSAGES) appendLine("x-api-key = \"ERNEYS_PROVIDER_KEY\"")
                     secret.headers.keys.forEachIndexed { index, name ->
                         appendLine("${quoted(name)} = \"ERNEYS_HEADER_$index\"")
                     }
@@ -202,6 +207,10 @@ class CodexRuntime private constructor(
                             environment()["ERNEYS_CHAT_USAGE"] = "1"
                         }
                         if (settings.reasoning.isNotBlank()) environment()["ERNEYS_CHAT_REASONING"] = settings.reasoning
+                        settings.temperature?.let { environment()["ERNEYS_CHAT_TEMPERATURE"] = it.toString() }
+                    }
+                    if (settings.protocol == Protocol.MESSAGES) {
+                        environment()["ERNEYS_ANTHROPIC_MESSAGES"] = "1"
                         settings.temperature?.let { environment()["ERNEYS_CHAT_TEMPERATURE"] = it.toString() }
                     }
                     secret.headers.values.forEachIndexed { index, value -> environment()["ERNEYS_HEADER_$index"] = value }

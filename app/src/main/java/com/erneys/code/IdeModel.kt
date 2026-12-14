@@ -493,7 +493,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun agent(prompt: String, mode: AgentMode, resume: String? = null, approved: ProviderProfile? = null) = runTask {
-        val profile = approved ?: profileFor(mode) ?: error("Select a Responses or Chat Completions provider")
+        val profile = approved ?: profileFor(mode) ?: error("Select a Responses, Chat Completions or Messages provider")
         val settings = profile.settings
         val name = project.value.ifBlank { error("Open a workspace first") }
         require(prompt.isNotBlank() && roughTokens(prompt) <= settings.context / 3)

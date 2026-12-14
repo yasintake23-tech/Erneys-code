@@ -539,7 +539,7 @@ private fun Ide(vm: IdeModel) {
     ScrollPage {
         Title(stringResource(R.string.agent), project.ifBlank { "Open a workspace to use Codex" })
         Text(if (profile?.settings?.let(CodexRuntime::compatible) == true) "OpenAI Codex App Server · ${profile?.settings?.protocol?.name.orEmpty()}"
-            else "Select a Responses or Chat Completions profile for Codex sessions", color = muted)
+            else "Select a Responses, Chat Completions or Messages profile for Codex sessions", color = muted)
         if (session.isNotBlank()) Text(session, color = muted, fontFamily = FontFamily.Monospace)
         Controls { AgentMode.entries.forEach { value ->
             FilterChip(selected = mode == value, onClick = { mode = value }, label = { Text(value.name) }, enabled = !busy)

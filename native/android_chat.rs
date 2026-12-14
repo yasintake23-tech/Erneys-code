@@ -95,6 +95,63 @@ pub(super) fn request(body: &Value, token_parameter: &str, report_usage: bool) -
     Ok(translated)
 }
 
+pub(super) fn messages_request(body: &Value) -> Result<Value, ApiError> {
+    let chat = request(body, "max_tokens", false)?;
+    let mut system = Vec::new();
+    let mut messages: Vec<Value> = Vec::new();
+    for message in chat["messages"].as_array().into_iter().flatten() {
+        let role = value_str(&message["role"]);
+        if role == "system" {
+            system.push(value_str(&message["content"]));
+            continue;
+        }
+        let mut blocks = Vec::new();
+        if role == "tool" {
+            blocks.push(json!({
+                "type":"tool_result","tool_use_id":message["tool_call_id"],"content":message["content"]
+            }));
+        } else {
+            if let Some(text) = message["content"].as_str().filter(|text| !text.is_empty()) {
+                blocks.push(json!({"type":"text","text":text}));
+            }
+            for call in message["tool_calls"].as_array().into_iter().flatten() {
+                let arguments: Value = serde_json::from_str(value_str(&call["function"]["arguments"]))
+                    .map_err(|_| error("Invalid Anthropic tool arguments"))?;
+                blocks.push(json!({
+                    "type":"tool_use","id":call["id"],
+                    "name":call["function"]["name"],"input":arguments
+                }));
+            }
+        }
+        if blocks.is_empty() {
+            continue;
+        }
+        let role = if role == "assistant" { "assistant" } else { "user" };
+        if let Some(previous) = messages.last_mut().filter(|previous| previous["role"] == role) {
+            previous["content"].as_array_mut()
+                .ok_or_else(|| error("Invalid Anthropic conversation state"))?.extend(blocks);
+        } else {
+            messages.push(json!({"role":role,"content":blocks}));
+        }
+    }
+    let mut target = json!({
+        "model":chat["model"],"max_tokens":chat["max_tokens"],"messages":messages,"stream":true
+    });
+    if !system.is_empty() {
+        target["system"] = json!(system.join("\n\n"));
+    }
+    if !chat["temperature"].is_null() {
+        target["temperature"] = chat["temperature"].clone();
+    }
+    if let Some(tools) = chat["tools"].as_array() {
+        target["tools"] = json!(tools.iter().map(|tool| {
+            let definition = &tool["function"];
+            json!({"name":definition["name"],"description":definition["description"],"input_schema":definition["parameters"]})
+        }).collect::<Vec<_>>());
+    }
+    Ok(target)
+}
+
 #[derive(Default)]
 struct Call {
     id: String,
@@ -109,6 +166,7 @@ struct Accumulator {
     text: String,
     usage: Option<TokenUsage>,
     finished: bool,
+    messages_cache_writes: i64,
 }
 
 impl Accumulator {
@@ -185,6 +243,77 @@ impl Accumulator {
         Ok(events)
     }
 
+    fn push_messages(&mut self, payload: &str) -> Result<Vec<ResponseEvent>, ApiError> {
+        if payload.len() > 2_000_000 {
+            return Err(error("Messages event exceeds the Android size limit"));
+        }
+        let event: Value = serde_json::from_str(payload).map_err(|_| error("Invalid Messages event"))?;
+        match value_str(&event["type"]) {
+            "error" => return Err(error("The Messages provider rejected the stream")),
+            "message_start" => {
+                self.response_id = value_str(&event["message"]["id"]).to_owned();
+                let usage = &event["message"]["usage"];
+                self.messages_cache_writes = usage["cache_creation_input_tokens"].as_i64().unwrap_or_default();
+                let cached = usage["cache_read_input_tokens"].as_i64().unwrap_or_default();
+                let input = usage["input_tokens"].as_i64().unwrap_or_default() + cached + self.messages_cache_writes;
+                let output = usage["output_tokens"].as_i64().unwrap_or_default();
+                self.usage = Some(TokenUsage { input_tokens: input, cached_input_tokens: cached,
+                    output_tokens: output, reasoning_output_tokens: 0, total_tokens: input + output });
+            }
+            "content_block_start" if event["content_block"]["type"] == "tool_use" => {
+                let index = event["index"].as_u64().filter(|index| *index < 32)
+                    .ok_or_else(|| error("Invalid Messages tool call index"))?;
+                let tool = &event["content_block"];
+                self.calls.insert(index, Call { id: value_str(&tool["id"]).to_owned(),
+                    name: value_str(&tool["name"]).to_owned(), arguments: String::new() });
+            }
+            "content_block_delta" if event["delta"]["type"] == "input_json_delta" => {
+                let index = event["index"].as_u64().ok_or_else(|| error("Missing Messages tool call index"))?;
+                let call = self.calls.get_mut(&index).ok_or_else(|| error("Messages tool delta has no tool call"))?;
+                call.arguments.push_str(value_str(&event["delta"]["partial_json"]));
+                if call.arguments.len() > 70_000 {
+                    return Err(error("Messages tool arguments exceed the Android size limit"));
+                }
+            }
+            "content_block_delta" if event["delta"]["type"] == "text_delta" => {
+                // Reuse the same text event normalization and size limits.
+                return self.push(&json!({"choices":[{"delta":{"content":event["delta"]["text"]}}]}).to_string());
+            }
+            "content_block_stop" => {
+                if let Some(call) = event["index"].as_u64().and_then(|index| self.calls.get_mut(&index)) {
+                    if call.arguments.is_empty() {
+                        call.arguments = "{}".to_owned();
+                    }
+                }
+            }
+            "message_delta" => {
+                if let Some(reason) = event["delta"]["stop_reason"].as_str() {
+                    if !matches!(reason, "end_turn" | "tool_use" | "stop_sequence") {
+                        return Err(error("Messages ended before completing its response"));
+                    }
+                    self.finished = true;
+                }
+                if let Some(usage) = self.usage.as_mut() {
+                    if let Some(output) = event["usage"]["output_tokens"].as_i64() {
+                        usage.output_tokens = output;
+                    }
+                    if let Some(cached) = event["usage"]["cache_read_input_tokens"].as_i64() {
+                        usage.cached_input_tokens = cached;
+                    }
+                    if let Some(writes) = event["usage"]["cache_creation_input_tokens"].as_i64() {
+                        self.messages_cache_writes = writes;
+                    }
+                    if let Some(input) = event["usage"]["input_tokens"].as_i64() {
+                        usage.input_tokens = input + usage.cached_input_tokens + self.messages_cache_writes;
+                    }
+                    usage.total_tokens = usage.input_tokens + usage.output_tokens;
+                }
+            }
+            _ => {}
+        }
+        Ok(Vec::new())
+    }
+
     fn finish(self) -> Result<Vec<ResponseEvent>, ApiError> {
         if !self.finished || self.response_id.is_empty() {
             return Err(error("Chat stream closed before a complete response"));
@@ -194,7 +323,7 @@ impl Accumulator {
             events.push(ResponseEvent::OutputItemDone(self.message()));
         }
         for call in self.calls.into_values() {
-            if call.id.is_empty() || call.name.is_empty() ||
+            if call.id.is_empty() || call.name.is_empty() || call.id.len() > 200 || call.name.len() > 100 ||
                 !serde_json::from_str::<Value>(&call.arguments).is_ok_and(|args| args.is_object()) {
                 return Err(error("Invalid Chat Completions function call"));
             }
@@ -208,7 +337,7 @@ impl Accumulator {
     }
 }
 
-pub(super) fn stream(response: StreamResponse, idle: Duration) -> ResponseStream {
+pub(super) fn stream(response: StreamResponse, idle: Duration, messages: bool) -> ResponseStream {
     let (tx, rx_event) = mpsc::channel(32);
     tokio::spawn(async move {
         let result = async {
@@ -223,7 +352,8 @@ pub(super) fn stream(response: StreamResponse, idle: Duration) -> ResponseStream
                 let Some(event) = next.map_err(|_| error("Chat stream timed out"))? else { break; };
                 let event = event.map_err(|_| error("Chat stream transport failed"))?;
                 if event.data == "[DONE]" { break; }
-                for event in state.push(&event.data)? {
+                let normalized = if messages { state.push_messages(&event.data) } else { state.push(&event.data) }?;
+                for event in normalized {
                     if tx.send(Ok(event)).await.is_err() { return Ok(()); }
                 }
             }
@@ -260,6 +390,37 @@ mod tests {
         assert_eq!(result["messages"][3]["content"], "contents");
         assert_eq!(result["max_tokens"], 100);
         assert_eq!(result["stream_options"]["include_usage"], true);
+    }
+
+    #[test]
+    fn maps_messages_tools_and_streamed_results() {
+        let body = json!({
+            "model":"test","max_output_tokens":100,"instructions":"Test",
+            "input":[
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"Read"}]},
+                {"type":"function_call","call_id":"toolu_1","name":"read_file","arguments":"{}"},
+                {"type":"function_call_output","call_id":"toolu_1","output":"contents"}
+            ],
+            "tools":[{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object"}}]
+        });
+        let result = messages_request(&body).unwrap();
+        assert_eq!(result["messages"][1]["content"][0]["type"], "tool_use");
+        assert_eq!(result["messages"][2]["content"][0]["tool_use_id"], "toolu_1");
+        assert_eq!(result["tools"][0]["input_schema"]["type"], "object");
+
+        let mut state = Accumulator::default();
+        for event in [
+            r#"{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":15,"cache_read_input_tokens":2}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file","input":{}}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{"path":"a.kt"}"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":8}}"#,
+        ] {
+            state.push_messages(event).unwrap();
+        }
+        let output = state.finish().unwrap();
+        assert!(matches!(&output[0], ResponseEvent::OutputItemDone(ResponseItem::FunctionCall { call_id, .. }) if call_id == "toolu_1"));
+        assert!(matches!(&output[1], ResponseEvent::Completed { token_usage: Some(usage), .. } if usage.input_tokens == 17 && usage.output_tokens == 8));
     }
 
     #[test]
