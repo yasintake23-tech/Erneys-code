@@ -28,7 +28,10 @@ import kotlinx.coroutines.launch
     val scroll = rememberScrollState()
     DisposableEffect(client) { onDispose { client.disconnect() } }
     LaunchedEffect(transcript.length) { scroll.scrollTo(scroll.maxValue) }
-    fun send(value: String) { scope.launch(Dispatchers.IO) { client.send(value) } }
+    fun send(value: String) {
+        val target = client
+        scope.launch(Dispatchers.IO) { target.send(value) }
+    }
     Dialog(onDismissRequest = onClose) {
         Surface(shape = MaterialTheme.shapes.large) {
             Column(Modifier.fillMaxWidth().heightIn(max = 680.dp).verticalScroll(rememberScrollState()).padding(15.dp),
@@ -61,10 +64,12 @@ import kotlinx.coroutines.launch
                         }
                         Input(input, { input = it }, t("Command / input", "Komut / girdi"))
                         Controls {
-                            Button(onClick = { send(input + "\n"); input = "" }) { Text(t("Send", "Gönder")) }
+                            Button(onClick = { send(input + "\r"); input = "" }) { Text(t("Send", "Gönder")) }
                             TextButton(onClick = { send("\u0003") }) { Text("Ctrl+C") }
+                            TextButton(onClick = { send("\u0004") }) { Text("Ctrl+D") }
                             TextButton(onClick = { send("\t") }) { Text("Tab") }
                             TextButton(onClick = { send("\u001b[A") }) { Text("↑") }
+                            TextButton(onClick = { send("\u001b[B") }) { Text("↓") }
                         }
                     }
                     TextButton(onClick = { client.disconnect() }) { Text(t("Disconnect", "Bağlantıyı kes")) }

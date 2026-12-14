@@ -78,6 +78,7 @@ internal class BackgroundTaskController(private val context: Context) {
 
     fun release(lease: BackgroundLease) = synchronized(gate) {
         if (active.value?.id != lease.id) return@synchronized
+        currentJournal?.takeIf { it.pendingOperation.isNotBlank() }?.let { recovery.value = it.copy(phase = "interrupted") }
         if (store.getString("active_id", null) == lease.id && recovery.value == null) {
             if (!store.edit().clear().commit()) recovery.value = currentJournal ?: readJournal()
         }

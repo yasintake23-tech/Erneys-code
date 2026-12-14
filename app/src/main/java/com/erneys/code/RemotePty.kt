@@ -4,7 +4,6 @@ import com.jcraft.jsch.ChannelShell
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.update
 import java.io.ByteArrayInputStream
 
 /** Real remote SSH PTY. Password is ephemeral; no Vault, provider context, agent access or host-key bypass. */
@@ -14,6 +13,7 @@ internal class RemotePty {
     @Volatile private var shell: ChannelShell? = null
     val transcript = MutableStateFlow("")
     val status = MutableStateFlow("disconnected")
+    private val terminal = TerminalTranscript()
 
     fun connect(host: String, port: Int, user: String, knownHost: String, password: ByteArray) {
         try {
@@ -33,6 +33,7 @@ internal class RemotePty {
             connection.setConfig("PreferredAuthentications", "password")
             connection.setPassword(password)
             connection.connect(15_000)
+            password.fill(0)
             if (closed) return
             val channel = connection.openChannel("shell") as ChannelShell
             shell = channel
@@ -46,8 +47,7 @@ internal class RemotePty {
             while (!closed) {
                 val n = reader.read(buffer)
                 if (n < 0) break
-                val text = String(buffer, 0, n).filter { !it.isISOControl() || it == '\n' || it == '\r' || it == '\t' }
-                transcript.update { (it + text.replace("\r\n", "\n")).takeLast(64_000) }
+                transcript.value = terminal.append(String(buffer, 0, n))
             }
         } catch (e: Exception) {
             if (!closed) status.value = "connection_failed"
@@ -61,6 +61,7 @@ internal class RemotePty {
         val channel = shell ?: return
         if (!channel.isConnected || closed) return
         runCatching { channel.outputStream.write(text.toByteArray()); channel.outputStream.flush() }
+            .onFailure { if (!closed) status.value = "connection_failed"; disconnect() }
     }
     fun disconnect() {
         closed = true

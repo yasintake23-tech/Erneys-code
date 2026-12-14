@@ -40,7 +40,9 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     packaging.jniLibs.useLegacyPackaging = true
-    packaging.resources.excludes += setOf("META-INF/LICENSE*", "META-INF/NOTICE*", "META-INF/DEPENDENCIES")
+    // JSch and JSpecify share this JVM OSGi descriptor; Android does not load it.
+    packaging.resources.excludes += setOf("META-INF/LICENSE*", "META-INF/NOTICE*", "META-INF/DEPENDENCIES",
+        "META-INF/versions/9/OSGI-INF/MANIFEST.MF")
     lint { abortOnError = true }
 }
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }

@@ -12,7 +12,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -70,15 +73,23 @@ internal fun replacementIdea(pool: List<OrbitIdea>, current: List<OrbitIdea>, cu
     val ideas = remember(pool) { mutableStateListOf(*pool.take(3).toTypedArray()) }
     var cursor by remember(pool) { mutableIntStateOf(3) }
     val popping = remember { mutableStateListOf(false, false, false) }
+    var closing by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val dismissLabel = t("Close all ideas", "Tüm fikirleri kapat")
+    val replaceLabel = t("Replace idea", "Fikri değiştir")
+    fun closeAll() {
+        if (closing) return
+        closing = true
+        scope.launch { delay(280L); onClose() }
+    }
     val orbit = rememberInfiniteTransition(label = "idea-orbit")
     val rotation by orbit.animateFloat(0f, 360f, infiniteRepeatable(tween(24000, easing = LinearEasing)), label = "orbit")
-    Dialog(onDismissRequest = onClose) {
+    Dialog(onDismissRequest = { closeAll() }) {
         Surface(shape = MaterialTheme.shapes.extraLarge, color = panel) {
             Column(Modifier.fillMaxWidth().padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(t("✦ Fresh ideas", "✦ Yeni fikirler"), Modifier.weight(1f), color = mint, style = MaterialTheme.typography.titleMedium)
-                    TextButton(onClick = onClose) { Text("×", fontSize = 24.sp) }
+                    TextButton(onClick = { closeAll() }, enabled = !closing, modifier = Modifier.semantics { contentDescription = dismissLabel }) { Text("×", fontSize = 24.sp) }
                 }
                 BoxWithConstraints(Modifier.fillMaxWidth().height(310.dp), contentAlignment = Alignment.Center) {
                     val diameter = minOf(106.dp, maxWidth / 3.05f)
@@ -86,27 +97,30 @@ internal fun replacementIdea(pool: List<OrbitIdea>, current: List<OrbitIdea>, cu
                     Box(Modifier.size(radius * 2).border(1.dp, mint.copy(alpha = .18f), CircleShape))
                     ideas.forEachIndexed { index, idea ->
                         val angle = Math.toRadians((rotation + index * 120f - 90f).toDouble())
-                        val scale by animateFloatAsState(if (popping[index]) 1.34f else 1f, tween(230), label = "bubble-scale-$index")
-                        val alpha by animateFloatAsState(if (popping[index]) 0f else 1f, tween(230), label = "bubble-alpha-$index")
+                        val bursting = popping[index] || closing
+                        val progress by animateFloatAsState(if (bursting) 1f else 0f, tween(250, easing = FastOutSlowInEasing), label = "burst-$index")
+                        val scale = 1f + .34f * progress
+                        val alpha = 1f - progress
                         Box(Modifier.offset(radius * cos(angle).toFloat(), radius * sin(angle).toFloat()).size(diameter), contentAlignment = Alignment.Center) {
-                            if (popping[index]) {
-                                val progress by animateFloatAsState(1f, tween(250), label = "burst")
-                                Canvas(Modifier.size(diameter * 1.35f)) {
-                                    val spread = size.minDimension * (.28f + .18f * progress)
-                                    repeat(8) { i ->
-                                        val a = Math.toRadians((i * 45).toDouble())
-                                        drawCircle(mint.copy(alpha = .75f), radius = 3.dp.toPx(),
+                            if (bursting) {
+                                Canvas(Modifier.fillMaxSize()) {
+                                    val spread = size.minDimension * (.35f + .55f * progress)
+                                    repeat(12) { i ->
+                                        val a = Math.toRadians((i * 30).toDouble())
+                                        drawCircle(mint.copy(alpha = .9f * (1f - progress)), radius = (3.5f - 2.4f * progress).dp.toPx(),
                                             center = androidx.compose.ui.geometry.Offset(center.x + spread * cos(a).toFloat(), center.y + spread * sin(a).toFloat()))
                                     }
                                 }
                             }
                             Box(Modifier.fillMaxSize().graphicsLayer { scaleX = scale; scaleY = scale; this.alpha = alpha }
-                                .clip(CircleShape).background(mint.copy(alpha = .12f)).border(1.dp, mint.copy(alpha = .75f), CircleShape)
-                                .clickable(enabled = !popping[index]) { onChoose(idea.prompt) }, contentAlignment = Alignment.Center) {
+                                .clip(CircleShape).background(Brush.radialGradient(listOf(mint.copy(alpha = .25f), panel)))
+                                .border(1.dp, mint.copy(alpha = .75f), CircleShape).testTag("idea-bubble-$index")
+                                .clickable(enabled = !bursting) { onChoose(idea.prompt) }, contentAlignment = Alignment.Center) {
                                 Text(idea.title, Modifier.padding(horizontal = 9.dp, vertical = 17.dp), textAlign = TextAlign.Center,
                                     color = ink, fontSize = 12.sp, lineHeight = 14.sp, maxLines = 3)
                                 Box(Modifier.align(Alignment.TopEnd).padding(7.dp).size(26.dp).clip(CircleShape)
-                                    .background(panel).clickable(enabled = !popping[index]) {
+                                    .background(panel).testTag("replace-idea-$index").semantics { contentDescription = "$replaceLabel: ${idea.title}" }
+                                    .clickable(enabled = !bursting) {
                                         popping[index] = true
                                         scope.launch {
                                             delay(260L)
@@ -117,7 +131,8 @@ internal fun replacementIdea(pool: List<OrbitIdea>, current: List<OrbitIdea>, cu
                             }
                         }
                     }
-                    FilledTonalIconButton(onClick = onClose, modifier = Modifier.size(42.dp)) { Text("×", fontSize = 23.sp) }
+                    FilledTonalIconButton(onClick = { closeAll() }, enabled = !closing, modifier = Modifier.size(42.dp)
+                        .testTag("close-idea-orbit").semantics { contentDescription = dismissLabel }) { Text("×", fontSize = 23.sp) }
                 }
                 Text(t("Tap an idea to use it · × replaces one bubble", "Fikre dokun ve kullan · × ile tek balonu değiştir"), color = muted, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
                 Text(t("Local idea library · no API charge", "Yerel fikir kütüphanesi · API harcaması yok"), color = muted, style = MaterialTheme.typography.labelSmall)
