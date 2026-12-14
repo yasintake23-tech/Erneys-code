@@ -1,0 +1,127 @@
+package com.erneys.code
+
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlin.math.cos
+import kotlin.math.sin
+
+internal data class OrbitIdea(val title: String, val prompt: String)
+internal fun orbitIdeas(project: String, turkish: Boolean): List<OrbitIdea> {
+    val pairs = if (turkish) listOf(
+        "Akıllı hata avcısı" to "Projede hataları gerçek kanıtlarla incele ve regresyon testi öner.",
+        "Hızlı başlangıç" to "Uygulamanın başlangıç hızını ve yükleme performansını incele.",
+        "Yeni arayüz" to "Mevcut tasarımı koruyarak özgün ve erişilebilir bir arayüz özelliği öner.",
+        "Test laboratuvarı" to "Proje için otomatik birim ve entegrasyon test planı oluştur.",
+        "Bellek optimizasyonu" to "Bellek tüketimini azaltabilecek güvenli optimizasyonları araştır.",
+        "Akıllı arama" to "Projeye akıllı arama ve hızlı gezinme özelliği tasarla.",
+        "Çevrimdışı mod" to "Proje için güvenli çevrimdışı çalışma stratejisi öner.",
+        "Hata kurtarma" to "Kesintilere karşı veri ve görev kurtarma sistemi tasarla.",
+        "Geliştirici paneli" to "Ölçülebilir performans ve hata göstergeleri içeren panel tasarla.",
+        "Erişilebilirlik" to "Erişilebilirlik ve mobil kullanım için geliştirme fırsatlarını incele.",
+        "Sürüm otomasyonu" to "Güvenli sürüm ve derleme otomasyonu için plan hazırla.",
+        "Yaratıcı özellik" to "Projenin amacına uygun yenilikçi bir özellik tasarla."
+    ) else listOf(
+        "Bug hunter" to "Inspect likely bugs and propose regression tests with evidence.",
+        "Fast startup" to "Inspect startup and loading performance.",
+        "New interface" to "Design an accessible interface feature that preserves the existing visual style.",
+        "Test laboratory" to "Create a unit and integration test plan.",
+        "Memory tuning" to "Investigate safe memory optimizations.",
+        "Smart search" to "Design search and fast navigation.",
+        "Offline mode" to "Propose safe offline operation.",
+        "Recovery" to "Design task and data recovery.",
+        "Developer panel" to "Design measurable diagnostics and performance metrics.",
+        "Accessibility" to "Review mobile accessibility improvements.",
+        "Release automation" to "Plan safe release and build automation.",
+        "Creative feature" to "Design a novel feature suited to this project."
+    )
+    return pairs.map { (title, prompt) -> OrbitIdea(title, if (project.isBlank()) prompt else "$project: $prompt") }
+}
+
+internal fun replacementIdea(pool: List<OrbitIdea>, current: List<OrbitIdea>, cursor: Int): Pair<OrbitIdea, Int> {
+    require(pool.size > current.size)
+    for (offset in pool.indices) {
+        val next = Math.floorMod(cursor + offset, pool.size)
+        if (pool[next] !in current) return pool[next] to ((next + 1) % pool.size)
+    }
+    error("No replacement idea")
+}
+
+@Composable internal fun IdeaOrbitDialog(project: String, onClose: () -> Unit, onChoose: (String) -> Unit) {
+    val turkish = t("en", "tr") == "tr"
+    val pool = remember(project, turkish) { orbitIdeas(project, turkish).shuffled() }
+    val ideas = remember(pool) { mutableStateListOf(*pool.take(3).toTypedArray()) }
+    var cursor by remember(pool) { mutableIntStateOf(3) }
+    val popping = remember { mutableStateListOf(false, false, false) }
+    val scope = rememberCoroutineScope()
+    val orbit = rememberInfiniteTransition(label = "idea-orbit")
+    val rotation by orbit.animateFloat(0f, 360f, infiniteRepeatable(tween(24000, easing = LinearEasing)), label = "orbit")
+    Dialog(onDismissRequest = onClose) {
+        Surface(shape = MaterialTheme.shapes.extraLarge, color = panel) {
+            Column(Modifier.fillMaxWidth().padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(t("✦ Fresh ideas", "✦ Yeni fikirler"), Modifier.weight(1f), color = mint, style = MaterialTheme.typography.titleMedium)
+                    TextButton(onClick = onClose) { Text("×", fontSize = 24.sp) }
+                }
+                BoxWithConstraints(Modifier.fillMaxWidth().height(310.dp), contentAlignment = Alignment.Center) {
+                    val diameter = minOf(106.dp, maxWidth / 3.05f)
+                    val radius = minOf((maxWidth - diameter) / 2, 99.dp).coerceAtLeast(0.dp)
+                    Box(Modifier.size(radius * 2).border(1.dp, mint.copy(alpha = .18f), CircleShape))
+                    ideas.forEachIndexed { index, idea ->
+                        val angle = Math.toRadians((rotation + index * 120f - 90f).toDouble())
+                        val scale by animateFloatAsState(if (popping[index]) 1.34f else 1f, tween(230), label = "bubble-scale-$index")
+                        val alpha by animateFloatAsState(if (popping[index]) 0f else 1f, tween(230), label = "bubble-alpha-$index")
+                        Box(Modifier.offset(radius * cos(angle).toFloat(), radius * sin(angle).toFloat()).size(diameter), contentAlignment = Alignment.Center) {
+                            if (popping[index]) {
+                                val progress by animateFloatAsState(1f, tween(250), label = "burst")
+                                Canvas(Modifier.size(diameter * 1.35f)) {
+                                    val spread = size.minDimension * (.28f + .18f * progress)
+                                    repeat(8) { i ->
+                                        val a = Math.toRadians((i * 45).toDouble())
+                                        drawCircle(mint.copy(alpha = .75f), radius = 3.dp.toPx(),
+                                            center = androidx.compose.ui.geometry.Offset(center.x + spread * cos(a).toFloat(), center.y + spread * sin(a).toFloat()))
+                                    }
+                                }
+                            }
+                            Box(Modifier.fillMaxSize().graphicsLayer { scaleX = scale; scaleY = scale; this.alpha = alpha }
+                                .clip(CircleShape).background(mint.copy(alpha = .12f)).border(1.dp, mint.copy(alpha = .75f), CircleShape)
+                                .clickable(enabled = !popping[index]) { onChoose(idea.prompt) }, contentAlignment = Alignment.Center) {
+                                Text(idea.title, Modifier.padding(horizontal = 9.dp, vertical = 17.dp), textAlign = TextAlign.Center,
+                                    color = ink, fontSize = 12.sp, lineHeight = 14.sp, maxLines = 3)
+                                Box(Modifier.align(Alignment.TopEnd).padding(7.dp).size(26.dp).clip(CircleShape)
+                                    .background(panel).clickable(enabled = !popping[index]) {
+                                        popping[index] = true
+                                        scope.launch {
+                                            delay(260L)
+                                            val (next, position) = replacementIdea(pool, ideas, cursor)
+                                            ideas[index] = next; cursor = position; popping[index] = false
+                                        }
+                                    }, contentAlignment = Alignment.Center) { Text("×", color = mint, fontSize = 18.sp) }
+                            }
+                        }
+                    }
+                    FilledTonalIconButton(onClick = onClose, modifier = Modifier.size(42.dp)) { Text("×", fontSize = 23.sp) }
+                }
+                Text(t("Tap an idea to use it · × replaces one bubble", "Fikre dokun ve kullan · × ile tek balonu değiştir"), color = muted, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
+                Text(t("Local idea library · no API charge", "Yerel fikir kütüphanesi · API harcaması yok"), color = muted, style = MaterialTheme.typography.labelSmall)
+            }
+        }
+    }
+}

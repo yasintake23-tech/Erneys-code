@@ -56,6 +56,8 @@ import java.util.Locale
     var author by rememberSaveable { mutableStateOf("") }
     var email by rememberSaveable { mutableStateOf("") }
     var command by rememberSaveable { mutableStateOf("") }
+    var remoteTerminal by remember { mutableStateOf(false) }
+    if (remoteTerminal) RemoteTerminalDialog { remoteTerminal = false }
     var confirm by remember { mutableStateOf("") }
     ScrollPage {
         Title(stringResource(R.string.git), project.ifBlank { t("Open a Git workspace first", "Önce bir Git çalışma alanı açın") })
@@ -87,6 +89,7 @@ import java.util.Locale
                     Button(onClick = { vm.runProjectTerminal(command); command = "" }, enabled = command.isNotBlank() && !taskBusy) { Text(t("Run", "Çalıştır")) }
                     TextButton(onClick = { vm.runProjectTerminal("help") }, enabled = !taskBusy) { Text("Help") }
                     TextButton(onClick = vm::clearProjectTerminal) { Text(t("Clear", "Temizle")) }
+                    TextButton(onClick = { remoteTerminal = true }, enabled = !taskBusy) { Text(t("SSH interactive", "SSH interaktif")) }
                 }
                 if (terminal.isNotBlank()) SelectionContainer {
                     Text(terminal, fontFamily = mono, style = MaterialTheme.typography.bodySmall)

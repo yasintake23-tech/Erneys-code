@@ -26,7 +26,7 @@ internal data class TaskJournal(
     fun before(tool: String): TaskJournal = copy(pendingOperation = tool, phase = "executing")
     fun after(tool: String, ok: Boolean, receipt: String?): TaskJournal = copy(
         steps = steps + 1, pendingOperation = "", phase = "running",
-        receipts = if (ok && receipt != null) (receipts + "$tool · " + receipt.take(700)).takeLast(12) else receipts
+        receipts = if (ok && receipt != null) (receipts + ("$tool · " + receipt.take(700))).takeLast(12) else receipts
     )
     fun timeLeft(now: Long): Long = if (expiresAt > now) expiresAt - now else 0L
 }
