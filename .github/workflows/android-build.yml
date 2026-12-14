@@ -188,7 +188,18 @@ jobs:
           test -s "$signer"
           printf 'ERNEYS_SIGNING_STORE=%s\n' "$signer" >> "$GITHUB_ENV"
           printf 'ERNEYS_VERSION_CODE=%d\n' "$((1000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
-      - run: ./gradlew --stacktrace assembleDebug
+      - name: Assemble signed APK and instrumentation APK with bounded build memory
+        shell: bash
+        run: |
+          set -euo pipefail
+          free -h
+          # ApkFlinger packages both native ABIs in the Gradle JVM. The local
+          # 1800m heap was exhausted during packageDebug on run 49395493990.
+          # Use a larger CI-only heap and avoid overlapping compiler daemons.
+          ./gradlew --no-daemon --max-workers=2 \
+            '-Dorg.gradle.jvmargs=-Xmx4096m -Dfile.encoding=UTF-8' \
+            -Pkotlin.compiler.execution.strategy=in-process \
+            --stacktrace assembleDebug assembleDebugAndroidTest
       - name: Verify and name APK
         env:
           ERNEYS_SIGNING_CERT_SHA256: ${{ secrets.ERNEYS_SIGNING_CERT_SHA256 }}
