@@ -194,7 +194,16 @@ class LocalGit(private val root: File, private val controlledRemote: File? = nul
         }
         output.toString(Charsets.UTF_8.name())
     }
-    fun stage(path: String) = open().use { git -> git.add().addFilepattern(path).setUpdate(true).call(); git.add().addFilepattern(path).call() }
+    fun stage(path: String) = stagePaths(listOf(path))
+    fun stagePaths(paths: List<String>) = open().use { git ->
+        require(paths.isNotEmpty() && paths.none { it.isBlank() || it == "." })
+        val update = git.add().setUpdate(true)
+        paths.forEach { update.addFilepattern(it) }
+        update.call()
+        val add = git.add()
+        paths.forEach { add.addFilepattern(it) }
+        add.call()
+    }
     fun unstage(path: String) = open().use { it.reset().addPath(path).call() }
     fun branch(name: String, create: Boolean) = open().use {
         require(org.eclipse.jgit.lib.Repository.isValidRefName("refs/heads/$name")) { "Invalid branch name" }

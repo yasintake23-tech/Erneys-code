@@ -42,7 +42,8 @@ private val tools = listOf(
     ToolSpec("git_pull", "Fast-forward the authorized branch before changing files"),
     ToolSpec("git_stage", "Stage one task-owned file, or adopt a saved existing file under the persistent policy", listOf("path")),
     ToolSpec("git_stage_all", "Stage all task-owned changed files, not unrelated changes. No extra approval under saved autonomous commit permission."),
-    ToolSpec("git_commit", "Commit only task-owned staged files", listOf("message")),
+    ToolSpec("git_commit", "Commit staged files; saved existing-edit grant permits adoption of already staged ordinary text files without another stage call", listOf("message")),
+    ToolSpec("git_deliver", "For an explicitly requested push: stage task-owned changes, adopt already staged ordinary files under saved grant, commit if needed, then push and verify remote SHA. Does not stage unrelated unstaged files. One call.", listOf("message")),
     ToolSpec("git_push", "Push a verified task commit to the authorized unprotected branch"),
     ToolSpec("terminal", "Scoped project terminal: help, pwd, ls/path, tree, cat, stat, find, grep/rg literal, lines START COUNT PATH, git status/diff/log/branch/rev-parse and approved checkout. Not Bash; no arbitrary process execution.", listOf("command"), listOf("path", "cursor")),
     ToolSpec("web_search", "Search public web pages. User approves the exact external query.", listOf("query")),
@@ -65,7 +66,7 @@ private val tools = listOf(
     ToolSpec("github_artifacts", "Read artifact metadata for an Actions run in this repository", listOf("run"), listOf("cursor"))
 )
 private val writeTools = setOf("propose_file", "create_file", "write_file", "apply_patch", "replace_text", "edit_files_batch", "create_directory",
-    "delete_file", "delete_files_batch", "rename_file", "move_file", "git_fetch", "git_pull", "git_stage", "git_stage_all", "git_commit", "git_push", "github_dispatch", "github_terminal_run", "github_cancel_run", "github_rerun_failed", "github_download_apk", "web_download")
+    "delete_file", "delete_files_batch", "rename_file", "move_file", "git_fetch", "git_pull", "git_stage", "git_stage_all", "git_commit", "git_push", "git_deliver", "github_dispatch", "github_terminal_run", "github_cancel_run", "github_rerun_failed", "github_download_apk", "web_download")
 
 private val actionTools = setOf("github_terminal_run", "github_dispatch", "github_cancel_run", "github_rerun_failed", "github_download_apk")
 
@@ -127,9 +128,10 @@ class WorkspaceTools(
             (tool.name != "web_download" || saveWebFile != null) &&
             (tool.name !in actionTools || approve != null && policy.mode == DevelopmentPolicy.AUTONOMOUS) &&
             (tool.name != "github_download_apk" || artifactDownload != null) &&
-            (policy.mode == DevelopmentPolicy.AUTONOMOUS || tool.name !in setOf( "git_fetch", "git_pull", "git_stage", "git_stage_all", "git_commit", "git_push")) &&
-            (policy.allowCommit || tool.name !in setOf("git_stage", "git_stage_all", "git_commit")) &&
-            (policy.allowPush || tool.name != "git_push") &&
+            (policy.mode == DevelopmentPolicy.AUTONOMOUS || tool.name !in setOf( "git_fetch", "git_pull", "git_stage", "git_stage_all", "git_commit", "git_push", "git_deliver")) &&
+            (policy.allowCommit || tool.name !in setOf("git_stage", "git_stage_all", "git_commit", "git_deliver")) &&
+            (policy.allowPush || tool.name !in setOf("git_push", "git_deliver")) &&
+            (explicitExistingPush || tool.name != "git_deliver") &&
             (policy.allowDelete || policy.mode == DevelopmentPolicy.MANUAL || tool.name !in setOf("delete_file", "delete_files_batch", "rename_file", "move_file")) &&
             (!compact || tool.name !in setOf("rename_file", "propose_file"))
         }.forEach { tool -> addJsonObject {
@@ -501,7 +503,8 @@ class WorkspaceTools(
                 check(paths.isNotEmpty()) { "No task-owned changed files. For saved existing edits use git_stage with explicit paths." }
                 paths.forEach { validateTouched(it) }
                 chargeBatch(paths.size)
-                paths.forEach { relative -> context.ensureActive(); git.stage(relative) }
+                context.ensureActive()
+                git.stagePaths(paths)
                 "Staged ${paths.size} task-owned files"
             }
             "git_commit" -> {
@@ -510,12 +513,36 @@ class WorkspaceTools(
                 check(git.head() == lastCommit.ifBlank { baseline }) { "HEAD changed outside the task" }
                 val staged = git.stagedPaths()
                 check(staged.isNotEmpty()) { "No staged task files" }
+                // A previous turn may have left an already staged file. Adopt only explicitly staged
+                // ordinary files under the saved grant; never silently stage unrelated dirty files.
                 staged.forEach { relative ->
-                    validateTouched(relative)
+                    context.ensureActive()
                     check(git.diff(relative, false).isBlank()) { "Index and task file differ: $relative" }
+                    if (relative !in touched && relative in originalDirty && policy.allowExistingChanges && !isWorkflowPath(relative))
+                        adopt(relative, context)
+                    validateTouched(relative)
                 }
                 lastCommit = git.commit(argument("message").take(500), identity.login, "${identity.login}@users.noreply.github.com")
                 buildJsonObject { put("commit", lastCommit); put("url", "https://github.com/${policy.repository}/commit/$lastCommit") }.toString()
+            }
+            "git_deliver" -> {
+                assertScope(true)
+                check(explicitExistingPush && policy.allowCommit && policy.allowPush) { "Delivery requires an explicit user push request and saved commit/push permission" }
+                val dirty = git.dirtyPaths()
+                val owned = touched.keys.filter { it in dirty }.sorted()
+                if (owned.isNotEmpty()) {
+                    owned.forEach { validateTouched(it) }
+                    chargeBatch(owned.size)
+                    git.stagePaths(owned)
+                }
+                val staged = git.stagedPaths()
+                if (staged.isNotEmpty()) {
+                    chargeBatch(1)
+                    execute("git_commit", buildJsonObject { put("message", argument("message")) }, context)
+                }
+                context.ensureActive()
+                chargeBatch(1)
+                execute("git_push", buildJsonObject {}, context)
             }
             "git_push" -> {
                 assertScope(true)
@@ -866,7 +893,7 @@ class WorkspaceTools(
         val content = current()
         val diff = snapshot()
         check(path in git.dirtyPaths() && content?.startsWith("version https://git-lfs.github.com/spec/v1") != true &&
-            protect(content.orEmpty()) == content.orEmpty() && protect(diff) == diff && diff.length < 15000) { "Review this sensitive or large change manually in Source Control" }
+            protect(content.orEmpty()) == content.orEmpty() && protect(diff) == diff && diff.length < if (persistent) 150000 else 15000) { "Review this sensitive or large change manually in Source Control" }
         if (!persistent) confirmAction("Adopt existing file", "$project / ${policy.branch} / $path", diff + "\nFile content:\n" + content.orEmpty().take(8000), context)
         else workspace.audit(project, "$taskId adopted saved change under scoped policy: ${protect(path)}")
         assertScope(true)

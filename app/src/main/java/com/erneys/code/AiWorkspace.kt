@@ -636,6 +636,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
     val started by vm.agentStart.collectAsStateWithLifecycle()
     val phase by vm.requestPhase.collectAsStateWithLifecycle()
     val lastToolEnd by vm.lastToolFinishedAt.collectAsStateWithLifecycle()
+    val narrative by vm.executionNarrative.collectAsStateWithLifecycle()
     val remaining by vm.timeRemaining.collectAsStateWithLifecycle()
     val steering by vm.steering.collectAsStateWithLifecycle()
     var steerDialog by remember { mutableStateOf(false) }
@@ -669,6 +670,12 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
             Text(t("Waiting for the next model decision · ${waitSeconds}s", "Modelin sonraki kararını bekliyor · ${waitSeconds} sn"),
                 color = muted, style = MaterialTheme.typography.labelSmall)
         }
+        if (state == "running" && narrative.isNotBlank()) {
+            Text(narrative, color = mint, style = MaterialTheme.typography.bodySmall, maxLines = 3)
+        }
+        val completed = activities.count { it.tool != "agent_update" && it.status == "completed" }
+        val failed = activities.count { it.tool != "agent_update" && it.status == "failed" }
+        if (activities.isNotEmpty()) Text(t("$completed completed · $failed failed", "$completed tamamlandı · $failed başarısız"), color = muted, style = MaterialTheme.typography.labelSmall)
         activities.lastOrNull()?.let { latest ->
             Text(activityLabel(latest.tool), color = mint, style = MaterialTheme.typography.titleSmall)
             if (latest.target.isNotBlank()) Text(latest.target, color = muted, style = MaterialTheme.typography.labelSmall, maxLines = 1)

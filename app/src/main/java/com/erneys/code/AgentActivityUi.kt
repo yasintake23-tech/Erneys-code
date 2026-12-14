@@ -70,6 +70,7 @@ import androidx.compose.ui.unit.dp
     "terminal" -> t("Terminal", "Terminal")
     "git_stage" -> t("Preparing commit", "Commit hazırlanıyor")
     "git_commit" -> "Git commit"
+    "git_deliver" -> t("Delivering changes to GitHub", "Değişiklikler GitHub'a gönderiliyor")
     "git_push" -> "Git push"
     "github_dispatch" -> t("Starting build", "Derleme başlatma")
     "github_download_apk" -> t("Downloading APK", "APK indirme")

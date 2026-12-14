@@ -79,10 +79,22 @@ class V15ScopedAutonomyTest {
         ws.write("demo", "b.txt", null, "new saved file")
         val next = WorkspaceTools(ws, "demo", emptyList(), policy, identity = GitHubAccount("fixture", ""), controlledRemote = remote)
         next.mode = AgentMode.AGENT
-        assertTrue(ok(call(next, "git_stage", "path" to "a.txt")))
-        assertTrue(ok(call(next, "git_stage", "path" to "b.txt")))
-        assertTrue(ok(call(next, "terminal", "command" to "git commit -m 'Adopt saved files'")))
-        assertTrue(ok(call(next, "terminal", "command" to "git push")))
+        // Stage in an earlier task, then commit directly in a fresh broker.
+        LocalGit(root).stagePaths(listOf("a.txt", "b.txt"))
+        val resumed = WorkspaceTools(ws, "demo", emptyList(), policy, identity = GitHubAccount("fixture", ""), controlledRemote = remote)
+        resumed.mode = AgentMode.AGENT
+        assertTrue(ok(call(resumed, "terminal", "command" to "git commit -m 'Adopt saved files'")))
+        assertTrue(ok(call(resumed, "terminal", "command" to "git push")))
+        Git.open(remote).use { assertEquals(LocalGit(root).head(), it.repository.resolve("refs/heads/work").name()) }
+
+        ws.write("demo", "a.txt", "saved edit", "delivery")
+        LocalGit(root).stage("a.txt")
+        ws.write("demo", "unrelated.txt", null, "leave unstaged")
+        val delivery = WorkspaceTools(ws, "demo", emptyList(), policy, identity = GitHubAccount("fixture", ""),
+            controlledRemote = remote, explicitExistingPush = true)
+        delivery.mode = AgentMode.AGENT
+        assertTrue(ok(call(delivery, "git_deliver", "message" to "Deliver saved edit")))
+        assertEquals(setOf("unrelated.txt"), LocalGit(root).dirtyPaths())
         Git.open(remote).use { assertEquals(LocalGit(root).head(), it.repository.resolve("refs/heads/work").name()) }
     }
 }

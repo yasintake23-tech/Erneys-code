@@ -38,6 +38,6 @@ internal fun canReuseNativeThread(reuseRequested: Boolean, previousTurns: Int): 
 internal fun journalMutation(tool: String): Boolean = tool in setOf(
     "create_file", "write_file", "replace_text", "apply_patch", "edit_files_batch", "propose_file", "create_directory",
     "delete_file", "delete_files_batch", "move_file", "rename_file", "git_checkout", "git_pull", "git_fetch", "git_stage", "git_stage_all",
-    "git_commit", "git_push", "github_dispatch", "github_cancel_run", "github_rerun_failed",
+    "git_commit", "git_push", "git_deliver", "github_dispatch", "github_cancel_run", "github_rerun_failed",
     "github_terminal_run", "github_download_apk", "web_download", "terminal"
 )
