@@ -14,6 +14,9 @@ private val tools = listOf(
     ToolSpec("list_tree", "List descendant paths with a continuation cursor", listOf("path"), listOf("cursor")),
     ToolSpec("read_file", "Read a UTF-8 file page; large files report next byte offset", listOf("path"), listOf("bytes")),
     ToolSpec("read_file_range", "Read a UTF-8 file from a byte offset; use the returned next offset", listOf("path", "offset"), listOf("bytes")),
+    ToolSpec("read_file_cached", "Read a page with a content receipt. Supply known_receipt only if this exact page is already available in your current context; omit it to get full content.", listOf("path"), listOf("offset", "bytes", "known_receipt")),
+    ToolSpec("read_lines", "Read numbered UTF-8 source lines from a 1-based start; bounded result", listOf("path", "start"), listOf("count")),
+    ToolSpec("search_matches", "Find literal text/symbol matches with file paths and line numbers; optional path scope and pagination", listOf("query"), listOf("path", "cursor")),
     ToolSpec("search_code", "Find files containing a literal string, with continuation", listOf("query"), listOf("cursor")),
     ToolSpec("search_files", "Find files by name, with continuation", listOf("query"), listOf("cursor")),
     ToolSpec("file_info", "Get file type, size and modification time", listOf("path")),
@@ -37,7 +40,7 @@ private val tools = listOf(
     ToolSpec("git_stage", "Stage only an unchanged task-owned file", listOf("path")),
     ToolSpec("git_commit", "Commit only task-owned staged files", listOf("message")),
     ToolSpec("git_push", "Push a verified task commit to the authorized unprotected branch"),
-    ToolSpec("terminal", "Project terminal: pwd, ls, cat, find, git status, git diff, git log, git branch, git rev-parse HEAD, git checkout BRANCH, git switch BRANCH. Branch switches require approval; use dedicated tools for writes. No arbitrary shell syntax.", listOf("command"), listOf("path", "cursor")),
+    ToolSpec("terminal", "Scoped project terminal: help, pwd, ls/path, tree, cat, stat, find, grep/rg literal, lines START COUNT PATH, git status/diff/log/branch/rev-parse and approved checkout. Not Bash; no arbitrary process execution.", listOf("command"), listOf("path", "cursor")),
     ToolSpec("web_search", "Search public web pages. User approves the exact external query.", listOf("query")),
     ToolSpec("web_open", "Open public HTTPS text or HTML and list links. User approves address.", listOf("url"), listOf("offset")),
     ToolSpec("web_download", "Download a public HTTPS file to app downloads after user approval; never execute it.", listOf("url", "filename")),
@@ -93,6 +96,7 @@ class WorkspaceTools(
     private var lastPushed = ""
     private var pushCount = 0
     private val repetition = ArrayDeque<String>()
+    private val readReceipts = ReadReceipts()
     private val taskId = id()
 
     init {
@@ -197,12 +201,71 @@ class WorkspaceTools(
             "search_files", "search_code" -> {
                 val query = argument("query")
                 require(query.isNotBlank() && query.length <= 512)
-                val paths = workspace.scan(project, Int.MAX_VALUE).filter {
+                val paths = workspace.scan(project, Int.MAX_VALUE, skipGenerated = true).filter {
                     context.ensureActive()
                     it.isFile && allowedPath(it.relativeTo(root).invariantSeparatorsPath, false) &&
                         if (name == "search_files") it.name.contains(query, true) else containsText(it, query, context)
                 }.map { it.relativeTo(root).invariantSeparatorsPath }
                 resultPage(paths, cursor())
+            }
+            "search_matches" -> {
+                val query = argument("query")
+                require(query.isNotBlank() && query.length <= 512)
+                val dir = args.str("path")
+                require(allowedPath(dir, false))
+                val start = workspace.resolve(project, dir)
+                require(start.exists())
+                val files = if (start.isFile) sequenceOf(start) else workspace.scan(project, Int.MAX_VALUE, skipGenerated = true)
+                    .filter { it.isFile && (dir.isEmpty() || it.relativeTo(root).invariantSeparatorsPath.startsWith("$dir/")) }
+                val matches = files.filter { allowedPath(it.relativeTo(root).invariantSeparatorsPath, false) && it.length() <= 1_000_000L }
+                    .flatMap { file ->
+                        context.ensureActive()
+                        val relative = file.relativeTo(root).invariantSeparatorsPath
+                        val hits = mutableListOf<String>()
+                        runCatching {
+                            file.bufferedReader().useLines { lines ->
+                                lines.forEachIndexed { index, line ->
+                                    context.ensureActive()
+                                    if (hits.size < 100 && !line.contains('\u0000') && line.contains(query, true))
+                                        hits += "$relative:${index + 1}: ${line.take(500)}"
+                                }
+                            }
+                        }
+                        context.ensureActive()
+                        hits.asSequence()
+                    }
+                resultPage(matches, cursor())
+            }
+            "read_lines" -> {
+                val relative = path()
+                val start = argument("start").toInt().also { require(it in 1..1_000_000) }
+                val count = args.str("count").ifBlank { "40" }.toInt().also { require(it in 1..200) }
+                val lines = if (relative in proposals) read(relative).lineSequence().drop(start - 1).take(count + 1).toList()
+                    else workspace.resolve(project, relative).bufferedReader().useLines { source ->
+                        source.drop(start - 1).take(count + 1).map { context.ensureActive(); it }.toList()
+                    }
+                require(lines.none { it.contains('\u0000') }) { "Binary file" }
+                buildJsonObject {
+                    putJsonArray("lines") { lines.take(count).forEachIndexed { index, line ->
+                        addJsonObject { put("line", start + index); put("text", line.take(1200)); if (line.length > 1200) put("truncated", true) }
+                    } }
+                    if (lines.size > count) put("next_line", start + count)
+                }.toString()
+            }
+            "read_file_cached" -> {
+                val relative = path()
+                val offset = args.str("offset").ifBlank { "0" }.toLong()
+                val bytes = args.str("bytes").ifBlank { "4096" }.toInt().also { require(it in 1024..8192) }
+                val page = if (relative in proposals) sliceText(read(relative), offset, bytes)
+                    else readRange(workspace.resolve(project, relative), offset, bytes)
+                val scope = "$project:${runCatching(git::currentBranch).getOrDefault("")}:${runCatching(git::head).getOrDefault("")}:$relative:$offset:$bytes"
+                val safePage = protect(page)
+                val (receipt, hit) = readReceipts.unchanged(scope, safePage, args.str("known_receipt").ifBlank { null })
+                buildJsonObject {
+                    put("receipt", receipt); put("unchanged", hit)
+                    if (!hit) put("content", safePage)
+                    else put("note", "Exact page already delivered in this task. Omit known_receipt to fetch full content.")
+                }.toString()
             }
             "read_file", "read_file_range" -> {
                 val relative = path()
@@ -257,18 +320,12 @@ class WorkspaceTools(
                 apply(listOf(Change(from, read(from), null), Change(destination, null, read(from))), context)
             }
             "terminal" -> {
-                val cmd = argument("command").trim()
-                val target = args.str("path")
-                when {
-                    cmd.startsWith("git checkout ") || cmd.startsWith("git switch ") -> execute("git_checkout", buildJsonObject { put("branch", cmd.substringAfter(' ').substringAfter(' ').trim()) }, context)
-                    cmd == "git branch" -> execute("git_branch", buildJsonObject {}, context)
-                    cmd == "git rev-parse HEAD" -> git.head()
-                    cmd == "pwd" -> project + "/"
-                    cmd in setOf("ls", "cat", "find") -> execute(when (cmd) { "ls" -> "list_files"; "cat" -> "read_file"; else -> "search_files" },
-                        buildJsonObject { put(if (cmd == "find") "query" else "path", target); put("cursor", args.str("cursor")) }, context)
-                    cmd in setOf("git status", "git diff", "git log") -> execute(cmd.replace(' ', '_'),
-                        buildJsonObject { put("path", target); put("cursor", args.str("cursor")) }, context)
-                    else -> error("Unsupported command. Use the project terminal commands or dedicated Git, file and Actions tools. Full Linux shell is not installed.")
+                val command = parseProjectCommand(argument("command"), args.str("path"), args.str("cursor"))
+                when (command.tool) {
+                    "terminal_help" -> PROJECT_TERMINAL_HELP
+                    "terminal_pwd" -> "$project/"
+                    "terminal_head" -> git.head()
+                    else -> execute(command.tool, command.args, context)
                 }
             }
             "git_status" -> resultPage(git.status().asSequence(), cursor())

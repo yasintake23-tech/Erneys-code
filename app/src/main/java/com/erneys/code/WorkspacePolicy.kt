@@ -108,15 +108,31 @@ internal fun routeObvious(prompt: String, hasProject: Boolean, previousMode: Age
 internal fun useWorkspaceEngine(hasProject: Boolean, compatible: Boolean, images: Boolean, execution: AgentMode, resume: Boolean): Boolean =
     resume || execution != AgentMode.ASK || hasProject && compatible && !images
 
+internal fun boundedContextPart(message: Message, budget: Long): String? {
+    if (budget <= 16L) return null
+    val full = "${message.role}: ${message.body}"
+    if (roughTokens(full) + 8 <= budget) return full
+    // Retain both the request opening and its final requirements, rather than dropping a long turn.
+    val marker = "\n[...middle omitted for context budget...]\n"
+    var chars = minOf(message.body.length, (budget * 3).coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+    while (chars >= 16) {
+        val candidate = "${message.role}: " + message.body.take(chars / 2) + marker + message.body.takeLast(chars - chars / 2)
+        if (roughTokens(candidate) + 8 <= budget) return candidate
+        chars = chars * 3 / 4
+    }
+    return null
+}
+
 internal fun selectContext(messages: List<Message>, capacity: Long, query: String = ""): String {
     var remaining = capacity
     val recent = mutableListOf<Pair<Long, String>>()
     val terms = Regex("[\\p{L}\\p{N}_]{4,}").findAll(query.lowercase()).map { it.value }.distinct().take(20).toList()
     val recentBudget = capacity * 3 / 4
     for (message in messages.asReversed()) {
-        val part = "${message.role}: ${message.body}"
+        val budget = remaining - (capacity - recentBudget)
+        if (budget <= 16) break
+        val part = boundedContextPart(message, budget) ?: continue
         val cost = roughTokens(part) + 8
-        if (cost > remaining - (capacity - recentBudget)) break
         recent += message.sequence to part
         remaining -= cost
     }

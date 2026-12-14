@@ -50,6 +50,8 @@ import java.util.Locale
     val changed by vm.changedFiles.collectAsStateWithLifecycle()
     val content by vm.textOutput.collectAsStateWithLifecycle()
     val adoption by vm.adoptionPreview.collectAsStateWithLifecycle()
+    val terminal by vm.terminalOutput.collectAsStateWithLifecycle()
+    val taskBusy by vm.working.collectAsStateWithLifecycle()
     var value by rememberSaveable { mutableStateOf("") }
     var author by rememberSaveable { mutableStateOf("") }
     var email by rememberSaveable { mutableStateOf("") }
@@ -77,21 +79,19 @@ import java.util.Locale
                 OutlinedButton({ confirm = "pull" }) { Text("Pull fast-forward") }
                 OutlinedButton({ confirm = "push" }) { Text("Push") }
             }
-            Input(command, { command = it }, t("Workspace command (ls, cat, find, git status, git diff, git log)", "Çalışma alanı komutu (ls, cat, find, git status, git diff, git log)"))
-            TextButton({
-                val first = command.trim().substringBefore(' ')
-                val arg = command.trim().substringAfter(' ', "").trim()
-                when (first) {
-                    "ls" -> { vm.browse(arg); vm.page.value = Page.FILES }
-                    "cat" -> vm.openFile(arg)
-                    "find" -> { vm.find(arg, false); vm.page.value = Page.FILES }
-                    "git" -> when (arg) {
-                        "status", "diff", "log" -> vm.git(arg)
-                        else -> vm.notice("Unsupported Git command")
-                    }
-                    else -> vm.notice("Unsupported workspace command")
+            Block {
+                Text(t("Project terminal", "Proje terminali"), style = MaterialTheme.typography.titleMedium)
+                Text(t("Scoped commands · type help · not a Linux shell", "Kapsamlı proje komutları · help yaz · Linux shell değil"), color = muted)
+                Input(command, { command = it }, t("Command (e.g. rg GameManager)", "Komut (örn. rg GameManager)"))
+                Controls {
+                    Button(onClick = { vm.runProjectTerminal(command); command = "" }, enabled = command.isNotBlank() && !taskBusy) { Text(t("Run", "Çalıştır")) }
+                    TextButton(onClick = { vm.runProjectTerminal("help") }, enabled = !taskBusy) { Text("Help") }
+                    TextButton(onClick = vm::clearProjectTerminal) { Text(t("Clear", "Temizle")) }
                 }
-            }, enabled = command.isNotBlank()) { Text("Run workspace command") }
+                if (terminal.isNotBlank()) SelectionContainer {
+                    Text(terminal, fontFamily = mono, style = MaterialTheme.typography.bodySmall)
+                }
+            }
         }
         if (content.isNotBlank()) Block { SelectionContainer {
             Column {
