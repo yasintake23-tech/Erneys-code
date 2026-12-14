@@ -175,14 +175,35 @@ internal fun quickProviderSettings(provider: Provider): ProviderSettings {
 internal fun ProviderSettings.usesQuotaGuard() = quotaFriendly && provider == Provider.GROQ &&
     model in setOf("openai/gpt-oss-120b", "openai/gpt-oss-20b") && base().host == "api.groq.com"
 
+/** Documented capability rules are scoped to the actual first-party endpoint.
+ * Unknown/custom deployments keep their explicitly selected parameters. */
+internal fun ProviderSettings.safeWireSettings(): ProviderSettings {
+    val host = runCatching { base().host }.getOrNull()
+    val groqOss = provider == Provider.GROQ && host == "api.groq.com" &&
+        model in setOf("openai/gpt-oss-120b", "openai/gpt-oss-20b") && protocol == Protocol.CHAT
+    if (groqOss) return copy(reasoning = reasoning.takeIf { it in setOf("low", "medium", "high") }.orEmpty())
+    val openAiReasoning = provider == Provider.OPENAI && host == "api.openai.com" &&
+        protocol in setOf(Protocol.CHAT, Protocol.RESPONSES) &&
+        (model.matches(Regex("o[134](-.*)?")) || model.matches(Regex("gpt-5(?:\\.\\d+)?(?:-(?:mini|nano|pro|codex|\\d{4}-\\d{2}-\\d{2}))*"))) &&
+        reasoning != "none"
+    return if (openAiReasoning) copy(temperature = null) else this
+}
+
 internal fun ProviderSettings.requestLimits(): ProviderSettings {
-    val effective = effectiveLimits()
-    if (!effective.usesQuotaGuard()) return effective
-    // The documented free-plan throughput is distinct from the model's context window.
-    // Keep room for instructions and output; the user can opt out for a higher quota.
-    return effective.copy(context = minOf(effective.context, 8000),
-        maxTokens = minOf(effective.maxTokens, 1536),
-        reasoning = effective.reasoning)
+    val effective = effectiveLimits().safeWireSettings()
+    if (!effective.quotaFriendly) return effective
+    if (effective.usesQuotaGuard()) {
+        // The provider's advertised model window is not its free-tier throughput quota.
+        return effective.copy(context = minOf(effective.context, 8000),
+            maxTokens = minOf(effective.maxTokens, 1536),
+            reasoning = effective.reasoning.ifBlank { "low" })
+    }
+    // Auto-discovery gives capacity, not the budget needed for every request.
+    // Preserve manual limits and the user's explicit opt-out from economical mode.
+    val window = if (effective.autoContext) minOf(effective.context, 32_768) else effective.context
+    val output = if (effective.autoOutput) minOf(effective.maxTokens, 4096, (window - 256).coerceAtLeast(1))
+        else effective.maxTokens
+    return effective.copy(context = window, maxTokens = output)
 }
 
 internal fun isRateLimited(error: Throwable): Boolean =
@@ -298,6 +319,7 @@ class Inference(private val http: OkHttpClient = safeHttp()) {
 
     fun request(s: ProviderSettings, key: String, turns: List<Turn>, stream: Boolean, headers: Map<String, String> = emptyMap()): Request {
         s.validate()
+        val wire = s.safeWireSettings()
         val endpoint = s.base().newBuilder()
         when (s.protocol) {
             Protocol.RESPONSES -> endpoint.addPathSegment("responses")
@@ -341,21 +363,21 @@ class Inference(private val http: OkHttpClient = safeHttp()) {
                 Protocol.RESPONSES -> {
                     put("model", s.model); put("input", plain(turns)); put("max_output_tokens", s.maxTokens)
                     put("store", false); put("stream", stream)
-                    s.temperature?.let { put("temperature", it) }
-                    if (s.reasoning.isNotBlank()) putJsonObject("reasoning") { put("effort", s.reasoning) }
+                    wire.temperature?.let { put("temperature", it) }
+                    if (wire.reasoning.isNotBlank()) putJsonObject("reasoning") { put("effort", wire.reasoning) }
                 }
                 Protocol.CHAT -> {
                     put("model", s.model); put("messages", plain(turns)); put("stream", stream)
                     put(if (s.provider in setOf(Provider.OPENAI, Provider.GROQ)) "max_completion_tokens" else "max_tokens", s.maxTokens)
                     if (stream && s.provider in listOf(Provider.OPENAI, Provider.BEDROCK, Provider.OPENROUTER)) putJsonObject("stream_options") { put("include_usage", true) }
-                    s.temperature?.let { put("temperature", it) }
-                    if (s.reasoning.isNotBlank()) put("reasoning_effort", s.reasoning)
+                    wire.temperature?.let { put("temperature", it) }
+                    if (wire.reasoning.isNotBlank()) put("reasoning_effort", wire.reasoning)
                 }
                 Protocol.MESSAGES -> {
                     put("model", s.model); put("messages", plain(ordinary)); put("stream", stream)
                     put("max_tokens", s.maxTokens)
                     if (system.isNotBlank()) put("system", system)
-                    s.temperature?.let { put("temperature", it) }
+                    wire.temperature?.let { put("temperature", it) }
                 }
                 Protocol.CONVERSE -> {
                     putJsonArray("messages") {
@@ -375,7 +397,7 @@ class Inference(private val http: OkHttpClient = safeHttp()) {
                     if (system.isNotBlank()) putJsonArray("system") { addJsonObject { put("text", system) } }
                     putJsonObject("inferenceConfig") {
                         put("maxTokens", s.maxTokens)
-                        s.temperature?.let { put("temperature", it) }
+                        wire.temperature?.let { put("temperature", it) }
                     }
                 }
                 Protocol.GEMINI -> {
@@ -395,7 +417,7 @@ class Inference(private val http: OkHttpClient = safeHttp()) {
                     }
                     putJsonObject("generationConfig") {
                         put("maxOutputTokens", s.maxTokens)
-                        s.temperature?.let { put("temperature", it) }
+                        wire.temperature?.let { put("temperature", it) }
                     }
                 }
             }

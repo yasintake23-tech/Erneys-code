@@ -151,7 +151,7 @@ class CodexRuntime private constructor(
                   requestLimit: Int = 32, onRequest: suspend (String, JsonObject) -> JsonObject): CodexRuntime {
             val binary = executable(context)
             check(binary.isFile && binary.canExecute()) { "Codex ARM64 executable is missing from this build" }
-            val settings = profile.settings
+            val settings = profile.settings.safeWireSettings()
             settings.validate()
             check(compatible(settings)) { "This Codex build requires a Responses, Chat Completions or Messages profile" }
             check(secret.key.isNotBlank() || settings.provider.optionalKey) { "Save an API key first" }

@@ -284,14 +284,14 @@ import java.util.Locale
                         DropdownMenu(protocolMenu, { protocolMenu = false }) {
                             configuration.protocols().forEach { protocol ->
                                 DropdownMenuItem(text = { Text(protocol.name) }, onClick = {
-                                    configuration = configuration.copy(protocol = protocol); protocolMenu = false
+                                    configuration = configuration.copy(protocol = protocol, discoveredContext = null, discoveredOutput = null, reasoning = ""); protocolMenu = false
                                 })
                             }
                         }
                     }
                 }
                 if (configuration.provider == Provider.BEDROCK) Input(configuration.region, { configuration = configuration.copy(region = it) }, t("AWS region", "AWS bölgesi"))
-                Input(configuration.endpoint, { configuration = configuration.copy(endpoint = it) }, t("HTTPS API base URL", "HTTPS API temel adresi"))
+                Input(configuration.endpoint, { configuration = configuration.copy(endpoint = it, discoveredContext = null, discoveredOutput = null) }, t("HTTPS API base URL", "HTTPS API temel adresi"))
                 Input(configuration.model, { value ->
                     if (value != configuration.model) configuration = configuration.copy(model = value, discoveredContext = null,
                         discoveredOutput = null, imageInputEnabled = false, reasoning = "")
@@ -322,10 +322,11 @@ import java.util.Locale
                     Text(if (advanced) t("Hide advanced settings", "Gelişmiş ayarları gizle") else t("Advanced settings", "Gelişmiş ayarlar"))
                 }
                 if (advanced) {
-                if (configuration.provider == Provider.GROQ) Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(configuration.quotaFriendly, { configuration = configuration.copy(quotaFriendly = it) })
-                    Text(t("Free quota-friendly GPT OSS mode (smaller requests)", "GPT OSS ücretsiz kota modu (daha küçük istekler)"))
+                    Text(t("Economical automatic context and output limits", "Ekonomik otomatik bağlam ve çıktı sınırları"))
                 }
+                Text(t("Automatic limits use up to 32K context / 4096 output tokens (Groq GPT-OSS: 8000 / 1536). Turn off for full discovered capacity; manual limits remain available.", "Otomatik sınırlar en fazla 32K bağlam / 4096 çıktı tokenı kullanır (Groq GPT-OSS: 8000 / 1536). Keşfedilen tam kapasite için kapat; manuel sınırlar kullanılabilir."), color = muted)
                 OutlinedTextField(rawHeaders, { rawHeaders = it }, Modifier.fillMaxWidth(),
                     label = { Text("Custom headers, one Name: value per line") }, visualTransformation = PasswordVisualTransformation())
                 Row(verticalAlignment = Alignment.CenterVertically) {

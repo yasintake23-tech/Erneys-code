@@ -43,6 +43,32 @@ class ProviderV13Test {
         assertEquals(AutoAction.INSPECT, routeObvious("Repoyu analiz et", true, null))
     }
 
+    @Test fun discoveredCapacityAndEconomicalBudgetAreSeparate() {
+        val s = ProviderSettings(provider = Provider.OPENROUTER, protocol = Protocol.CHAT, model = "example/model",
+            autoContext = true, autoOutput = true, discoveredContext = 131072, discoveredOutput = 65536)
+        assertEquals(131072, s.effectiveLimits().context)
+        assertEquals(32768, s.requestLimits().context)
+        assertEquals(4096, s.requestLimits().maxTokens)
+        assertEquals(65536, s.copy(quotaFriendly = false).requestLimits().maxTokens)
+        assertEquals(12000, s.copy(autoOutput = false, maxTokens = 12000).requestLimits().maxTokens)
+        val groq = ProviderSettings(provider = Provider.GROQ, protocol = Protocol.CHAT, model = "openai/gpt-oss-20b")
+        assertEquals("low", groq.requestLimits().reasoning)
+        assertEquals("high", groq.copy(reasoning = "high").requestLimits().reasoning)
+        assertEquals("", groq.copy(reasoning = "xhigh").safeWireSettings().reasoning)
+    }
+
+    @Test fun firstPartyReasoningParametersAreNormalizedWithoutTouchingCustomEndpoints() {
+        val s = ProviderSettings(provider = Provider.OPENAI, protocol = Protocol.RESPONSES, model = "gpt-5.4", reasoning = "low", temperature = 0.4)
+        assertNull(s.safeWireSettings().temperature)
+        assertEquals(0.4, s.copy(reasoning = "none").safeWireSettings().temperature)
+        assertEquals(0.4, s.copy(endpoint = "https://example.invalid/v1").safeWireSettings().temperature)
+        val body = okio.Buffer()
+        Inference().request(s, "fixture", listOf(Turn("user", "hello")), true).body!!.writeTo(body)
+        val wire = json.parseToJsonElement(body.readUtf8()).jsonObject
+        assertFalse("temperature" in wire)
+        assertEquals("low", wire["reasoning"]!!.jsonObject["effort"]!!.jsonPrimitive.content)
+    }
+
     @Test fun catalogFollowsGeminiPagesWithoutLeakingCredentials() {
         val requested = mutableListOf<HttpUrl>()
         val http = OkHttpClient.Builder().addInterceptor { chain ->
