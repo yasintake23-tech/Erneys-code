@@ -30,13 +30,13 @@ private val tools = listOf(
     ToolSpec("git_diff", "Read a diff page for a workspace path or the whole repository", listOf("path"), listOf("cursor")),
     ToolSpec("git_log", "Read recent Git commits"),
     ToolSpec("git_branch", "Show the current branch and local branches"),
-    ToolSpec("git_checkout", "Confirm the task branch. A task cannot switch to another branch", listOf("branch")),
+    ToolSpec("git_checkout", "Switch to an existing branch after user approval, only with a clean worktree. Different branch is read-only for the rest of this task.", listOf("branch")),
     ToolSpec("git_fetch", "Fetch the authorized Git origin"),
     ToolSpec("git_pull", "Fast-forward the authorized branch before changing files"),
     ToolSpec("git_stage", "Stage only an unchanged task-owned file", listOf("path")),
     ToolSpec("git_commit", "Commit only task-owned staged files", listOf("message")),
     ToolSpec("git_push", "Push a verified task commit to the authorized unprotected branch"),
-    ToolSpec("terminal", "Read-only workspace commands: pwd, ls, cat, find, git status, git diff, git log. Use command and optional path; no shell syntax.", listOf("command"), listOf("path", "cursor")),
+    ToolSpec("terminal", "Project terminal: pwd, ls, cat, find, git status, git diff, git log, git branch, git rev-parse HEAD, git checkout BRANCH, git switch BRANCH. Branch switches require approval; use dedicated tools for writes. No arbitrary shell syntax.", listOf("command"), listOf("path", "cursor")),
     ToolSpec("web_search", "Search public web pages. User approves the exact external query.", listOf("query")),
     ToolSpec("web_open", "Open public HTTPS text or HTML and list links. User approves address.", listOf("url"), listOf("offset")),
     ToolSpec("web_download", "Download a public HTTPS file to app downloads after user approval; never execute it.", listOf("url", "filename")),
@@ -56,7 +56,7 @@ private val tools = listOf(
     ToolSpec("github_artifacts", "Read artifact metadata for an Actions run in this repository", listOf("run"), listOf("cursor"))
 )
 private val writeTools = setOf("propose_file", "create_file", "write_file", "apply_patch", "replace_text", "create_directory",
-    "delete_file", "rename_file", "move_file", "git_checkout", "git_fetch", "git_pull", "git_stage", "git_commit", "git_push", "github_dispatch", "github_cancel_run", "github_rerun_failed", "github_download_apk", "web_download")
+    "delete_file", "rename_file", "move_file", "git_fetch", "git_pull", "git_stage", "git_commit", "git_push", "github_dispatch", "github_cancel_run", "github_rerun_failed", "github_download_apk", "web_download")
 
 private val actionTools = setOf("github_dispatch", "github_cancel_run", "github_rerun_failed", "github_download_apk")
 
@@ -115,7 +115,7 @@ class WorkspaceTools(
             (tool.name != "web_download" || saveWebFile != null) &&
             (tool.name !in actionTools || approve != null && policy.mode == DevelopmentPolicy.AUTONOMOUS) &&
             (tool.name != "github_download_apk" || artifactDownload != null) &&
-            (policy.mode == DevelopmentPolicy.AUTONOMOUS || tool.name !in setOf("git_checkout", "git_fetch", "git_pull", "git_stage", "git_commit", "git_push")) &&
+            (policy.mode == DevelopmentPolicy.AUTONOMOUS || tool.name !in setOf( "git_fetch", "git_pull", "git_stage", "git_commit", "git_push")) &&
             (policy.allowCommit || tool.name !in setOf("git_stage", "git_commit")) &&
             (policy.allowPush || tool.name != "git_push") &&
             (!compact || tool.name !in setOf("rename_file", "propose_file"))
@@ -258,13 +258,16 @@ class WorkspaceTools(
             "terminal" -> {
                 val cmd = argument("command").trim()
                 val target = args.str("path")
-                when (cmd) {
-                    "pwd" -> project + "/"
-                    "ls", "cat", "find" -> execute(when (cmd) { "ls" -> "list_files"; "cat" -> "read_file"; else -> "search_files" },
+                when {
+                    cmd.startsWith("git checkout ") || cmd.startsWith("git switch ") -> execute("git_checkout", buildJsonObject { put("branch", cmd.substringAfter(' ').substringAfter(' ').trim()) }, context)
+                    cmd == "git branch" -> execute("git_branch", buildJsonObject {}, context)
+                    cmd == "git rev-parse HEAD" -> git.head()
+                    cmd == "pwd" -> project + "/"
+                    cmd in setOf("ls", "cat", "find") -> execute(when (cmd) { "ls" -> "list_files"; "cat" -> "read_file"; else -> "search_files" },
                         buildJsonObject { put(if (cmd == "find") "query" else "path", target); put("cursor", args.str("cursor")) }, context)
-                    "git status", "git diff", "git log" -> execute(cmd.replace(' ', '_'),
+                    cmd in setOf("git status", "git diff", "git log") -> execute(cmd.replace(' ', '_'),
                         buildJsonObject { put("path", target); put("cursor", args.str("cursor")) }, context)
-                    else -> error("Unsupported terminal command. Use scoped workspace tools; arbitrary shell is not available.")
+                    else -> error("Unsupported command. Use the project terminal commands or dedicated Git, file and Actions tools. Full Linux shell is not installed.")
                 }
             }
             "git_status" -> resultPage(git.status().asSequence(), cursor())
@@ -275,9 +278,22 @@ class WorkspaceTools(
             "git_log" -> git.log().joinToString("\n")
             "git_branch" -> "${git.currentBranch()}\n" + git.branches().joinToString("\n")
             "git_checkout" -> {
-                assertScope()
-                check(argument("branch") == policy.branch) { "A branch switch needs a new project policy" }
-                git.currentBranch()
+                val requested = argument("branch")
+                require(org.eclipse.jgit.lib.Repository.isValidRefName("refs/heads/$requested"))
+                if (requested == git.currentBranch()) "Already on $requested · ${git.head()}"
+                else {
+                    check(approve != null && policy.allowCi && association != null) { "Enable repository access to switch branches" }
+                    check(touched.isEmpty() && proposals.isEmpty() && git.dirtyPaths().isEmpty()) { "Working tree must be clean before branch switch" }
+                    check(connectedRepository() == association.slug)
+                    confirmAction("Switch project branch", "$project / $requested",
+                        "Switch from ${git.currentBranch()} to $requested. This task becomes read-only on the new branch.", context)
+                    check(git.dirtyPaths().isEmpty())
+                    git.checkoutExisting(requested, token, context)
+                    mode = AgentMode.REVIEW
+                    baseline = git.head()
+                    originalDirty = git.dirtyPaths()
+                    "Switched to $requested · $baseline. Read-only inspection available; configure branch permissions before writes."
+                }
             }
             "git_fetch" -> { assertScope(true); git.fetch(token, context); "Fetched origin" }
             "git_pull" -> {

@@ -224,6 +224,10 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
             }
             LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(13.dp)) {
                 items(visible, key = { it.sequence }) { item ->
+                    if (item.role == "assistant" && item.execution.isNotBlank()) {
+                        val report by produceState<AgentReport?>(null, item.sequence, reportRevision) { value = vm.reportFor(item) }
+                        report?.let { SavedAgentReport(it) }
+                    }
                     MessageRow(item, { image = it }, { vm.bookmark(item) }, {
                         vm.changeComposer(item.body); vm.composerMode.value = AgentMode.ASK; edit = item.sequence
                     }, {
@@ -231,10 +235,6 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
                         if (last != null) send(last.body, item.sequence, true, attachmentList(last.attachments))
                     }, busy, item.role == "assistant" && item == visible.lastOrNull() && item.execution.isBlank() && mode in setOf(AgentMode.ASK, AgentMode.AUTO) && profile != null,
                         liveText = streamed.takeIf { item.sequence == streamSequence && it.isNotEmpty() })
-                    if (item.role == "assistant" && item.execution.isNotBlank()) {
-                        val report by produceState<AgentReport?>(null, item.sequence, reportRevision) { value = vm.reportFor(item) }
-                        report?.let { SavedAgentReport(it) }
-                    }
                 }
                 if (showingAgent) item("live-timeline") {
                     AgentTimeline(vm) { sheet = AiSheet.ARTIFACTS }
@@ -607,7 +607,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
     val proposals by vm.changes.collectAsStateWithLifecycle()
     val usage by vm.agentUsage.collectAsStateWithLifecycle()
     val started by vm.agentStart.collectAsStateWithLifecycle()
-    var expanded by rememberSaveable { mutableStateOf(false) }
+    var expanded by rememberSaveable(started) { mutableStateOf(true) }
     var seconds by remember(started) { mutableLongStateOf(0) }
     LaunchedEffect(started, state) {
         do {
@@ -616,7 +616,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
             delay(1000)
         } while (true)
     }
-    if (state.isNotBlank()) Block {
+    if (state.isNotBlank()) Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
         val title = when (state) {
             "running" -> if (activities.isEmpty()) t("Thinking · planning the task", "Düşünüyor · görev planlanıyor") else t("Codex task running", "Codex görevi sürüyor")
             "completed" -> t("Codex response completed", "Codex yanıtı tamamlandı")
@@ -627,7 +627,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
         StatusDot(state == "running" || state == "completed", if (approval != null) t("Waiting for your approval", "Onayınız bekleniyor") else title)
         activities.lastOrNull()?.let { latest ->
             Text(activityLabel(latest.tool), color = mint, style = MaterialTheme.typography.titleSmall)
-            if (latest.target.isNotBlank()) Text(latest.target, color = muted, style = MaterialTheme.typography.labelSmall)
+            if (latest.target.isNotBlank()) Text(latest.target, color = muted, style = MaterialTheme.typography.labelSmall, maxLines = 1)
             if (latest.status == "running") LinearProgressIndicator(Modifier.fillMaxWidth())
         }
         Text(t("${steps.size} tools · ${proposals.size} proposals · ${seconds}s", "${steps.size} araç · ${proposals.size} öneri · ${seconds} sn"),

@@ -193,6 +193,24 @@ class LocalGit(private val root: File, private val controlledRemote: File? = nul
         require(org.eclipse.jgit.lib.Repository.isValidRefName("refs/heads/$name")) { "Invalid branch name" }
         it.checkout().setCreateBranch(create).setName(name).call()
     }
+    fun checkoutExisting(name: String, token: String, context: CoroutineContext) = open().use { git ->
+        require(org.eclipse.jgit.lib.Repository.isValidRefName("refs/heads/$name")) { "Invalid branch name" }
+        check(git.status().call().isClean) { "Save or commit local changes before switching branches" }
+        context.ensureActive()
+        if (git.repository.exactRef("refs/heads/$name") != null) {
+            git.checkout().setName(name).call()
+        } else {
+            remote(git)
+            git.fetch().setRemote("origin").setCredentialsProvider(credentials(token))
+                .setRefSpecs(org.eclipse.jgit.transport.RefSpec("refs/heads/$name:refs/remotes/origin/$name"))
+                .setProgressMonitor(monitor(context)).call()
+            context.ensureActive()
+            check(git.repository.exactRef("refs/remotes/origin/$name") != null) { "Remote branch not found" }
+            git.checkout().setCreateBranch(true).setName(name).setStartPoint("refs/remotes/origin/$name")
+                .setUpstreamMode(org.eclipse.jgit.api.CreateBranchCommand.SetupUpstreamMode.TRACK).call()
+        }
+        check(git.repository.branch == name)
+    }
     fun commit(message: String, name: String, email: String): String = open().use {
         require(message.isNotBlank() && name.isNotBlank() && '@' in email)
         check(it.status().call().conflicting.isEmpty()) { "Resolve conflicts before committing" }

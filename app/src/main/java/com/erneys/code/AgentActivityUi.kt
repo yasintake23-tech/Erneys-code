@@ -1,6 +1,8 @@
 package com.erneys.code
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -38,6 +40,8 @@ import androidx.compose.ui.unit.dp
     "list_files", "list_tree" -> t("Exploring project", "Proje taranıyor")
     "search_code", "search_files" -> t("Searching workspace", "Projede arama")
     "create_file", "write_file", "replace_text", "apply_patch" -> t("Editing code", "Kod düzenleme")
+    "git_checkout" -> t("Switch branch", "Dal değiştiriliyor")
+    "terminal" -> t("Terminal", "Terminal")
     "git_stage" -> t("Preparing commit", "Commit hazırlanıyor")
     "git_commit" -> "Git commit"
     "git_push" -> "Git push"
@@ -75,20 +79,25 @@ import androidx.compose.ui.unit.dp
 }
 
 @Composable internal fun ActivityRow(activity: AgentActivity) {
+    if (activity.tool == "agent_update") {
+        if (activity.detail.isNotBlank()) Markdown(activity.detail)
+        return
+    }
     var opened by rememberSaveable { mutableStateOf(false) }
-    Surface(color = raised, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
-        Column(Modifier.padding(9.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(activityLabel(activity.tool), modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-                Text(if (activity.status == "running") t("Running", "Sürüyor") else if (activity.status == "completed") "✓  ${activity.elapsed} ms" else t("Failed", "Başarısız"),
-                    color = if (activity.status == "failed") MaterialTheme.colorScheme.error else mint, style = MaterialTheme.typography.labelSmall)
-            }
-            if (activity.target.isNotBlank()) Text(activity.target, fontFamily = mono, style = MaterialTheme.typography.labelSmall, color = muted)
+    Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+        Row(Modifier.fillMaxWidth().clickable { opened = !opened }.padding(vertical = 5.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+            Text(if (activity.status == "running") "•" else if (activity.status == "completed") "✓" else "×",
+                color = if (activity.status == "failed") MaterialTheme.colorScheme.error else muted)
+            Text(activityLabel(activity.tool), style = MaterialTheme.typography.bodySmall, color = muted)
+            Text(activity.target.ifBlank { activity.summary }, modifier = Modifier.weight(1f), maxLines = 1,
+                overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall, color = muted)
+            Text(if (opened) "⌃" else "⌄", color = muted)
+        }
+        if (opened) {
+            if (activity.target.isNotBlank()) Text(activity.target, color = muted, style = MaterialTheme.typography.labelSmall)
             if (activity.summary.isNotBlank()) Text(activity.summary, style = MaterialTheme.typography.bodySmall)
-            if (activity.detail.isNotBlank()) {
-                TextButton(onClick = { opened = !opened }) { Text(if (opened) t("Hide result", "Sonucu gizle") else t("Show actual result", "Gerçek sonucu göster")) }
-                if (opened) SelectionContainer { Text(activity.detail, fontFamily = mono, style = MaterialTheme.typography.bodySmall) }
-            }
+            if (activity.detail.isNotBlank()) SelectionContainer { Text(activity.detail, fontFamily = mono, style = MaterialTheme.typography.bodySmall) }
         }
     }
 }

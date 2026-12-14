@@ -1241,6 +1241,11 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             withContext(Dispatchers.IO) {
                 if (method != "item/tool/call") toolHost.handle(method, params, taskContext)
                 else {
+                    val update = agentText.value.trim()
+                    if (update.isNotBlank()) {
+                        agentActivities.update { (it + AgentActivity(id(), "agent_update", "", System.currentTimeMillis(), "completed", detail = update.take(6000))).takeLast(300) }
+                        agentText.value = ""
+                    }
                     val tool = params.str("tool")
                     val args = params.child("arguments")
                     val target = listOf("path", "query", "command", "workflow", "run", "artifact", "url", "message").mapNotNull { key ->
