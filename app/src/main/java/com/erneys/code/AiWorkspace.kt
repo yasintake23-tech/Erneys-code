@@ -98,12 +98,16 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
         ?: (if (mode.isCodexMode()) profiles.firstOrNull { it.id == roles[mode] } else null) ?: activeProfile
     val cooldown = (((profile?.let { cooldowns[vm.rateKey(it)] } ?: 0L) - clock + 999) / 1000).coerceAtLeast(0)
     var sheet by rememberSaveable { mutableStateOf<AiSheet?>(null) }
-    var ideasOpen by rememberSaveable { mutableStateOf(false) }
+    var ideasOpen by remember { mutableStateOf(false) }
+    val generatedIdeas by vm.ideaGeneration.collectAsStateWithLifecycle()
+    var ideaProfile by remember { mutableStateOf<ProviderProfile?>(null) }
     var teamConfirm by remember { mutableStateOf(false) }
     val team by vm.teamProgress.collectAsStateWithLifecycle()
-    if (ideasOpen) IdeaOrbitDialog(project, onClose = { ideasOpen = false }, onChoose = { idea ->
-        vm.changeComposer(idea); ideasOpen = false
-    })
+    if (ideasOpen && request == null) IdeaOrbitDialog(generatedIdeas, ideaProfile?.settings?.model.orEmpty(),
+        onRefill = { excluded -> vm.generateIdeas(ideaProfile, excluded) },
+        onClose = { ideasOpen = false; vm.clearIdeas() }, onChoose = { idea ->
+            vm.changeComposer(idea); ideasOpen = false; vm.clearIdeas()
+        })
     if (teamConfirm) AlertDialog(onDismissRequest = { teamConfirm = false }, title = { Text(t("Agent team", "Ajan ekibi")) },
         text = { Text(t("Run three independent model requests with Architect, Reviewer and Tester. Uses your provider credits; no automatic writes.", "Mimar, İnceleme ve Test ajanları üç ayrı model isteği çalıştırır. Sağlayıcı kredisi kullanılır; otomatik yazma yapılmaz.")) },
         confirmButton = { Button(onClick = { teamConfirm = false; vm.runAgentTeam(prompt, profile) }) { Text(t("Start team", "Ekibi başlat")) } },
@@ -218,7 +222,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
                 style = MaterialTheme.typography.labelSmall)
         }
         if (!keyboardVisible) Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = { ideasOpen = true }, enabled = !busy) { Text(t("✦ Suggest", "✦ Öner")) }
+            TextButton(onClick = { ideaProfile = profile; ideasOpen = true; vm.generateIdeas(profile, reset = true) }, enabled = !busy && profile != null) { Text(t("✦ Suggest", "✦ Öner")) }
             TextButton(onClick = { teamConfirm = true }, enabled = !busy && prompt.isNotBlank() && profile != null) { Text(t("Agent team", "Ajan ekibi")) }
         }
         if (team.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {

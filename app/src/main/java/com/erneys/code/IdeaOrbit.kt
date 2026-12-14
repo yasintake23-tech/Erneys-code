@@ -67,11 +67,19 @@ internal fun replacementIdea(pool: List<OrbitIdea>, current: List<OrbitIdea>, cu
     error("No replacement idea")
 }
 
-@Composable internal fun IdeaOrbitDialog(project: String, onClose: () -> Unit, onChoose: (String) -> Unit) {
-    val turkish = t("en", "tr") == "tr"
-    val pool = remember(project, turkish) { orbitIdeas(project, turkish).shuffled() }
-    val ideas = remember(pool) { mutableStateListOf(*pool.take(3).toTypedArray()) }
-    var cursor by remember(pool) { mutableIntStateOf(3) }
+@Composable internal fun IdeaOrbitDialog(state: IdeaGeneration, model: String, onRefill: (List<String>) -> Unit, onClose: () -> Unit, onChoose: (String) -> Unit) {
+    val ideas = remember { mutableStateListOf<OrbitIdea>() }
+    val used = remember { mutableStateListOf<String>() }
+    var waitingIndex by remember { mutableIntStateOf(-1) }
+    LaunchedEffect(state.ideas) {
+        if (ideas.isEmpty() && state.ideas.size >= 3) {
+            ideas.addAll(state.ideas.take(3))
+            used.addAll(ideas.map { it.title })
+        } else if (waitingIndex >= 0) {
+            val fresh = state.ideas.firstOrNull { it.title !in used }
+            if (fresh != null) { ideas[waitingIndex] = fresh; used.add(fresh.title); waitingIndex = -1 }
+        }
+    }
     val popping = remember { mutableStateListOf(false, false, false) }
     var closing by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -91,7 +99,17 @@ internal fun replacementIdea(pool: List<OrbitIdea>, current: List<OrbitIdea>, cu
                     Text(t("✦ Fresh ideas", "✦ Yeni fikirler"), Modifier.weight(1f), color = mint, style = MaterialTheme.typography.titleMedium)
                     TextButton(onClick = { closeAll() }, enabled = !closing, modifier = Modifier.semantics { contentDescription = dismissLabel }) { Text("×", fontSize = 24.sp) }
                 }
-                BoxWithConstraints(Modifier.fillMaxWidth().height(310.dp), contentAlignment = Alignment.Center) {
+                if (ideas.isEmpty()) {
+                    Box(Modifier.fillMaxWidth().height(220.dp), contentAlignment = Alignment.Center) {
+                        if (state.loading) Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            CircularProgressIndicator(color = mint)
+                            Text(t("AI is generating project ideas…", "AI projeye özel fikirler üretiyor…"), color = muted)
+                        } else Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(state.error.ifBlank { t("No ideas yet", "Henüz fikir yok") }, textAlign = TextAlign.Center)
+                            TextButton(onClick = { onRefill(used.toList()) }) { Text(t("Retry", "Tekrar dene")) }
+                        }
+                    }
+                } else BoxWithConstraints(Modifier.fillMaxWidth().height(310.dp), contentAlignment = Alignment.Center) {
                     val diameter = minOf(106.dp, maxWidth / 3.05f)
                     val radius = minOf((maxWidth - diameter) / 2, 99.dp).coerceAtLeast(0.dp)
                     Box(Modifier.size(radius * 2).border(1.dp, mint.copy(alpha = .18f), CircleShape))
@@ -120,12 +138,14 @@ internal fun replacementIdea(pool: List<OrbitIdea>, current: List<OrbitIdea>, cu
                                     color = ink, fontSize = 12.sp, lineHeight = 14.sp, maxLines = 3)
                                 Box(Modifier.align(Alignment.TopEnd).padding(7.dp).size(26.dp).clip(CircleShape)
                                     .background(panel).testTag("replace-idea-$index").semantics { contentDescription = "$replaceLabel: ${idea.title}" }
-                                    .clickable(enabled = !bursting) {
+                                    .clickable(enabled = !bursting && !state.loading && waitingIndex < 0) {
                                         popping[index] = true
                                         scope.launch {
                                             delay(260L)
-                                            val (next, position) = replacementIdea(pool, ideas, cursor)
-                                            ideas[index] = next; cursor = position; popping[index] = false
+                                            val next = state.ideas.firstOrNull { it.title !in used }
+                                            if (next != null) { ideas[index] = next; used.add(next.title) }
+                                            else { waitingIndex = index; onRefill(used.toList()) }
+                                            popping[index] = false
                                         }
                                     }, contentAlignment = Alignment.Center) { Text("×", color = mint, fontSize = 18.sp) }
                             }
@@ -135,7 +155,12 @@ internal fun replacementIdea(pool: List<OrbitIdea>, current: List<OrbitIdea>, cu
                         .testTag("close-idea-orbit").semantics { contentDescription = dismissLabel }) { Text("×", fontSize = 23.sp) }
                 }
                 Text(t("Tap an idea to use it · × replaces one bubble", "Fikre dokun ve kullan · × ile tek balonu değiştir"), color = muted, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
-                Text(t("Local idea library · no API charge", "Yerel fikir kütüphanesi · API harcaması yok"), color = muted, style = MaterialTheme.typography.labelSmall)
+                if (state.loading && ideas.isNotEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth(), color = mint)
+                if (state.error.isNotBlank() && ideas.isNotEmpty()) {
+                    Text(state.error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
+                    TextButton(onClick = { onRefill(used.toList()) }, enabled = !state.loading) { Text(t("Retry", "Tekrar dene")) }
+                }
+                Text(t("Generated by $model · uses API credits", "$model tarafından üretildi · API kredisi kullanır"), color = muted, style = MaterialTheme.typography.labelSmall)
             }
         }
     }

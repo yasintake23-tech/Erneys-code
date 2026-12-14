@@ -24,7 +24,7 @@ private val tools = listOf(
     ToolSpec("propose_file", "Replace or create a file, or propose the change under Manual policy", listOf("path", "text")),
     ToolSpec("create_file", "Create a new UTF-8 file", listOf("path", "text")),
     ToolSpec("write_file", "Replace an existing UTF-8 file", listOf("path", "text")),
-    ToolSpec("apply_patch", "Apply an exact single-file unified diff. Supply the scoped path separately", listOf("path", "patch")),
+    ToolSpec("apply_patch", "Apply exact single-file unified diff or Codex-style @@ context patch; unique exact context may relocate stale line numbers; preserves CRLF. If invalid, use exact replace_text or full write_file after reading the file.", listOf("path", "patch")),
     ToolSpec("replace_text", "Replace an exact string that occurs once in the file", listOf("path", "old", "text")),
     ToolSpec("edit_files_batch", "Apply related edits to up to 12 regular files in ONE atomic checkpoint. edits is a JSON array encoded as a string: [{\"path\":\"a.kt\",\"op\":\"replace\",\"old\":\"exact\",\"text\":\"new\"},{\"path\":\"b.kt\",\"op\":\"create\",\"text\":\"content\"}]. Also supports op patch with patch field. Repeated paths are sequential. All edits validated before writing. No deletes, workflows, or sensitive paths.", listOf("edits")),
     ToolSpec("create_directory", "Create a workspace directory", listOf("path")),
@@ -99,7 +99,7 @@ class WorkspaceTools(
     private var lastCommit = ""
     private var lastPushed = ""
     private var pushCount = 0
-    private val repetition = ArrayDeque<String>()
+    private val failedEdits = linkedMapOf<String, Int>()
     private val readReceipts = ReadReceipts()
     private val taskId = id()
 
@@ -148,21 +148,32 @@ class WorkspaceTools(
         require(method == "item/tool/call")
         context.ensureActive()
         val name = params.str("tool")
-        val args = params.child("arguments")
+        val args = normalizeWorkspaceArguments(name, params.child("arguments"))
         val outcome = runCatching {
             check(remainingBudget() > 0L) { "Task time budget reached" }
             // Permit hundreds of calls across requests while halting repeated no-progress operations.
             check(++steps <= policy.inferenceRequests * 8) { "Task resource budget reached" }
-            val signal = "$name:${args.hashCode()}"
-            check(repetition.count { it == signal } < 4) { "Repeated identical operation. Change the arguments or inspect the result." }
-            repetition.addLast(signal)
-            if (repetition.size > 16) repetition.removeFirst()
             check(mode == AgentMode.AGENT || name !in writeTools) { "This mode is read-only" }
             check(!name.startsWith("github_") || policy.allowCi) { "GitHub access is outside the saved policy" }
             check(!name.startsWith("web_") || policy.allowWeb && publicWeb != null && approve != null) { "Web access is outside the saved policy" }
             execute(name, args, context)
         }
-        val result = protect(outcome.getOrElse { "Tool failed: ${it.message.orEmpty().take(220)}" })
+        outcome.exceptionOrNull()?.let { if (it is java.util.concurrent.CancellationException) throw it }
+        val editing = name in setOf("apply_patch", "replace_text", "write_file", "create_file", "edit_files_batch")
+        val target = args.str("path").ifBlank { name }
+        val result = protect(if (outcome.isSuccess) {
+            if (editing) failedEdits.remove(target)
+            outcome.getOrThrow()
+        } else {
+            val reason = outcome.exceptionOrNull()?.message?.take(320).orEmpty().ifBlank { "Invalid tool argument" }
+            val failures = if (editing) (failedEdits[target] ?: 0) + 1 else 0
+            if (editing) {
+                if (failedEdits.size >= 128 && target !in failedEdits) failedEdits.remove(failedEdits.keys.first())
+                failedEdits[target] = failures
+            }
+            val next = if (editing) " Read the affected source, then use a unique exact replace_text or corrected patch. For full replacement read the complete file first and use write_file(path,text). Do not repeat an unchanged failed call." else ""
+            "Tool failed [$name]: $reason.$next" + if (failures >= 3) " Repeated edit failure ($failures); switch editing method or report the precise blocker and continue independent files." else ""
+        })
         if (name in writeTools) workspace.audit(project, "$taskId ${if (outcome.isSuccess) "ok" else "denied"} $name " +
             protect(if (name == "edit_files_batch") "batch edit" else args.str("path")).replace(Regex("[\\r\\n]"), " ").take(250))
         return buildJsonObject {
@@ -173,7 +184,7 @@ class WorkspaceTools(
 
     private fun execute(name: String, args: JsonObject, context: CoroutineContext): String {
         fun argument(key: String) = (args[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
-            ?: error("Expected string parameter: $key")
+            ?: error("Missing or invalid string parameter '$key' for $name. Required: ${tools.firstOrNull { it.name == name }?.required?.joinToString().orEmpty()}")
         fun cursor() = args.str("cursor").ifBlank { "0" }.toInt().also { require(it >= 0) }
         fun resultPage(entries: Sequence<String>, cursor: Int) = page(entries, cursor, if (compact) 24 else 80)
         fun chargeBatch(count: Int) {
@@ -347,11 +358,9 @@ class WorkspaceTools(
                         "replace" -> {
                             val text = current ?: error("File does not exist: $relative")
                             val old = field("old")
-                            val index = text.indexOf(old)
-                            require(old.isNotEmpty() && index >= 0 && index == text.lastIndexOf(old)) { "Exact match failed: $relative; no batch edits applied" }
-                            text.replaceRange(index, index + old.length, field("text"))
+                            exactReplacement(text, old, field("text"))
                         }
-                        "patch" -> applyExactPatch(current ?: error("File does not exist: $relative"), field("patch"))
+                        "patch" -> applyExactPatch(current ?: error("File does not exist: $relative"), field("patch"), relative)
                         else -> error("Use create, replace or patch; no destructive batch operations")
                     }
                     require(next.toByteArray().size <= editableBytes && protect(next) == next) { "Invalid size or protected credential: $relative" }
@@ -367,13 +376,11 @@ class WorkspaceTools(
                 val relative = target()
                 val old = argument("old")
                 val text = read(relative)
-                val index = text.indexOf(old)
-                require(old.isNotEmpty() && index >= 0 && index == text.lastIndexOf(old)) { "Match must occur exactly once" }
-                write(relative, text.replaceRange(index, index + old.length, argument("text")))
+                write(relative, exactReplacement(text, old, argument("text")))
             }
             "apply_patch" -> {
                 val relative = target()
-                write(relative, applyExactPatch(read(relative), argument("patch")))
+                write(relative, applyExactPatch(read(relative), argument("patch"), relative))
             }
             "create_directory" -> {
                 check(policy.mode != DevelopmentPolicy.MANUAL) { "Create directories in the explorer or enable Trusted mode" }
@@ -894,37 +901,3 @@ private fun decodePage(bytes: ByteArray, offset: Long, count: Int, size: Long): 
     }.toString()
 }
 
-internal fun applyExactPatch(original: String, patch: String): String {
-    require(patch.length <= 1_000_000 && !original.contains('\r')) { "Use exact replacement for CRLF files" }
-    val header = Regex("^@@ -(\\d+)(?:,(\\d+))? \\+(\\d+)(?:,(\\d+))? @@.*$")
-    val source = original.split('\n')
-    val records = patch.trimEnd('\n').split('\n').dropWhile { !it.startsWith("@@ ") }
-    require(records.isNotEmpty())
-    var position = 0
-    var cursor = 0
-    val output = mutableListOf<String>()
-    while (cursor < records.size) {
-        val match = header.matchEntire(records[cursor++]) ?: error("Invalid unified diff")
-        val consumed = match.groupValues[2].ifBlank { "1" }.toInt()
-        val added = match.groupValues[4].ifBlank { "1" }.toInt()
-        val beginning = match.groupValues[1].toInt() - if (consumed == 0) 0 else 1
-        require(beginning in position..source.size) { "Overlapping or invalid patch hunk" }
-        output.addAll(source.subList(position, beginning))
-        position = beginning
-        var oldCount = 0
-        var newCount = 0
-        while (cursor < records.size && !records[cursor].startsWith("@@ ")) {
-            val record = records[cursor++]
-            val line = record.drop(1)
-            when (record.firstOrNull()) {
-                ' ' -> { check(source.getOrNull(position++) == line) { "Patch context does not match" }; oldCount++; newCount++; output += line }
-                '-' -> { check(source.getOrNull(position++) == line) { "Patch removal does not match" }; oldCount++ }
-                '+' -> { output += line; newCount++ }
-                else -> error("Unsupported patch record")
-            }
-        }
-        require(oldCount == consumed && newCount == added) { "Patch hunk lengths do not match" }
-    }
-    output.addAll(source.drop(position))
-    return output.joinToString("\n")
-}
