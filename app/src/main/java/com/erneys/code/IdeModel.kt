@@ -260,6 +260,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         if (navigate) page.value = Page.FILES
     }
     private fun refreshGit() {
+        buildSummary.value = null
         val git = runCatching { LocalGit(workspace.root(project.value)) }.getOrNull()
         branch.value = runCatching { git?.currentBranch() }.getOrNull().orEmpty()
         val status = if (branch.value.isBlank()) null else runCatching { git?.status() }.getOrNull()
@@ -982,10 +983,18 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         notice(localized("GitHub credential removed", "GitHub belirteci kaldırıldı"))
     }
     fun ghList(path: String, field: String? = null, page: Int = 1, query: Map<String, String> = emptyMap()) = operation {
-        val result = github.get(path, vault.get("github"), page, query)
-        rows.value = (if (field == null) result as? JsonArray ?: JsonArray(emptyList()) else result.jsonObject.arr(field))
+        val isRuns = field == "workflow_runs"
+        val activeRepo = association.value?.slug
+        val activeBranch = branch.value
+        val scoped = isRuns && activeRepo != null && path.startsWith("repos/$activeRepo/actions/") && activeBranch.isNotBlank()
+        val effectiveQuery = if (scoped && "branch" !in query) query + actionsQuery(activeBranch) else query
+        if (isRuns) { rows.value = emptyList(); buildSummary.value = null }
+        val result = github.get(path, vault.get("github"), page, effectiveQuery)
+        val received = (if (field == null) result as? JsonArray ?: JsonArray(emptyList()) else result.jsonObject.arr(field))
             .mapNotNull { it as? JsonObject }
-        if (field == "workflow_runs") buildSummary.value = rows.value.firstOrNull()
+        rows.value = if (isRuns) orderedActionRuns(received, effectiveQuery["branch"], effectiveQuery["head_sha"]) else received
+        if (scoped && page == 1 && association.value?.slug == activeRepo && branch.value == activeBranch &&
+            effectiveQuery["branch"] == activeBranch && "head_sha" !in effectiveQuery) buildSummary.value = rows.value.firstOrNull()
     }
     fun ghWrite(path: String, payload: JsonObject) = operation {
         val result = github.post(path, vault.get("github"), payload)
@@ -1216,6 +1225,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         val secret = profiles.secret(profile)
         val taskContext = currentCoroutineContext()
         val githubToken = vault.get("github")
+        val deadline = taskDeadline(policy.minutes)
         val toolHost = WorkspaceTools(workspace, name, listOf(secret.key, githubToken) + secret.headers.values,
             policy, association.value, githubToken, gitAccount.value, github,
             hasOpenEdits = { path -> tabs.value.any { it.path == path && it.original != it.text } }, compact = compact,
@@ -1224,7 +1234,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 downloaded.value = file
                 file.length()
             }, publicWeb = publicWeb, showWebPage = { browserPage.value = it },
-            saveWebFile = { url, filename -> saveWebDownload(url, filename, taskContext) })
+            saveWebFile = { url, filename -> saveWebDownload(url, filename, taskContext) }, deadline = deadline)
         toolHost.mode = mode
         val daily = dao.spend(startOfDay(), profile.id)
         val estimatePerCall = enforceBudget(settings, settings.context.toLong(), costFor(profile), daily)
@@ -1321,7 +1331,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             }
         }
         try {
-            withTimeout(policy.minutes.toLong() * 60_000L) {
+            val completedInTime = withTimeoutOrNull(remainingTaskMillis(deadline)) {
                 native.rpc.initialize()
                 // The native tool list is fixed at thread creation. Never resume a thread with a different policy or mode schema.
                 val schema = toolHost.schema()
@@ -1363,6 +1373,11 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                     val askedPush = mode == AgentMode.AGENT && Regex("\\bpush\\b|github.a gönder", RegexOption.IGNORE_CASE).containsMatchIn(prompt)
                     agentState.value = if (askedPush && verifiedGit.value.none { it.startsWith("git_push ·") }) "unverified" else "completed"
                 }
+                true
+            } ?: false
+            if (!completedInTime) {
+                agentState.value = "timed_out"
+                lastRequestFailed.value = true
             }
         } catch (cancelled: CancellationException) {
             agentState.value = "cancelled"; throw cancelled
@@ -1374,7 +1389,21 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             changes.value = synchronized(toolHost) { toolHost.proposals.values.toList() }
             withContext(NonCancellable) {
                 val receiptNote = if (agentState.value == "unverified") "\n\n" + localized("ERNEYS verification: no successful push receipt was received.", "ERNEYS doğrulaması: başarılı push kaydı alınmadı.") else ""
-                val text = (agentText.value + receiptNote).ifBlank {
+                val terminalNote = when (agentState.value) {
+                    "timed_out", "cancelled", "failed" -> {
+                        val done = agentActivities.value.count { it.tool != "agent_update" && it.status == "completed" }
+                        val last = agentActivities.value.lastOrNull { it.tool != "agent_update" }?.tool.orEmpty()
+                        val reason = when (agentState.value) {
+                            "timed_out" -> localized("Task time budget reached.", "Görev süre bütçesi doldu.")
+                            "cancelled" -> localized("Task stopped.", "Görev durduruldu.")
+                            else -> localized("Task failed.", "Görev başarısız oldu.")
+                        }
+                        reason + " " + localized("Completed tool calls: $done. Last tool: $last. Review activity before retrying.",
+                            "Tamamlanan araç çağrısı: $done. Son araç: $last. Yeniden denemeden önce işlem kaydını inceleyin.")
+                    }
+                    else -> ""
+                }
+                val text = listOf(agentText.value, receiptNote, terminalNote).filter { it.isNotBlank() }.joinToString("\n\n").ifBlank {
                     localized("The agent did not return a text answer. See the task activity below.", "Ajan metin yanıtı vermedi. İşlem kaydını aşağıdan inceleyin.")
                 }
                 val reply = Message(conversation.id, "assistant", text, execution = mode.name)

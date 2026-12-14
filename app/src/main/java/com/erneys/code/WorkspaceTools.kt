@@ -50,7 +50,7 @@ private val tools = listOf(
     ToolSpec("github_rerun_failed", "Retry failed jobs on the authorized branch after approval", listOf("run")),
     ToolSpec("github_download_apk", "Download an APK artifact from the authorized branch after user approval", listOf("run", "artifact")),
     ToolSpec("github_workflows", "Read workflow definitions for the associated repository", optional = listOf("cursor")),
-    ToolSpec("github_workflow_runs", "Read recent workflow runs, optionally filtered by commit SHA", optional = listOf("cursor", "commit", "wait_seconds")),
+    ToolSpec("github_workflow_runs", "Read recent workflow runs on the active branch (or explicit branch), optionally filtered by full commit SHA and numeric workflow ID", optional = listOf("cursor", "branch", "commit", "workflow", "wait_seconds")),
     ToolSpec("github_workflow_jobs", "Read jobs for an Actions run in this repository", listOf("run"), listOf("cursor")),
     ToolSpec("github_job_logs", "Read a page of logs for an Actions job in this repository", listOf("job"), listOf("cursor")),
     ToolSpec("github_artifacts", "Read artifact metadata for an Actions run in this repository", listOf("run"), listOf("cursor"))
@@ -76,7 +76,8 @@ class WorkspaceTools(
     private val artifactDownload: ((String, Long) -> Long)? = null,
     private val publicWeb: PublicWeb? = null,
     private val showWebPage: ((WebPage) -> Unit)? = null,
-    private val saveWebFile: ((String, String) -> WebDownload)? = null
+    private val saveWebFile: ((String, String) -> WebDownload)? = null,
+    private val deadline: Long = taskDeadline(policy.minutes)
 ) {
     var mode: AgentMode = AgentMode.ASK
     var steps = 0
@@ -91,7 +92,6 @@ class WorkspaceTools(
     private var lastPushed = ""
     private var pushCount = 0
     private val repetition = ArrayDeque<String>()
-    private val deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(policy.minutes.toLong())
     private val taskId = id()
 
     init {
@@ -141,7 +141,7 @@ class WorkspaceTools(
         val name = params.str("tool")
         val args = params.child("arguments")
         val outcome = runCatching {
-            check(System.nanoTime() < deadline) { "Task time budget reached" }
+            check(remainingTaskMillis(deadline) > 0L) { "Task time budget reached" }
             // Permit hundreds of calls across requests while halting repeated no-progress operations.
             check(++steps <= policy.inferenceRequests * 8) { "Task resource budget reached" }
             val signal = "$name:${args.hashCode()}"
@@ -451,37 +451,71 @@ class WorkspaceTools(
                     if (value.size == 30) put("next_cursor", index + 1)
                 }.toString() else summary(value.jsonObject).toString()
             }
-            "github_workflows", "github_workflow_runs", "github_workflow_jobs", "github_artifacts" -> {
+            "github_workflow_runs" -> {
+                check(policy.allowCi) { "CI context is outside the saved policy" }
+                val repo = connectedRepository()
+                val selectedBranch = if ("branch" in args) argument("branch") else git.currentBranch()
+                val commit = if ("commit" in args) argument("commit").also { require(it.isNotBlank()) } else ""
+                val query = actionsQuery(selectedBranch, commit)
+                val workflow = if ("workflow" in args) argument("workflow").also {
+                    require(it.matches(Regex("[0-9]+"))) { "Expected a numeric workflow ID" }
+                } else ""
+                val endpoint = if (workflow.isEmpty()) "runs" else "workflows/$workflow/runs"
+                val index = cursor().coerceAtLeast(1)
+                val wait = if ("wait_seconds" in args) argument("wait_seconds").toLong().also {
+                    require(it in 0..60) { "wait_seconds must be between 0 and 60" }
+                } else 0L
+                fun load(): JsonArray {
+                    context.ensureActive()
+                    check(remainingTaskMillis(deadline) > 0L) { "Task time budget reached" }
+                    val result = github.get("repos/$repo/actions/$endpoint", token, index, query).jsonObject
+                    return result["workflow_runs"] as? JsonArray ?: error("GitHub returned no workflow_runs array")
+                }
+                fun ordered(items: JsonArray) = orderedActionRuns(items.map { it.jsonObject }, selectedBranch, commit.ifEmpty { null })
+                var items = load()
+                var runs = ordered(items)
+                val stop = minOf(remainingTaskMillis(deadline), wait * 1000L)
+                val pollStart = System.nanoTime()
+                // Return immediately by default; when explicitly waiting, follow the newest run, not an old success.
+                while (index == 1 && (runs.firstOrNull()?.let(::activeActionRun) ?: true) &&
+                    stop - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - pollStart) >= 12_000L) {
+                    repeat(24) {
+                        context.ensureActive()
+                        check(remainingTaskMillis(deadline) > 0L) { "Task time budget reached" }
+                        Thread.sleep(500)
+                    }
+                    items = load()
+                    runs = ordered(items)
+                }
+                buildJsonObject {
+                    putJsonObject("query_scope") {
+                        put("repository", repo); put("branch", selectedBranch); put("page", index)
+                        if (commit.isNotEmpty()) put("head_sha", commit)
+                        if (workflow.isNotEmpty()) put("workflow_id", workflow)
+                    }
+                    put("newest_run", runs.firstOrNull()?.let(::actionRunReceipt) ?: JsonNull)
+                    put("last_successful", runs.firstOrNull(::successfulActionRun)?.let(::actionRunReceipt) ?: JsonNull)
+                    putJsonArray("active_runs") { runs.filter(::activeActionRun).forEach { add(actionRunReceipt(it)) } }
+                    putJsonArray("items") { runs.forEach { add(actionRunReceipt(it)) } }
+                    if (items.size == 30) put("next_cursor", index + 1)
+                    put("checked_at", System.currentTimeMillis())
+                }.toString()
+            }
+            "github_workflows", "github_workflow_jobs", "github_artifacts" -> {
                 check(policy.allowCi) { "CI context is outside the saved policy" }
                 val repo = connectedRepository()
                 val endpoint = when (name) {
                     "github_workflows" -> "workflows"
-                    "github_workflow_runs" -> "runs"
                     "github_workflow_jobs" -> "runs/${numeric("run")}/jobs"
                     else -> "runs/${numeric("run")}/artifacts"
                 }
                 val field = when (name) {
                     "github_workflows" -> "workflows"
-                    "github_workflow_runs" -> "workflow_runs"
                     "github_workflow_jobs" -> "jobs"
                     else -> "artifacts"
                 }
                 val index = cursor().coerceAtLeast(1)
-                val query = args.str("commit").takeIf { it.matches(Regex("[a-fA-F0-9]{40}")) }
-                    ?.let { mapOf("head_sha" to it) }.orEmpty()
-                var items = github.get("repos/$repo/actions/$endpoint", token, index, query).jsonObject.arr(field)
-                val wait = args.str("wait_seconds").toLongOrNull()?.coerceIn(0, 60) ?: 0L
-                if (name == "github_workflow_runs" && query.isNotEmpty() && wait >= 12) {
-                    val stop = minOf(deadline, System.nanoTime() + TimeUnit.SECONDS.toNanos(wait))
-                    while (items.none { it.jsonObject.str("status") == "completed" } &&
-                        stop - System.nanoTime() >= TimeUnit.SECONDS.toNanos(12)) {
-                        repeat(24) {
-                            context.ensureActive()
-                            Thread.sleep(500)
-                        }
-                        items = github.get("repos/$repo/actions/$endpoint", token, index, query).jsonObject.arr(field)
-                    }
-                }
+                val items = github.get("repos/$repo/actions/$endpoint", token, index).jsonObject.arr(field)
                 val keys = listOf("id", "name", "status", "conclusion", "head_sha", "head_branch", "html_url", "expiry_at", "size_in_bytes")
                 buildJsonObject {
                     putJsonArray("items") {
@@ -525,11 +559,11 @@ class WorkspaceTools(
     private fun confirmAction(title: String, scope: String, detail: String, context: CoroutineContext,
                               before: String? = null, after: String? = null) {
         context.ensureActive()
-        check(System.nanoTime() < deadline)
+        check(remainingTaskMillis(deadline) > 0L)
         val request = AgentApproval(id(), title, scope, protect(detail), before?.let(::protect), after?.let(::protect))
         check(approve?.invoke(request) == true) { "User declined or approval expired; do not retry without a new user request" }
         context.ensureActive()
-        check(System.nanoTime() < deadline) { "Task time budget reached" }
+        check(remainingTaskMillis(deadline) > 0L) { "Task time budget reached" }
         workspace.audit(project, "$taskId approved " + title + " " + protect(scope).replace(Regex("[\\r\\n]"), " ").take(250))
     }
 

@@ -88,7 +88,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
             if (advanced) {
             if (mode == DevelopmentPolicy.AUTONOMOUS && allowPush) Input(pushes, { pushes = it }, t("Push budget per task", "Görev başına push bütçesi"))
             Input(requests, { requests = it }, t("Maximum inference requests", "En fazla model isteği"))
-            Input(minutes, { minutes = it }, t("Task time budget (minutes)", "Görev süre bütçesi (dakika)"))
+            Input(minutes, { minutes = it }, t("Task time budget (1–120 minutes)", "Görev süre bütçesi (1–120 dakika)"))
             }
             Button(onClick = {
                 vm.saveWorkspacePolicy(WorkspacePolicy(mode, slug, branch, allowDelete, mode == DevelopmentPolicy.AUTONOMOUS && allowCommit,
@@ -96,7 +96,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
                     allowDefaultPush = mode == DevelopmentPolicy.AUTONOMOUS && allowCommit && allowPush && allowDefaultPush,
                     approvedChange = saved.approvedChange, allowWeb = allowWeb))
                 close()
-            }, enabled = (requests.toIntOrNull() ?: 0) in 1..256 && (minutes.toIntOrNull() ?: 0) in 1..30 && (pushes.toIntOrNull() ?: 0) in 1..5) {
+            }, enabled = (requests.toIntOrNull() ?: 0) in 1..256 && (minutes.toIntOrNull() ?: 0) in 1..120 && (pushes.toIntOrNull() ?: 0) in 1..5) {
                 Text(t("Save policy for this scope", "Bu kapsam için politikayı kaydet"))
             }
         }

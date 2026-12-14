@@ -125,6 +125,7 @@ import java.util.Locale
     var workflow by rememberSaveable { mutableStateOf("") }
     var run by rememberSaveable { mutableStateOf("") }
     var branch by rememberSaveable { mutableStateOf("main") }
+    var runsBranch by rememberSaveable { mutableStateOf("") }
     var head by rememberSaveable { mutableStateOf("") }
     var title by rememberSaveable { mutableStateOf("") }
     var showOutput by remember { mutableStateOf(false) }
@@ -135,13 +136,15 @@ import java.util.Locale
             repo = it
             collection = kind
             showOutput = false
-            vm.ghList("repos/$repo/$path", field)
+            val query = if (kind == "runs" && runsBranch.isNotBlank()) actionsQuery(runsBranch.trim()) else emptyMap()
+            vm.ghList("repos/$repo/$path", field, query = query)
         }.onFailure { vm.notice("Enter a GitHub owner/repository name") }
     }
     LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
             Title(stringResource(R.string.actions), t("Workflows, jobs and downloadable build artifacts", "İş akışları, görevler ve indirilebilir derleme dosyaları"))
             Input(input, { input = it }, t("GitHub owner/repository", "GitHub sahip/depo"))
+            Input(runsBranch, { runsBranch = it }, t("Runs branch (blank: active workspace branch)", "Derleme dalı (boş: etkin çalışma dalı)"))
             Controls {
                 Button({ open("actions/runs", "workflow_runs", "runs") }) { Text("Runs") }
                 OutlinedButton({ open("actions/workflows", "workflows", "workflows") }) { Text("Workflows") }
