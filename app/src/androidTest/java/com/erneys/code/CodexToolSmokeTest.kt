@@ -111,7 +111,7 @@ class CodexToolSmokeTest {
                 val id = rpc.call("thread/start", buildJsonObject {
                     put("cwd", cwd.path)
                     put("approvalPolicy", "on-request")
-                    put("sandbox", "readOnly")
+                    put("sandbox", "read-only")
                     put("dynamicTools", toolHost.schema())
                     put("persistExtendedHistory", true)
                 }).child("thread").str("id")

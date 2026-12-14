@@ -126,7 +126,7 @@ class CodexRuntime private constructor(
             put("cwd", runtimeWorkspace.path)
             put("model", settings.model)
             put("modelProvider", "erneys")
-            put("sandbox", "readOnly")
+            put("sandbox", "read-only")
             put("approvalPolicy", "on-request")
             put("persistExtendedHistory", true)
             if (saved == null) {
