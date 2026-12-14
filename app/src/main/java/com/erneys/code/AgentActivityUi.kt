@@ -44,6 +44,9 @@ import androidx.compose.ui.unit.dp
     "github_dispatch" -> t("Starting build", "Derleme başlatma")
     "github_download_apk" -> t("Downloading APK", "APK indirme")
     "github_job_logs" -> t("Reading build logs", "Derleme günlüğü okuma")
+    "web_search" -> t("Searching the web", "Web’de araştırma")
+    "web_open" -> t("Reading a web page", "Web sayfası okuma")
+    "web_download" -> t("Downloading a file", "Dosya indirme")
     else -> tool.replace('_', ' ')
 }
 

@@ -40,7 +40,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
-private enum class AiSheet { HISTORY, ATTACH, MODE, MODEL, THINK, ARTIFACTS, MEMORY, PROJECT, PERMISSIONS }
+private enum class AiSheet { HISTORY, ATTACH, MODE, MODEL, THINK, ARTIFACTS, MEMORY, PROJECT, PERMISSIONS, BROWSER }
 internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMode.AUTO
 @Composable internal fun AgentMode.label() = when (this) {
     AgentMode.AUTO -> t("Auto", "Otomatik")
@@ -152,6 +152,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
             Box {
                 IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, t("Conversation actions", "Sohbet işlemleri")) }
                 DropdownMenu(menu, { menu = false }) {
+                    DropdownMenuItem(text = { Text(t("Web research & downloads", "Web araştırma ve indirmeler")) }, onClick = { menu = false; sheet = AiSheet.BROWSER })
                     DropdownMenuItem(text = { Text(t("Import conversation", "Sohbeti içe aktar")) }, onClick = {
                         menu = false; importer.launch(arrayOf("application/json", "text/plain"))
                     }, enabled = !busy)
@@ -229,6 +230,10 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
         AnimatedVisibility(failed && !busy) {
             TextButton(onClick = vm::retryLast, enabled = cooldown == 0L || readyFallback != null, modifier = Modifier.padding(horizontal = 12.dp)) { Text(t("Retry last request", "Son isteği yeniden dene")) }
         }
+        if (!keyboardVisible && visible.isEmpty() && !busy) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            TextButton(onClick = { sheet = AiSheet.BROWSER }) { Text(t("Web research", "Web araştırma")) }
+            if (project.isNotBlank()) TextButton(onClick = { sheet = AiSheet.PERMISSIONS }) { Text(t("Agent permissions", "Ajan izinleri")) }
+        }
         if (cooldown > 0 && !canImport) Text(if (readyFallback != null) t("Next request uses fallback: ${readyFallback.name}", "Sonraki istek yedek sağlayıcıyı kullanır: ${readyFallback.name}") else t("Provider rate limit · retry in ${cooldown}s or switch models", "Sağlayıcı kotası · ${cooldown} sn sonra deneyin veya model değiştirin"),
             color = mint, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 14.dp))
         Composer(prompt, vm::changeComposer, mode, busy, supported && !catalogBusy && (cooldown == 0L || canImport || readyFallback != null) && !missingVision && (prompt.isNotBlank() || attachments.isNotEmpty()),
@@ -251,6 +256,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
                 TextButton(onClick = { vm.page.value = Page.REPOSITORIES; sheet = null }) { Text(t("Open a GitHub repository", "GitHub deposu aç")) }
             }
             AiSheet.PERMISSIONS -> PolicyEditor(vm, project, permission) { sheet = null }
+            AiSheet.BROWSER -> BrowserPanel(vm)
             AiSheet.HISTORY -> Column(Modifier.padding(horizontal = 18.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.weight(1f)) { Title(t("Conversation history", "Sohbet geçmişi")) }

@@ -14,8 +14,8 @@ android {
         applicationId = "com.erneys.code"
         minSdk = 29
         targetSdk = 35
-        versionCode = providers.environmentVariable("ERNEYS_VERSION_CODE").orNull?.toInt() ?: 5
-        versionName = "1.4.0"
+        versionCode = providers.environmentVariable("ERNEYS_VERSION_CODE").orNull?.toInt() ?: 6
+        versionName = "1.4.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         javaCompileOptions {
             annotationProcessorOptions {
@@ -58,6 +58,7 @@ dependencies {
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.jsoup:jsoup:1.18.3")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
     implementation("org.eclipse.jgit:org.eclipse.jgit:6.10.0.202406032230-r")
     implementation("io.github.Rosemoe.sora-editor:editor:0.23.6")

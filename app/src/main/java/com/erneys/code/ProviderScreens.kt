@@ -140,7 +140,7 @@ import java.util.Locale
             }
         }
         Block {
-            Text("ERNEYS CODE · 1.4.0", style = MaterialTheme.typography.titleLarge)
+            Text("ERNEYS CODE · 1.4.1", style = MaterialTheme.typography.titleLarge)
             Text("An independent Erneys Studio application incorporating the open-source OpenAI Codex engine.", color = muted)
             TextButton({ notices = true }) { Text("Open-source notices") }
         }

@@ -37,6 +37,9 @@ private val tools = listOf(
     ToolSpec("git_commit", "Commit only task-owned staged files", listOf("message")),
     ToolSpec("git_push", "Push a verified task commit to the authorized unprotected branch"),
     ToolSpec("terminal", "Read-only workspace commands: pwd, ls, cat, find, git status, git diff, git log. Use command and optional path; no shell syntax.", listOf("command"), listOf("path", "cursor")),
+    ToolSpec("web_search", "Search public web pages. User approves the exact external query.", listOf("query")),
+    ToolSpec("web_open", "Open public HTTPS text or HTML and list links. User approves address.", listOf("url"), listOf("offset")),
+    ToolSpec("web_download", "Download a public HTTPS file to app downloads after user approval; never execute it.", listOf("url", "filename")),
     ToolSpec("github_repository", "Read metadata for the connected GitHub repository"),
     ToolSpec("github_branches", "List branches in the connected repository", optional = listOf("cursor")),
     ToolSpec("github_commits", "List recent remote commits for the scoped branch", optional = listOf("cursor")),
@@ -53,7 +56,7 @@ private val tools = listOf(
     ToolSpec("github_artifacts", "Read artifact metadata for an Actions run in this repository", listOf("run"), listOf("cursor"))
 )
 private val writeTools = setOf("propose_file", "create_file", "write_file", "apply_patch", "replace_text", "create_directory",
-    "delete_file", "rename_file", "move_file", "git_checkout", "git_fetch", "git_pull", "git_stage", "git_commit", "git_push", "github_dispatch", "github_cancel_run", "github_rerun_failed", "github_download_apk")
+    "delete_file", "rename_file", "move_file", "git_checkout", "git_fetch", "git_pull", "git_stage", "git_commit", "git_push", "github_dispatch", "github_cancel_run", "github_rerun_failed", "github_download_apk", "web_download")
 
 private val actionTools = setOf("github_dispatch", "github_cancel_run", "github_rerun_failed", "github_download_apk")
 
@@ -70,7 +73,10 @@ class WorkspaceTools(
     private val controlledRemote: File? = null,
     private val compact: Boolean = false,
     private val approve: ((AgentApproval) -> Boolean)? = null,
-    private val artifactDownload: ((String, Long) -> Long)? = null
+    private val artifactDownload: ((String, Long) -> Long)? = null,
+    private val publicWeb: PublicWeb? = null,
+    private val showWebPage: ((WebPage) -> Unit)? = null,
+    private val saveWebFile: ((String, String) -> WebDownload)? = null
 ) {
     var mode: AgentMode = AgentMode.ASK
     var steps = 0
@@ -105,6 +111,8 @@ class WorkspaceTools(
         tools.filter { tool ->
             (mode == AgentMode.AGENT || tool.name !in writeTools) &&
             (policy.allowCi || !tool.name.startsWith("github_")) &&
+            (!tool.name.startsWith("web_") || policy.allowWeb && publicWeb != null && approve != null) &&
+            (tool.name != "web_download" || saveWebFile != null) &&
             (tool.name !in actionTools || approve != null && policy.mode == DevelopmentPolicy.AUTONOMOUS) &&
             (tool.name != "github_download_apk" || artifactDownload != null) &&
             (policy.mode == DevelopmentPolicy.AUTONOMOUS || tool.name !in setOf("git_checkout", "git_fetch", "git_pull", "git_stage", "git_commit", "git_push")) &&
@@ -142,6 +150,7 @@ class WorkspaceTools(
             if (repetition.size > 16) repetition.removeFirst()
             check(mode == AgentMode.AGENT || name !in writeTools) { "This mode is read-only" }
             check(!name.startsWith("github_") || policy.allowCi) { "GitHub access is outside the saved policy" }
+            check(!name.startsWith("web_") || policy.allowWeb && publicWeb != null && approve != null) { "Web access is outside the saved policy" }
             execute(name, args, context)
         }
         val result = protect(outcome.getOrElse { "Tool failed: ${it.message.orEmpty().take(220)}" })
@@ -322,6 +331,35 @@ class WorkspaceTools(
                 }
                 check(git.remoteHead(token, policy.branch, context) == lastCommit) { "Remote verification did not confirm the task commit" }
                 buildJsonObject { put("commit", lastCommit); put("branch", policy.branch); put("verified", true); put("url", "https://github.com/${policy.repository}/commit/$lastCommit") }.toString()
+            }
+            "web_search", "web_open", "web_download" -> {
+                val web = publicWeb ?: error("Web unavailable")
+                if (name == "web_search") {
+                    val query = argument("query")
+                    require(query.isNotBlank() && query.length <= 240 && protect(query) == query)
+                    confirmAction("Public web search", "DuckDuckGo · external request", query, context)
+                    val result = web.search(query, context)
+                    showWebPage?.invoke(result)
+                    result.toAgent(0)
+                } else {
+                    val url = argument("url")
+                    require(protect(url) == url)
+                    publicHttps(url)
+                    if (name == "web_open") {
+                        val offset = args.str("offset").ifBlank { "0" }.toInt()
+                        require(offset >= 0)
+                        confirmAction("Open public web page", "External HTTPS request", url, context)
+                        val result = web.open(url, context)
+                        showWebPage?.invoke(result)
+                        result.toAgent(offset)
+                    } else {
+                        val filename = argument("filename")
+                        require(safeDownloadName(filename))
+                        confirmAction("Download public file", "App downloads · no execution", "$url\nFilename: $filename", context)
+                        val result = saveWebFile?.invoke(url, filename) ?: error("Downloader unavailable")
+                        buildJsonObject { put("downloaded", true); put("name", result.name); put("bytes", result.file.length()); put("source", result.source) }.toString()
+                    }
+                }
             }
             "github_dispatch", "github_cancel_run", "github_rerun_failed", "github_download_apk" -> {
                 assertScope(true)

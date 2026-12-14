@@ -34,6 +34,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
     var allowCommit by rememberSaveable(saved) { mutableStateOf(saved.allowCommit) }
     var allowPush by rememberSaveable(saved) { mutableStateOf(saved.allowPush) }
     var allowCi by rememberSaveable(saved) { mutableStateOf(saved.allowCi) }
+    var allowWeb by rememberSaveable(saved) { mutableStateOf(saved.allowWeb) }
     var allowDefaultPush by rememberSaveable(saved) { mutableStateOf(saved.allowDefaultPush) }
     var advanced by rememberSaveable { mutableStateOf(false) }
     var requests by rememberSaveable(saved) { mutableStateOf(saved.inferenceRequests.toString()) }
@@ -79,6 +80,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
                 Checkbox(allowCi, { allowCi = it }, enabled = slug.isNotBlank())
                 Text(t("Allow GitHub repository, issues, pull requests and Actions inspection", "GitHub depo, issue, PR ve Actions incelemesine izin ver"))
             }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(allowWeb, { allowWeb = it })
+                Text(t("Web research (public HTTPS; search/URL approval)", "Web araştırması (herkese açık HTTPS; arama/adres onayı)"))
+            }
             TextButton(onClick = { advanced = !advanced }) { Text(t("Task budgets / advanced", "Görev bütçeleri / gelişmiş")) }
             if (advanced) {
             if (mode == DevelopmentPolicy.AUTONOMOUS && allowPush) Input(pushes, { pushes = it }, t("Push budget per task", "Görev başına push bütçesi"))
@@ -89,7 +94,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
                 vm.saveWorkspacePolicy(WorkspacePolicy(mode, slug, branch, allowDelete, mode == DevelopmentPolicy.AUTONOMOUS && allowCommit,
                     mode == DevelopmentPolicy.AUTONOMOUS && allowCommit && allowPush, requests.toInt(), minutes.toInt(), pushes.toInt(), allowCi,
                     allowDefaultPush = mode == DevelopmentPolicy.AUTONOMOUS && allowCommit && allowPush && allowDefaultPush,
-                    approvedChange = saved.approvedChange))
+                    approvedChange = saved.approvedChange, allowWeb = allowWeb))
                 close()
             }, enabled = (requests.toIntOrNull() ?: 0) in 1..256 && (minutes.toIntOrNull() ?: 0) in 1..30 && (pushes.toIntOrNull() ?: 0) in 1..5) {
                 Text(t("Save policy for this scope", "Bu kapsam için politikayı kaydet"))

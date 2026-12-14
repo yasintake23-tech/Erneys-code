@@ -21,7 +21,8 @@ data class WorkspacePolicy(
     val allowCi: Boolean = false,
     val account: String = "",
     val allowDefaultPush: Boolean = false,
-    val approvedChange: ApprovedChange? = null
+    val approvedChange: ApprovedChange? = null,
+    val allowWeb: Boolean = false
 ) {
     fun validate() {
         require(inferenceRequests in 1..256 && minutes in 1..30 && pushes in 1..5)
