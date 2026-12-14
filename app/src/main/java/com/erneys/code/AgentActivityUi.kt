@@ -57,6 +57,8 @@ import androidx.compose.ui.unit.dp
 }
 
 @Composable internal fun activityLabel(tool: String): String = when (tool) {
+    "read_files_batch" -> t("Reading related files", "Dosyalar toplu okunuyor")
+    "edit_files_batch" -> t("Applying grouped edits", "Dosyalar toplu düzenleniyor")
     "read_file", "read_file_range" -> t("Reading file", "Dosya okunuyor")
     "list_files", "list_tree" -> t("Exploring project", "Proje taranıyor")
     "search_code", "search_files" -> t("Searching workspace", "Projede arama")

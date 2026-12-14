@@ -1,0 +1,64 @@
+package com.erneys.code
+
+import kotlinx.serialization.json.*
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class V15BatchToolsTest {
+    @get:Rule val temp = TemporaryFolder()
+
+    private fun call(host: WorkspaceTools, tool: String, key: String, data: String): JsonObject =
+        host.handle("item/tool/call", buildJsonObject {
+            put("tool", tool)
+            putJsonObject("arguments") { put(key, data) }
+        })
+    private fun ok(result: JsonObject) = result["success"]!!.jsonPrimitive.boolean
+
+    @Test fun sixEditsUseOneCheckpointAndPreserveOperationBudget() {
+        val ws = Workspace(temp.newFolder(), temp.newFolder())
+        ws.create("demo")
+        repeat(6) { ws.write("demo", "f$it.txt", null, "before $it") }
+        val host = WorkspaceTools(ws, "demo", emptyList(), WorkspacePolicy(DevelopmentPolicy.TRUSTED))
+        host.mode = AgentMode.AGENT
+        val edits = buildJsonArray {
+            repeat(6) { addJsonObject { put("path", "f$it.txt"); put("op", "replace"); put("old", "before $it"); put("text", "after $it") } }
+        }
+        assertTrue(ok(call(host, "edit_files_batch", "edits", edits.toString())))
+        assertEquals(6, host.steps)
+        assertEquals(1, ws.checkpoints("demo").size)
+        assertEquals(6, ws.checkpoints("demo").single().changes.size)
+        repeat(6) { assertEquals("after $it", ws.read("demo", "f$it.txt")) }
+    }
+
+    @Test fun failedExactMatchDoesNotPartiallyWriteAndAskCannotEdit() {
+        val ws = Workspace(temp.newFolder(), temp.newFolder())
+        ws.create("demo")
+        ws.write("demo", "a.txt", null, "old")
+        val host = WorkspaceTools(ws, "demo", emptyList(), WorkspacePolicy(DevelopmentPolicy.TRUSTED))
+        val good = """[{"path":"a.txt","op":"replace","old":"old","text":"new"}]"""
+        assertFalse(ok(call(host, "edit_files_batch", "edits", good)))
+        host.mode = AgentMode.AGENT
+        val invalid = """[{"path":"a.txt","op":"replace","old":"old","text":"new"},{"path":"missing.txt","op":"replace","old":"x","text":"y"}]"""
+        assertFalse(ok(call(host, "edit_files_batch", "edits", invalid)))
+        assertEquals("old", ws.read("demo", "a.txt"))
+        assertTrue(ws.checkpoints("demo").isEmpty())
+        assertFalse(ok(call(host, "edit_files_batch", "edits", """[{"path":".github/workflows/a.yml","op":"create","text":"blocked"}]""")))
+    }
+
+    @Test fun batchReadAndSequentialEditsRespectManualProposals() {
+        val ws = Workspace(temp.newFolder(), temp.newFolder())
+        ws.create("demo")
+        ws.write("demo", "a.txt", null, "original")
+        val host = WorkspaceTools(ws, "demo", emptyList())
+        host.mode = AgentMode.AGENT
+        val edits = """[{"path":"a.txt","op":"replace","old":"original","text":"middle"},{"path":"a.txt","op":"replace","old":"middle","text":"final"}]"""
+        assertTrue(ok(call(host, "edit_files_batch", "edits", edits)))
+        assertEquals("original", ws.read("demo", "a.txt"))
+        assertEquals("final", host.proposals.getValue("a.txt").after)
+        val result = call(host, "read_files_batch", "requests", """[{"path":"a.txt","bytes":1024}]""")
+        assertTrue(ok(result))
+        assertTrue(result.toString().contains("final"))
+    }
+}

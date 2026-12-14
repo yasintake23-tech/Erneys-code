@@ -630,6 +630,8 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
     val proposals by vm.changes.collectAsStateWithLifecycle()
     val usage by vm.agentUsage.collectAsStateWithLifecycle()
     val started by vm.agentStart.collectAsStateWithLifecycle()
+    val phase by vm.requestPhase.collectAsStateWithLifecycle()
+    val lastToolEnd by vm.lastToolFinishedAt.collectAsStateWithLifecycle()
     val remaining by vm.timeRemaining.collectAsStateWithLifecycle()
     val steering by vm.steering.collectAsStateWithLifecycle()
     var steerDialog by remember { mutableStateOf(false) }
@@ -658,6 +660,11 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
             else -> t("Codex task failed", "Codex görevi başarısız")
         }
         StatusDot(state == "running" || state == "completed", if (approval != null) t("Waiting for your approval", "Onayınız bekleniyor") else title)
+        if (state == "running" && approval == null && phase == "model_wait" && lastToolEnd > 0L) {
+            val waitSeconds = ((started + seconds * 1000 - lastToolEnd) / 1000).coerceAtLeast(0)
+            Text(t("Waiting for the next model decision · ${waitSeconds}s", "Modelin sonraki kararını bekliyor · ${waitSeconds} sn"),
+                color = muted, style = MaterialTheme.typography.labelSmall)
+        }
         activities.lastOrNull()?.let { latest ->
             Text(activityLabel(latest.tool), color = mint, style = MaterialTheme.typography.titleSmall)
             if (latest.target.isNotBlank()) Text(latest.target, color = muted, style = MaterialTheme.typography.labelSmall, maxLines = 1)

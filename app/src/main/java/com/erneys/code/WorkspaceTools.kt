@@ -14,6 +14,7 @@ private val tools = listOf(
     ToolSpec("list_tree", "List descendant paths with a continuation cursor", listOf("path"), listOf("cursor")),
     ToolSpec("read_file", "Read a UTF-8 file page; large files report next byte offset", listOf("path"), listOf("bytes")),
     ToolSpec("read_file_range", "Read a UTF-8 file from a byte offset; use the returned next offset", listOf("path", "offset"), listOf("bytes")),
+    ToolSpec("read_files_batch", "Read up to 8 related file pages in ONE call. requests is a JSON array encoded as a string: [{\"path\":\"src/a.kt\",\"offset\":0,\"bytes\":2048}]. Combined output bounded; read more only where needed.", listOf("requests")),
     ToolSpec("read_file_cached", "Read a page with a content receipt. Supply known_receipt only if this exact page is already available in your current context; omit it to get full content.", listOf("path"), listOf("offset", "bytes", "known_receipt")),
     ToolSpec("read_lines", "Read numbered UTF-8 source lines from a 1-based start; bounded result", listOf("path", "start"), listOf("count")),
     ToolSpec("search_matches", "Find literal text/symbol matches with file paths and line numbers; optional path scope and pagination", listOf("query"), listOf("path", "cursor")),
@@ -25,6 +26,7 @@ private val tools = listOf(
     ToolSpec("write_file", "Replace an existing UTF-8 file", listOf("path", "text")),
     ToolSpec("apply_patch", "Apply an exact single-file unified diff. Supply the scoped path separately", listOf("path", "patch")),
     ToolSpec("replace_text", "Replace an exact string that occurs once in the file", listOf("path", "old", "text")),
+    ToolSpec("edit_files_batch", "Apply related edits to up to 12 regular files in ONE atomic checkpoint. edits is a JSON array encoded as a string: [{\"path\":\"a.kt\",\"op\":\"replace\",\"old\":\"exact\",\"text\":\"new\"},{\"path\":\"b.kt\",\"op\":\"create\",\"text\":\"content\"}]. Also supports op patch with patch field. Repeated paths are sequential. All edits validated before writing. No deletes, workflows, or sensitive paths.", listOf("edits")),
     ToolSpec("create_directory", "Create a workspace directory", listOf("path")),
     ToolSpec("delete_file", "Delete an authorized regular file with recovery", listOf("path")),
     ToolSpec("rename_file", "Rename a scoped regular file", listOf("path", "destination")),
@@ -60,7 +62,7 @@ private val tools = listOf(
     ToolSpec("github_job_logs", "Read a page of logs for an Actions job in this repository", listOf("job"), listOf("cursor")),
     ToolSpec("github_artifacts", "Read artifact metadata for an Actions run in this repository", listOf("run"), listOf("cursor"))
 )
-private val writeTools = setOf("propose_file", "create_file", "write_file", "apply_patch", "replace_text", "create_directory",
+private val writeTools = setOf("propose_file", "create_file", "write_file", "apply_patch", "replace_text", "edit_files_batch", "create_directory",
     "delete_file", "rename_file", "move_file", "git_fetch", "git_pull", "git_stage", "git_commit", "git_push", "github_dispatch", "github_terminal_run", "github_cancel_run", "github_rerun_failed", "github_download_apk", "web_download")
 
 private val actionTools = setOf("github_terminal_run", "github_dispatch", "github_cancel_run", "github_rerun_failed", "github_download_apk")
@@ -162,7 +164,7 @@ class WorkspaceTools(
         }
         val result = protect(outcome.getOrElse { "Tool failed: ${it.message.orEmpty().take(220)}" })
         if (name in writeTools) workspace.audit(project, "$taskId ${if (outcome.isSuccess) "ok" else "denied"} $name " +
-            protect(args.str("path")).replace(Regex("[\\r\\n]"), " ").take(250))
+            protect(if (name == "edit_files_batch") "batch edit" else args.str("path")).replace(Regex("[\\r\\n]"), " ").take(250))
         return buildJsonObject {
             put("success", outcome.isSuccess)
             putJsonArray("contentItems") { addJsonObject { put("type", "inputText"); put("text", result) } }
@@ -174,6 +176,16 @@ class WorkspaceTools(
             ?: error("Expected string parameter: $key")
         fun cursor() = args.str("cursor").ifBlank { "0" }.toInt().also { require(it >= 0) }
         fun resultPage(entries: Sequence<String>, cursor: Int) = page(entries, cursor, if (compact) 24 else 80)
+        fun chargeBatch(count: Int) {
+            require(count > 0)
+            check(steps + count - 1 <= policy.inferenceRequests * 8) { "Task resource budget reached" }
+            steps += count - 1
+        }
+        fun regularPath(relative: String, write: Boolean): String {
+            require(relative.isNotBlank() && allowedPath(relative, write)) { "Sensitive, reserved or invalid path" }
+            workspace.resolve(project, relative)
+            return relative
+        }
         fun path(field: String = "path", write: Boolean = false): String = argument(field).also {
             val workflow = write && field == "path" && isWorkflowPath(it) && approve != null &&
                 name in setOf("create_file", "write_file", "replace_text", "apply_patch", "git_stage")
@@ -269,6 +281,29 @@ class WorkspaceTools(
                     else put("note", "Exact page already delivered in this task. Omit known_receipt to fetch full content.")
                 }.toString()
             }
+            "read_files_batch" -> {
+                val raw = argument("requests")
+                require(raw.length <= 12_000)
+                val items = json.parseToJsonElement(raw).jsonArray
+                require(items.size in 1..8)
+                chargeBatch(items.size)
+                val perFile = minOf(4096, 12_288 / items.size)
+                buildJsonObject {
+                    putJsonArray("files") {
+                        items.forEach { item ->
+                            context.ensureActive()
+                            check(remainingBudget() > 0L)
+                            val spec = item.jsonObject
+                            val relative = regularPath(spec.str("path"), false)
+                            val offset = spec.str("offset").ifBlank { "0" }.toLong()
+                            val bytes = spec.str("bytes").ifBlank { "$perFile" }.toInt().coerceIn(256, perFile)
+                            val result = if (relative in proposals) sliceText(read(relative), offset, bytes)
+                                else readRange(workspace.resolve(project, relative), offset, bytes)
+                            addJsonObject { put("path", relative); put("page", protect(result)) }
+                        }
+                    }
+                }.toString()
+            }
             "read_file", "read_file_range" -> {
                 val relative = path()
                 val offset = if (name == "read_file_range") argument("offset").toLong() else 0L
@@ -289,6 +324,44 @@ class WorkspaceTools(
                 if (name == "create_file") check(before(relative) == null) { "File already exists" }
                 if (name == "write_file") check(before(relative) != null) { "File does not exist" }
                 write(relative, argument("text"))
+            }
+            "edit_files_batch" -> {
+                val raw = argument("edits")
+                require(raw.toByteArray().size <= 96_000) { "Batch exceeds 96 KB; split into logical groups" }
+                val items = json.parseToJsonElement(raw).jsonArray
+                require(items.size in 1..12) { "Batch must contain 1–12 edits" }
+                chargeBatch(items.size)
+                val changes = linkedMapOf<String, Change>()
+                items.forEach { item ->
+                    context.ensureActive()
+                    check(remainingBudget() > 0L)
+                    val spec = item.jsonObject
+                    val relative = regularPath(spec.str("path"), true)
+                    val prior = changes[relative]
+                    val original = if (prior == null) before(relative) else prior.before
+                    val current = if (prior == null) original else prior.after
+                    fun field(key: String): String = (spec[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                        ?: error("Missing string $key for $relative")
+                    val next = when (spec.str("op")) {
+                        "create" -> { check(current == null) { "File already exists: $relative" }; field("text") }
+                        "replace" -> {
+                            val text = current ?: error("File does not exist: $relative")
+                            val old = field("old")
+                            val index = text.indexOf(old)
+                            require(old.isNotEmpty() && index >= 0 && index == text.lastIndexOf(old)) { "Exact match failed: $relative; no batch edits applied" }
+                            text.replaceRange(index, index + old.length, field("text"))
+                        }
+                        "patch" -> applyExactPatch(current ?: error("File does not exist: $relative"), field("patch"))
+                        else -> error("Use create, replace or patch; no destructive batch operations")
+                    }
+                    require(next.toByteArray().size <= editableBytes && protect(next) == next) { "Invalid size or protected credential: $relative" }
+                    changes[relative] = Change(relative, original, next)
+                }
+                val effective = changes.values.filter { it.before != it.after }
+                require(effective.isNotEmpty()) { "Batch contained no actual changes" }
+                context.ensureActive()
+                check(remainingBudget() > 0L)
+                apply(effective, context)
             }
             "replace_text" -> {
                 val relative = target()
@@ -740,6 +813,8 @@ class WorkspaceTools(
         check(changes.none { it.path in originalDirty }) { "Existing changes require user adoption in Source Control. A comment or whitespace edit cannot acquire ownership." }
         check(changes.all { it.path !in touched || touched[it.path] == it.before }) { "A file changed outside this task" }
         check(workspace.recoveryBytes(project) <= 64L * 1024 * 1024) { "Checkpoint storage budget reached; review or clear older records" }
+        context.ensureActive()
+        check(remainingBudget() > 0L)
         val checkpoint = workspace.apply(project, changes, editableBytes)
         changes.forEach { touched[it.path] = it.after }
         return "Updated ${changes.joinToString { it.path }} · checkpoint ${checkpoint.id}"
