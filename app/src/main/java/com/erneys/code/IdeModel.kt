@@ -160,6 +160,19 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
     val rows = MutableStateFlow(emptyList<JsonObject>())
     val downloaded = MutableStateFlow<File?>(null)
     private var task: Job? = null
+    private val backgroundTasks get() = (app as? ErneysApplication)?.backgroundTasks
+    internal val backgroundRecovery get() = backgroundTasks?.recovery
+    internal fun acknowledgeBackgroundRecovery() {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (backgroundTasks?.acknowledgeRecovery() != true) notice("Unable to clear interrupted task marker")
+        }
+    }
+    internal fun stopBackgroundTask(id: String) {
+        if (backgroundTasks?.active?.value?.id == id) {
+            approvalReply?.complete(false)
+            task?.cancel()
+        }
+    }
     private var workspaceTask: Job? = null
     private val draftTasks = mutableMapOf<String, Job>()
     private var runtime: CodexRuntime? = null
@@ -186,6 +199,9 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             selected.value = allProfiles.value.firstOrNull { it.id == last } ?: allProfiles.value.firstOrNull()
             val previous = prefs.get("active-project")
             if (previous in projects.value) openProjectInternal(previous, false)
+            if (backgroundTasks?.recovery?.value != null) notice(localized(
+                "A previous task was interrupted. Review Git status and acknowledge it in Settings before retrying.",
+                "Önceki görev kesildi. Yeniden denemeden önce Git durumunu inceleyin ve Ayarlar'da onaylayın."))
         }
     }
 
@@ -838,22 +854,38 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
 
     private fun runTask(block: suspend () -> Unit) {
         if (task?.isActive == true) return
+        working.value = true
         task = viewModelScope.launch(Dispatchers.IO) {
-            working.value = true
+            var lease: BackgroundLease? = null
             agentLive.value = false
             streamingSequence.value = 0L
             response.value = ""
             requestPhase.value = "waiting"
             lastRequestFailed.value = false
             lastRequest = null
-            try { block() }
+            try {
+                val manager = backgroundTasks
+                if (manager != null) {
+                    val current = manager.start(project.value, branch.value, active.value?.id.orEmpty())
+                    lease = current
+                    check(withTimeoutOrNull(10_000L) { current.ready.await() } == true) {
+                        "Background service could not start; return to the app and retry."
+                    }
+                    check(manager.persist(current)) { "Could not save task recovery marker" }
+                }
+                block()
+            }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) {
                 if (agentState.value == "running") agentState.value = "failed"
                 lastRequestFailed.value = true
                 notice(failure(error))
             }
-            finally { agentLive.value = false; working.value = false; response.value = ""; streamingSequence.value = 0L; requestPhase.value = ""; activeAgentTurn = "" }
+            finally {
+                lease?.let { backgroundTasks?.release(it) }
+                agentLive.value = false; working.value = false; response.value = ""; streamingSequence.value = 0L
+                requestPhase.value = ""; activeAgentTurn = ""
+            }
         }
     }
     private fun startOfDay() = LocalDate.now().atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
@@ -1442,7 +1474,15 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             }) }
         }
     }
-    fun stop() { approvalReply?.complete(false); routeJob?.cancel(); viewModelScope.launch { interruptAgent(); task?.cancel() } }
+    fun stop() {
+        approvalReply?.complete(false)
+        routeJob?.cancel()
+        val stopping = task
+        viewModelScope.launch {
+            if (task === stopping) interruptAgent()
+            stopping?.cancel()
+        }
+    }
     fun applyChanges(items: List<Change>) = operation {
         require(items.none { change -> tabs.value.any { it.path == change.path && it.original != it.text } }) {
             "Save local edits before applying overlapping changes"
