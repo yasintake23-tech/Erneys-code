@@ -11,7 +11,10 @@ data class ProviderProfile(
     val name: String = "Amazon Bedrock",
     val settings: ProviderSettings = ProviderSettings(),
     val favorite: Boolean = false,
-    val agentVerified: Boolean = false
+    val agentVerified: Boolean = false,
+    val catalog: List<DiscoveredModel> = emptyList(),
+    val catalogUpdatedAt: Long = 0,
+    val favoriteModels: Set<String> = emptySet()
 )
 
 @Serializable
@@ -52,7 +55,27 @@ class Profiles(private val prefs: Preferences, private val vault: Vault) {
         val next = ProfileSecret(key?.trim() ?: existing.key, headers ?: existing.headers)
         validateHeaders(next.headers)
         vault.put("provider-${profile.id}", json.encodeToString(next))
-        prefs.save("profiles", json.encodeToString(list.filterNot { it.id == profile.id } + profile.copy(agentVerified = false)))
+        val retainCatalog = sameDestination && previous?.settings?.protocol == profile.settings.protocol && key == null && headers == null
+        val updated = profile.copy(agentVerified = false,
+            catalog = if (retainCatalog) profile.catalog else emptyList(),
+            catalogUpdatedAt = if (retainCatalog) profile.catalogUpdatedAt else 0,
+            favoriteModels = if (retainCatalog) profile.favoriteModels else emptySet())
+        prefs.save("profiles", json.encodeToString(list.filterNot { it.id == profile.id } + updated))
+    }
+
+    suspend fun updateCatalog(profile: ProviderProfile, catalog: List<DiscoveredModel>) = mutex.withLock {
+        val list = list()
+        require(list.any { it.id == profile.id && it.destination() == profile.destination() && it.settings.protocol == profile.settings.protocol })
+        prefs.save("profiles", json.encodeToString(list.map {
+            if (it.id == profile.id) it.copy(catalog = catalog, catalogUpdatedAt = System.currentTimeMillis()) else it
+        }))
+    }
+
+    suspend fun toggleModelFavorite(profile: ProviderProfile, model: String) = mutex.withLock {
+        val list = list()
+        prefs.save("profiles", json.encodeToString(list.map {
+            if (it.id != profile.id) it else it.copy(favoriteModels = if (model in it.favoriteModels) it.favoriteModels - model else it.favoriteModels + model)
+        }))
     }
 
     suspend fun markVerified(profile: ProviderProfile) = mutex.withLock {

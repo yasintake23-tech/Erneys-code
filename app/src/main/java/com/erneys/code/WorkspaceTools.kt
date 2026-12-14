@@ -12,7 +12,7 @@ private data class ToolSpec(val name: String, val summary: String, val required:
 private val tools = listOf(
     ToolSpec("list_files", "List a workspace directory (relative path, empty for root) with a continuation cursor", listOf("path"), listOf("cursor")),
     ToolSpec("list_tree", "List descendant paths with a continuation cursor", listOf("path"), listOf("cursor")),
-    ToolSpec("read_file", "Read a UTF-8 file page; large files report next byte offset", listOf("path")),
+    ToolSpec("read_file", "Read a UTF-8 file page; large files report next byte offset", listOf("path"), listOf("bytes")),
     ToolSpec("read_file_range", "Read a UTF-8 file from a byte offset; use the returned next offset", listOf("path", "offset"), listOf("bytes")),
     ToolSpec("search_code", "Find files containing a literal string, with continuation", listOf("query"), listOf("cursor")),
     ToolSpec("search_files", "Find files by name, with continuation", listOf("query"), listOf("cursor")),
@@ -55,7 +55,8 @@ class WorkspaceTools(
     private val identity: GitHubAccount? = null,
     private val github: GitHub = GitHub(),
     private val hasOpenEdits: (String) -> Boolean = { false },
-    private val controlledRemote: File? = null
+    private val controlledRemote: File? = null,
+    private val compact: Boolean = false
 ) {
     var mode: AgentMode = AgentMode.ASK
     var steps = 0
@@ -74,7 +75,14 @@ class WorkspaceTools(
     private val taskId = id()
 
     fun schema() = buildJsonArray {
-        tools.forEach { tool -> addJsonObject {
+        tools.filter { tool ->
+            (mode == AgentMode.AGENT || tool.name !in writeTools) &&
+            (policy.allowCi || !tool.name.startsWith("github_")) &&
+            (policy.mode == DevelopmentPolicy.AUTONOMOUS || tool.name !in setOf("git_checkout", "git_fetch", "git_pull", "git_stage", "git_commit", "git_push")) &&
+            (policy.allowCommit || tool.name !in setOf("git_stage", "git_commit")) &&
+            (policy.allowPush || tool.name != "git_push") &&
+            (!compact || tool.name !in setOf("rename_file", "propose_file"))
+        }.forEach { tool -> addJsonObject {
             put("name", tool.name)
             put("description", tool.summary)
             putJsonObject("inputSchema") {
@@ -119,6 +127,7 @@ class WorkspaceTools(
         fun argument(key: String) = (args[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
             ?: error("Expected string parameter: $key")
         fun cursor() = args.str("cursor").ifBlank { "0" }.toInt().also { require(it >= 0) }
+        fun resultPage(entries: Sequence<String>, cursor: Int) = page(entries, cursor, if (compact) 24 else 80)
         fun path(field: String = "path", write: Boolean = false): String = argument(field).also {
             require(allowedPath(it, write)) { "Sensitive or reserved path excluded" }
             workspace.resolve(project, it)
@@ -138,7 +147,7 @@ class WorkspaceTools(
                     workspace.scan(project, Int.MAX_VALUE).filter { it.relativeTo(root).invariantSeparatorsPath.let {
                         relative -> dir.isEmpty() || relative.startsWith("$dir/")
                     } }
-                page(entries.filter { allowedPath(it.relativeTo(root).invariantSeparatorsPath, false) }
+                resultPage(entries.filter { allowedPath(it.relativeTo(root).invariantSeparatorsPath, false) }
                     .map { it.relativeTo(root).invariantSeparatorsPath + if (it.isDirectory) "/" else "" }, cursor())
             }
             "search_files", "search_code" -> {
@@ -149,12 +158,13 @@ class WorkspaceTools(
                     it.isFile && allowedPath(it.relativeTo(root).invariantSeparatorsPath, false) &&
                         if (name == "search_files") it.name.contains(query, true) else containsText(it, query, context)
                 }.map { it.relativeTo(root).invariantSeparatorsPath }
-                page(paths, cursor())
+                resultPage(paths, cursor())
             }
             "read_file", "read_file_range" -> {
                 val relative = path()
                 val offset = if (name == "read_file_range") argument("offset").toLong() else 0L
-                val bytes = args.str("bytes").toIntOrNull()?.coerceIn(1024, 64000) ?: 32000
+                val bytes = args.str("bytes").toIntOrNull()?.coerceIn(1024, if (compact) 8192 else 64000)
+                    ?: if (compact) 4096 else 32000
                 if (relative in proposals) {
                     val text = read(relative)
                     sliceText(text, offset, bytes)
@@ -202,10 +212,10 @@ class WorkspaceTools(
                 if (policy.mode != DevelopmentPolicy.MANUAL) check(policy.allowDelete) { "Moving a file requires deletion permission" }
                 apply(listOf(Change(from, read(from), null), Change(destination, null, read(from))))
             }
-            "git_status" -> page(git.status().asSequence(), cursor())
+            "git_status" -> resultPage(git.status().asSequence(), cursor())
             "git_diff" -> {
                 val diff = git.diff(path(), false)
-                page(diff.lineSequence(), cursor()) + if (diff.length >= 159_000) "\nDiff limited; request a single path." else ""
+                resultPage(diff.lineSequence(), cursor()) + if (diff.length >= 159_000) "\nDiff limited; request a single path." else ""
             }
             "git_log" -> git.log().joinToString("\n")
             "git_branch" -> "${git.currentBranch()}\n" + git.branches().joinToString("\n")
@@ -307,7 +317,7 @@ class WorkspaceTools(
             "github_job_logs" -> {
                 check(policy.allowCi) { "CI context is outside the saved policy" }
                 val logs = github.jobLog(connectedRepository(), numeric("job"), token)
-                page(logs.lineSequence(), cursor()) + if (logs.length >= 90_000) "\nLog download is bounded." else ""
+                resultPage(logs.lineSequence(), cursor()) + if (logs.length >= 90_000) "\nLog download is bounded." else ""
             }
             else -> error("Unsupported tool")
         }
@@ -396,12 +406,12 @@ private fun containsText(file: File, query: String, context: CoroutineContext): 
     }
 }.getOrDefault(false)
 
-private fun page(entries: Sequence<String>, cursor: Int): String {
-    val indexed = entries.drop(cursor).take(81).toList()
+private fun page(entries: Sequence<String>, cursor: Int, limit: Int = 80): String {
+    val indexed = entries.drop(cursor).take(limit + 1).toList()
     return buildJsonObject {
-        putJsonArray("items") { indexed.take(80).forEach { add(it.take(1800)) } }
-        if (indexed.size > 80) put("next_cursor", cursor + 80)
-        if (indexed.take(80).any { it.length > 1800 }) put("notice", "Long lines abbreviated; read the relevant file range.")
+        putJsonArray("items") { indexed.take(limit).forEach { add(it.take(1800)) } }
+        if (indexed.size > limit) put("next_cursor", cursor + limit)
+        if (indexed.take(limit).any { it.length > 1800 }) put("notice", "Long lines abbreviated; read the relevant file range.")
     }.toString()
 }
 

@@ -126,6 +126,20 @@ class GitHub(private val http: OkHttpClient = safeHttp(), private val api: HttpU
     }
 }
 
+internal enum class CloneProblem { AUTH, NOT_FOUND, SHALLOW, NETWORK, TLS, OTHER }
+internal class CloneFailure(val problem: CloneProblem) : java.io.IOException("Git clone failed: ${problem.name}")
+internal fun cloneProblem(error: Throwable): CloneProblem {
+    val details = generateSequence(error) { it.cause }.take(8).map { it.message.orEmpty().lowercase() }.joinToString(" ")
+    return when {
+        "certificate" in details || "sslhandshake" in details || "pkix" in details || "trust anchor" in details -> CloneProblem.TLS
+        "401" in details || "403" in details || "not authorized" in details || "authentication" in details || "permission denied" in details -> CloneProblem.AUTH
+        "404" in details || "not found" in details || "does not exist" in details || "not advertised" in details -> CloneProblem.NOT_FOUND
+        "shallow" in details || "unshallow" in details || "deepen" in details -> CloneProblem.SHALLOW
+        listOf("timed out", "timeout", "connection reset", "broken pipe", "unexpected end", "early eof", "unable to resolve", "connection refused", "503", "502", "429").any { it in details } -> CloneProblem.NETWORK
+        else -> CloneProblem.OTHER
+    }
+}
+
 class LocalGit(private val root: File, private val controlledRemote: File? = null) {
     private fun open() = Git.open(root)
     fun currentBranch(): String = open().use { it.repository.branch.orEmpty() }
@@ -226,13 +240,46 @@ class LocalGit(private val root: File, private val controlledRemote: File? = nul
     }
 
     companion object {
-        fun clone(repo: String, target: File, token: String, ctx: CoroutineContext, branch: String? = null, onProgress: (String) -> Unit = {}) {
+        fun clone(repo: String, target: File, token: String, ctx: CoroutineContext, branch: String? = null,
+                  onProgress: (String) -> Unit = {}, publicRepository: Boolean = false) {
             val name = GitHub().repo(repo)
-            val cmd = Git.cloneRepository().setURI("https://github.com/$name.git").setDirectory(target)
-                .setNoTags().setCloneAllBranches(false).setDepth(1).setProgressMonitor(monitor(ctx, onProgress))
-            if (!branch.isNullOrBlank()) cmd.setBranch("refs/heads/$branch").setBranchesToClone(listOf("refs/heads/$branch"))
-            if (token.isNotBlank()) cmd.setCredentialsProvider(UsernamePasswordCredentialsProvider("x-access-token", token))
-            cmd.call().close()
+            require(!target.exists()) { "Clone target already exists" }
+            val ref = branch?.takeIf(String::isNotBlank)?.let { "refs/heads/$it" }
+            require(ref == null || org.eclipse.jgit.lib.Repository.isValidRefName(ref)) { "Invalid branch name" }
+            val normalized = if (token.isBlank()) "" else normalizeGitHubToken(token)
+            var auth = if (publicRepository) "" else normalized
+            var depth = 1
+            repeat(3) { attempt ->
+                ctx.ensureActive()
+                try {
+                    val cmd = Git.cloneRepository().setURI("https://github.com/$name.git").setDirectory(target)
+                        .setNoTags().setCloneAllBranches(false).setDepth(depth).setTimeout(60)
+                        .setProgressMonitor(monitor(ctx, onProgress))
+                    if (ref != null) cmd.setBranch(ref).setBranchesToClone(listOf(ref))
+                    if (auth.isNotBlank()) cmd.setCredentialsProvider(UsernamePasswordCredentialsProvider("x-access-token", auth))
+                    cmd.call().use { git ->
+                        check(git.repository.resolve("HEAD") != null) { "Repository has no checked-out commit" }
+                        check(ref == null || git.repository.fullBranch == ref) { "Selected branch was not checked out" }
+                    }
+                    ctx.ensureActive()
+                    return
+                } catch (failure: Exception) {
+                    if (failure is java.util.concurrent.CancellationException) throw failure
+                    ctx.ensureActive()
+                    val problem = cloneProblem(failure)
+                    check(!target.exists() || target.deleteRecursively()) { "Cannot clean the incomplete clone" }
+                    if (attempt == 2) throw CloneFailure(problem)
+                    when {
+                        publicRepository && auth.isBlank() && normalized.isNotBlank() &&
+                            problem in setOf(CloneProblem.AUTH, CloneProblem.NOT_FOUND, CloneProblem.NETWORK, CloneProblem.OTHER) -> auth = normalized
+                        problem == CloneProblem.SHALLOW && depth == 1 -> depth = 10
+                        problem in setOf(CloneProblem.NETWORK, CloneProblem.OTHER) && attempt == 0 -> Unit
+                        else -> throw CloneFailure(problem)
+                    }
+                    onProgress("Retry ${attempt + 2}/3")
+                    repeat(4) { ctx.ensureActive(); Thread.sleep(250) }
+                }
+            }
         }
     }
 }

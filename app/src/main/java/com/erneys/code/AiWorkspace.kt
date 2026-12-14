@@ -55,6 +55,16 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
     val messages by vm.messages.collectAsStateWithLifecycle()
     val profiles by vm.allProfiles.collectAsStateWithLifecycle()
     val activeProfile by vm.selected.collectAsStateWithLifecycle()
+    val catalogBusy by vm.reading.collectAsStateWithLifecycle()
+    val cooldowns by vm.rateCooldowns.collectAsStateWithLifecycle()
+    var clock by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(cooldowns) {
+        do {
+            clock = System.currentTimeMillis()
+            if (cooldowns.values.none { it > clock }) break
+            delay(1000)
+        } while (true)
+    }
     val roles by vm.roleProfiles.collectAsStateWithLifecycle()
     val fallback by vm.fallbackProfile.collectAsStateWithLifecycle()
     val project by vm.project.collectAsStateWithLifecycle()
@@ -78,6 +88,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
     var overrideProfile by rememberSaveable { mutableStateOf("") }
     val profile = profiles.firstOrNull { it.id == overrideProfile }
         ?: (if (mode.isCodexMode()) profiles.firstOrNull { it.id == roles[mode] } else null) ?: activeProfile
+    val cooldown = (((profile?.let { cooldowns[vm.rateKey(it)] } ?: 0L) - clock + 999) / 1000).coerceAtLeast(0)
     var sheet by rememberSaveable { mutableStateOf<AiSheet?>(null) }
     var menu by remember { mutableStateOf(false) }
     var search by rememberSaveable { mutableStateOf("") }
@@ -110,7 +121,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
     val supported = canImport || profile != null && profile.settings.model.isNotBlank() &&
         (!mode.isCodexMode() || project.isNotBlank() && CodexRuntime.compatible(profile.settings))
     val levels = profile?.settings?.reasoningOptions().orEmpty()
-    LaunchedEffect(profile?.id) { think = null }
+    LaunchedEffect(profile?.id, profile?.settings?.model) { think = null }
     LaunchedEffect(visible.size, showingAgent) {
         if (visible.isNotEmpty() && !list.isScrollInProgress) {
             list.animateScrollToItem(visible.lastIndex + if (showingAgent) 1 else 0)
@@ -212,9 +223,11 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
             }
         }
         AnimatedVisibility(failed && !busy) {
-            TextButton(onClick = vm::retryLast, modifier = Modifier.padding(horizontal = 12.dp)) { Text(t("Retry last request", "Son isteği yeniden dene")) }
+            TextButton(onClick = vm::retryLast, enabled = cooldown == 0L, modifier = Modifier.padding(horizontal = 12.dp)) { Text(t("Retry last request", "Son isteği yeniden dene")) }
         }
-        Composer(prompt, vm::changeComposer, mode, busy, supported && !missingVision && (prompt.isNotBlank() || attachments.isNotEmpty()),
+        if (cooldown > 0 && !canImport) Text(t("Provider rate limit · retry in ${cooldown}s or switch models", "Sağlayıcı kotası · ${cooldown} sn sonra deneyin veya model değiştirin"),
+            color = mint, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 14.dp))
+        Composer(prompt, vm::changeComposer, mode, busy, supported && !catalogBusy && (cooldown == 0L || canImport) && !missingVision && (prompt.isNotBlank() || attachments.isNotEmpty()),
             think, levels.isNotEmpty(), attachments, { sheet = AiSheet.ATTACH }, { sheet = AiSheet.MODE },
             { sheet = AiSheet.MODEL }, { sheet = AiSheet.THINK }, vm::removeAttachment, { image = it }, vm::stop,
             { send(prompt.ifBlank { if (attachments.any(Attachment::image)) "Describe the attached image." else "Review the attached context." }, edit) })
@@ -259,8 +272,21 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
                 }
             }
             AiSheet.MODEL -> SheetColumn(t("Provider and model", "Sağlayıcı ve model")) {
-                profiles.sortedByDescending { it.id == fallback }.forEach { entry ->
-                    SheetChoice(entry.name, entry.settings.model, entry == profile) { overrideProfile = entry.id; sheet = null }
+                var browsing by rememberSaveable { mutableStateOf(profile?.id.orEmpty()) }
+                val entry = profiles.firstOrNull { it.id == browsing } ?: profile ?: profiles.firstOrNull()
+                profiles.sortedByDescending { it.id == fallback }.forEach { provider ->
+                    SheetChoice(provider.name, "${provider.catalog.size} · ${provider.settings.model}", provider.id == entry?.id) {
+                        browsing = provider.id
+                        if (provider.catalog.isEmpty() && !catalogBusy) vm.models(provider)
+                    }
+                }
+                entry?.let { current ->
+                    if (current.settings.model.isNotBlank()) TextButton(onClick = {
+                        overrideProfile = current.id; sheet = null
+                    }, enabled = !catalogBusy) { Text(t("Use current: ${current.settings.model}", "Mevcut modeli kullan: ${current.settings.model}")) }
+                    ModelCatalogList(current, catalogBusy, { vm.models(current) },
+                        { model -> vm.chooseModel(current, model); overrideProfile = current.id; sheet = null },
+                        { model -> vm.favoriteModel(current, model) })
                 }
                 TextButton(onClick = { sheet = null; vm.page.value = Page.SETTINGS }) { Text(t("Manage providers", "Sağlayıcıları yönet")) }
             }

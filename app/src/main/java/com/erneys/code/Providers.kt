@@ -53,7 +53,8 @@ data class ProviderSettings(
     val startingCredit: Double? = null,
     val requestLimit: Double? = null,
     val sessionLimit: Double? = null,
-    val dailyLimit: Double? = null
+    val dailyLimit: Double? = null,
+    val quotaFriendly: Boolean = true
 ) {
     fun protocols(): List<Protocol> = when (provider) {
         Provider.BEDROCK -> listOf(Protocol.RESPONSES, Protocol.CHAT, Protocol.MESSAGES, Protocol.CONVERSE)
@@ -138,7 +139,42 @@ sealed interface InferenceEvent {
     data class Text(val value: String) : InferenceEvent
     data class Count(val value: Tokens) : InferenceEvent
 }
-class ProviderFailure(message: String) : IOException(message)
+class ProviderFailure(message: String, val status: Int? = null, val retryAfterSeconds: Long? = null) : IOException(message)
+
+internal fun suggestedProvider(key: String): Provider? = when {
+    key.startsWith("gsk_") -> Provider.GROQ
+    key.startsWith("hf_") -> Provider.HUGGING_FACE
+    key.startsWith("sk-ant-") -> Provider.ANTHROPIC
+    key.startsWith("sk-or-") -> Provider.OPENROUTER
+    key.startsWith("sk-proj-") || key.startsWith("sk-svcacct-") -> Provider.OPENAI
+    key.startsWith("AIza") -> Provider.GEMINI
+    key.startsWith("nvapi-") -> Provider.NVIDIA_NIM
+    key.startsWith("xai-") -> Provider.XAI
+    key.startsWith("ABSK") -> Provider.BEDROCK
+    else -> null // Generic sk- keys are ambiguous. Never guess their destination.
+}
+
+internal fun ProviderSettings.usesQuotaGuard() = quotaFriendly && provider == Provider.GROQ &&
+    model in setOf("openai/gpt-oss-120b", "openai/gpt-oss-20b") && base().host == "api.groq.com"
+
+internal fun ProviderSettings.requestLimits(): ProviderSettings {
+    val effective = effectiveLimits()
+    if (!effective.usesQuotaGuard()) return effective
+    // The documented free-plan throughput is distinct from the model's context window.
+    // Keep room for instructions and output; the user can opt out for a higher quota.
+    return effective.copy(context = minOf(effective.context, 8000),
+        maxTokens = minOf(effective.maxTokens, 1536),
+        reasoning = effective.reasoning.ifBlank { "low" })
+}
+
+internal fun isRateLimited(error: Throwable): Boolean =
+    (error as? ProviderFailure)?.status == 429 ||
+        error.message.orEmpty().contains(Regex("\\b429\\b|rate limit|too many requests", RegexOption.IGNORE_CASE))
+
+internal fun retryAfterSeconds(value: String?): Long? =
+    value?.trim()?.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0 && it <= 86400 }
+        ?.let { kotlin.math.ceil(it).toLong().coerceAtLeast(1) }
+
 
 fun roughTokens(text: String): Long = (text.toByteArray().size.toLong() + 2) / 3
 fun estimate(settings: ProviderSettings, input: Long, output: Long): Double? {
@@ -167,7 +203,63 @@ internal val media = "application/json".toMediaType()
 internal fun safeHttp() = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
     .retryOnConnectionFailure(false).build()
 
-data class DiscoveredModel(val id: String, val contextWindow: Int?, val outputLimit: Int? = null)
+@Serializable
+data class DiscoveredModel(
+    val id: String, val contextWindow: Int?, val outputLimit: Int? = null,
+    val name: String = "", val chatUsable: Boolean? = null,
+    val vision: Boolean? = null, val tools: Boolean? = null, val reasoning: Boolean? = null
+)
+
+internal fun parseDiscoveredModel(provider: Provider, model: JsonObject): DiscoveredModel? {
+    val name = model.str("id").ifBlank { model.str("name").removePrefix("models/") }
+    if (name.isBlank() || name.length > 512 || name.any(Char::isISOControl)) return null
+    fun positive(obj: JsonObject, keys: List<String>, limit: Int): Int? =
+        keys.firstNotNullOfOrNull { key -> obj.num(key)?.takeIf { it in 1..limit.toLong() }?.toInt() }
+    fun strings(obj: JsonObject, key: String) =
+        obj.arr(key).mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+    val architecture = model.obj("architecture")
+    val inputs = strings(architecture, "input_modalities")
+    val outputs = strings(architecture, "output_modalities")
+    val parameters = strings(model, "supported_parameters")
+    val methods = strings(model, "supportedGenerationMethods")
+    val active = (model["active"] as? JsonPrimitive)?.booleanOrNull
+    val documentedOss = provider == Provider.GROQ && name in setOf("openai/gpt-oss-120b", "openai/gpt-oss-20b")
+    val chat = when {
+        active == false -> false
+        methods.isNotEmpty() -> "generateContent" in methods
+        outputs.isNotEmpty() -> "text" in outputs
+        documentedOss -> true
+        else -> null
+    }
+    return DiscoveredModel(name,
+        positive(model, listOf("context_length", "context_window", "inputTokenLimit", "max_context_length", "max_input_tokens"), 2_000_000)
+            ?: if (documentedOss) 131_072 else null,
+        positive(model, listOf("max_output_tokens", "outputTokenLimit", "max_completion_tokens"), 262_144)
+            ?: positive(model.obj("top_provider"), listOf("max_completion_tokens"), 262_144)
+            ?: if (documentedOss) 65_536 else null,
+        model.str("displayName").ifBlank { model.str("display_name") }.ifBlank {
+            if (model.str("id").isNotBlank()) model.str("name") else ""
+        }.take(160),
+        chat,
+        if (inputs.isNotEmpty()) "image" in inputs else if (documentedOss) false else null,
+        if (parameters.isNotEmpty()) "tools" in parameters else if (documentedOss) true else null,
+        if (parameters.isNotEmpty()) "reasoning" in parameters || "reasoning_effort" in parameters else if (documentedOss) true else null)
+}
+
+internal fun ProviderSettings.withDiscoveredModel(model: DiscoveredModel): ProviderSettings {
+    require(model.chatUsable != false) { "This model does not support the current chat protocol" }
+    val same = this.model == model.id
+    return copy(model = model.id,
+        discoveredContext = model.contextWindow?.takeIf { it >= 512 },
+        discoveredOutput = model.outputLimit,
+        autoContext = true, autoOutput = true,
+        imageInputEnabled = model.vision ?: if (same) imageInputEnabled else false,
+        reasoning = if (same) reasoning else "",
+        // Model-specific manual prices must not be inherited by a different model.
+        inputPrice = if (same) inputPrice else null,
+        outputPrice = if (same) outputPrice else null)
+}
+
 
 class Inference(private val http: OkHttpClient = safeHttp()) {
     private fun auth(s: ProviderSettings, key: String, headers: Map<String, String>): Request.Builder {
@@ -292,21 +384,41 @@ class Inference(private val http: OkHttpClient = safeHttp()) {
 
     fun discover(s: ProviderSettings, key: String, headers: Map<String, String> = emptyMap()): List<DiscoveredModel> {
         require(s.protocol != Protocol.CONVERSE) { "Converse bearer keys do not list control-plane models. Enter a model ID." }
-        val endpoint = s.base().newBuilder().addPathSegment("models").build()
-        val request = auth(s, key, headers).url(endpoint).build()
-        return http.newCall(request).execute().use { response ->
-            checkResponse(response)
-            val body = json.parseToJsonElement(response.body!!.string()).jsonObject
-            (body.arr("data") + body.arr("models")).mapNotNull {
-                val model = it.objectOrEmpty()
-                val name = model.str("id").ifBlank { model.str("name").removePrefix("models/") }
-                val context = listOf("context_length", "context_window", "inputTokenLimit", "max_context_length")
-                    .firstNotNullOfOrNull { key -> model.num(key)?.takeIf { it in 1..Int.MAX_VALUE }?.toInt() }
-                val output = listOf("max_output_tokens", "outputTokenLimit", "max_completion_tokens")
-                    .firstNotNullOfOrNull { key -> model.num(key)?.takeIf { it in 1..262_144 }?.toInt() }
-                name.takeIf(String::isNotBlank)?.let { DiscoveredModel(it, context?.coerceAtMost(2_000_000), output) }
+        val base = s.base()
+        val endpoint = base.newBuilder().addPathSegment("models").apply {
+            if (s.provider == Provider.OPENROUTER && base.host == "openrouter.ai") addPathSegment("user")
+        }.build()
+        val discovered = linkedMapOf<String, DiscoveredModel>()
+        val seen = hashSetOf<String>()
+        var cursor: String? = null
+        val client = http.newBuilder().callTimeout(s.timeout.toLong(), TimeUnit.SECONDS).build()
+        repeat(100) {
+            val url = endpoint.newBuilder().apply {
+                if (s.protocol == Protocol.GEMINI) {
+                    addQueryParameter("pageSize", "100")
+                    cursor?.let { addQueryParameter("pageToken", it) }
+                } else if (s.protocol == Protocol.MESSAGES && s.provider == Provider.ANTHROPIC) {
+                    addQueryParameter("limit", "100")
+                    cursor?.let { addQueryParameter("after_id", it) }
+                }
+            }.build()
+            val body = client.newCall(auth(s, key, headers).url(url).build()).execute().use { response ->
+                checkResponse(response)
+                json.parseToJsonElement(response.body!!.string()).jsonObject
             }
+            (body.arr("data") + body.arr("models")).forEach {
+                parseDiscoveredModel(s.provider, it.objectOrEmpty())?.let { model -> discovered[model.id] = model }
+            }
+            cursor = when {
+                s.protocol == Protocol.GEMINI -> body.str("nextPageToken").ifBlank { null }
+                s.provider == Provider.ANTHROPIC && (body["has_more"] as? JsonPrimitive)?.booleanOrNull == true ->
+                    body.str("last_id").ifBlank { error("Model listing did not provide a next cursor") }
+                else -> null
+            }
+            if (cursor == null) return discovered.values.sortedBy { it.id.lowercase() }
+            check(seen.add(cursor!!)) { "Provider repeated a model-list cursor" }
         }
+        error("Model catalog exceeded the pagination safety budget; retry or select a model manually.")
     }
 
     fun stream(s: ProviderSettings, key: String, turns: List<Turn>, stream: Boolean = true, headers: Map<String, String> = emptyMap()) = callbackFlow {
@@ -357,7 +469,7 @@ internal fun checkResponse(response: Response) {
         response.code >= 500 -> "Provider service error."
         else -> "API request rejected."
     }
-    throw ProviderFailure("HTTP ${response.code}. $description")
+    throw ProviderFailure("HTTP ${response.code}. $description", response.code, retryAfterSeconds(response.header("Retry-After")))
 }
 
 internal fun sse(source: BufferedSource, emit: (String, JsonObject) -> Unit) {

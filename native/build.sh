@@ -42,6 +42,7 @@ install -m 0644 "$root/native/android_chat.rs" "$source_dir/codex-rs/codex-api/s
 cd "$source_dir/codex-rs"
 if [[ "$target" == "--test" ]]; then
     cargo +1.98.0 test --locked -p codex-api --lib android_chat::tests
+    cargo +1.98.0 test --locked -p codex-client --lib android_rate_tests
     exit
 fi
 cargo +1.98.0 build --locked --target "$target" --release -p codex-app-server --bin codex-app-server

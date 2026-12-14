@@ -63,3 +63,14 @@ The successful V1.1 CI APK reported signing certificate SHA-256 47a1ffdd128d1016
 - Local Gradle validation passed all 18 unit tests, Android lint, and instrumentation test compilation. The final validation invocation took 36 seconds. The JGit test staged, committed and pushed task-owned changes to a separate local bare repository.
 - The pinned upstream `codex-api` host regression suite passed all four targeted tests, including full outbound message history, interrupted calls, and fragmented streaming arguments. This was a host execution of the native adapter tests.
 - The Android end-to-end fixture compiled. Android emulator execution, both Android ABI builds, APK signature validation, data-preserving installation and live Groq agent execution remain unverified for V1.2. No V1.2 APK was published locally.
+
+
+## V1.3 provider catalog and transport reliability
+
+- Per-connection persistent catalog, model search/favorites, direct chat model selection, key-format suggestions and metadata-based capability labels. Ambiguous key formats require manual provider selection. The list is not a live inference-access test.
+- Model discovery supports standard model endpoints, OpenRouter's user catalog, Anthropic and Gemini pagination. Bedrock control-plane access and non-listing custom APIs may still require manual IDs.
+- Groq GPT OSS quota-friendly mode is enabled by default; it uses smaller runtime context/output, concise native instructions, and paginated smaller file reads. Paid/higher-quota users can opt out. Advertised model capacity remains separate.
+- Native transport honors a bounded Retry-After for one pre-stream HTTP 429 retry without rerunning tools, and does not retry long cooldowns or clear permanent quota errors. Explicit spending caps disable this extra native retry.
+- Retry UI remembers a short provider/model cooldown and keeps the original conversation scoped; Agent retries do not append duplicate user messages.
+- Git clone supports anonymous public reads, authenticated retry, shallow-specific depth fallback, branch validation, progress and safe localized failure categories. Exact cause of the original device TransportException is unverified.
+- Native cache invalidates once because of the new transport retry patch; permanent signing remains mandatory. New Android unit and Rust regression tests are included; live Groq, live GitHub cloning, APK update and CI results must be verified separately.

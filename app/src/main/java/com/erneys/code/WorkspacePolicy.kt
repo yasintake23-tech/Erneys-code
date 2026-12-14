@@ -58,7 +58,7 @@ internal fun routeObvious(prompt: String, hasProject: Boolean, previousMode: Age
     if (Regex("(plan hazırla|geliştirme planı|implementation plan|make a plan)").containsMatchIn(text)) return AutoAction.PLAN
     if (Regex("(derleme|build|workflow).*(başarısız|fail|neden)|(neden|why).*(derleme|build|workflow)").containsMatchIn(text)) return AutoAction.REVIEW
     if (hasProject && Regex("(push|github.a gönder|düzelt|oluştur|dosya.*sil|(^| )fix |(^| )create )").containsMatchIn(text)) return AutoAction.AGENT
-    if (hasProject && Regex("(bu kod|this code|which file|hangi dosya|nerede tanımlı)").containsMatchIn(text)) return AutoAction.INSPECT
+    if (hasProject && Regex("(bu kod|this code|which file|hangi dosya|nerede tanımlı|repo.*(ne hakkında|ne işe|analiz et|incele)|depo.*(ne hakkında|analiz et|incele)|projeyi (analiz et|incele)|proje ne hakkında|analyze (the )?(repo|project)|what is (this|the) (repo|project))").containsMatchIn(text)) return AutoAction.INSPECT
     return null
 }
 

@@ -49,7 +49,7 @@ import java.util.Locale
     val selected by vm.selected.collectAsStateWithLifecycle()
     val roleProfiles by vm.roleProfiles.collectAsStateWithLifecycle()
     val fallback by vm.fallbackProfile.collectAsStateWithLifecycle()
-    val models by vm.discoveredModels.collectAsStateWithLifecycle()
+    val catalogBusy by vm.reading.collectAsStateWithLifecycle()
     var edited by remember { mutableStateOf<ProviderProfile?>(null) }
     var deleting by remember { mutableStateOf<ProviderProfile?>(null) }
     var showModels by remember { mutableStateOf<ProviderProfile?>(null) }
@@ -61,6 +61,7 @@ import java.util.Locale
         ProfileForm(current, { edited = null }) { profile, key, headers ->
             vm.saveProfile(profile, key, headers)
             edited = null
+            showModels = profile
         }
         return
     }
@@ -73,6 +74,7 @@ import java.util.Locale
                     Text((if (profile.favorite) "★ " else "") + profile.name + if (selected?.id == profile.id) "  ·  Active" else "",
                         style = MaterialTheme.typography.titleMedium, color = mint)
                     Text(profile.settings.provider.name + " / " + profile.settings.protocol.name + " / " + profile.settings.model, color = muted)
+                    Text(t("${profile.catalog.size} cached models", "${profile.catalog.size} kayıtlı model"), color = muted, style = MaterialTheme.typography.labelSmall)
                     Text(when {
                         profile.agentVerified -> t("Limited Agent Support · tool call verified", "Sınırlı ajan desteği · araç çağrısı doğrulandı")
                         CodexRuntime.compatible(profile.settings) -> t("Unverified · Codex protocol available", "Doğrulanmadı · Codex protokolü kullanılabilir")
@@ -90,6 +92,7 @@ import java.util.Locale
                     Row {
                         TextButton(onClick = { vm.selectProfile(profile) }) { Text(t("Select", "Seç")) }
                         TextButton(onClick = { edited = profile }) { Text(t("Edit", "Düzenle")) }
+                        TextButton(onClick = { showModels = profile; if (profile.catalog.isEmpty()) vm.models(profile) }) { Text(t("Models", "Modeller")) }
                         Box {
                             TextButton(onClick = { profileMenu = true }) { Text(t("More", "Diğer")) }
                             DropdownMenu(profileMenu, { profileMenu = false }) {
@@ -132,7 +135,7 @@ import java.util.Locale
             }
         }
         Block {
-            Text("ERNEYS CODE · 1.1.0", style = MaterialTheme.typography.titleLarge)
+            Text("ERNEYS CODE · 1.3.0", style = MaterialTheme.typography.titleLarge)
             Text("An independent Erneys Studio application incorporating the open-source OpenAI Codex engine.", color = muted)
             TextButton({ notices = true }) { Text("Open-source notices") }
         }
@@ -146,24 +149,17 @@ import java.util.Locale
             }
             SelectionContainer { Text(text, Modifier.verticalScroll(rememberScrollState()), style = MaterialTheme.typography.bodySmall) }
         }, confirmButton = { TextButton({ notices = false }) { Text("Close") } })
-    showModels?.let { profile ->
-        AlertDialog(onDismissRequest = { showModels = null }, title = { Text("Discovered models") },
+    showModels?.let { requested ->
+        val current = profiles.firstOrNull { it.id == requested.id }
+        AlertDialog(onDismissRequest = { showModels = null }, title = { Text(t("Provider models", "Sağlayıcı modelleri")) },
             text = {
-                if (models.isEmpty()) Text("Model listings depend on the selected endpoint and key.")
-                else LazyColumn(Modifier.heightIn(max = 340.dp)) {
-                    items(models.distinctBy { it.id }, key = { it.id }) { model ->
-                        ListItem(headlineContent = { Text(model.id, fontFamily = mono) },
-                            supportingContent = { Text(model.contextWindow?.let { t("$it context tokens", "$it bağlam tokenı") } ?: t("Context length unreported", "Bağlam uzunluğu bildirilmedi")) },
-                            modifier = Modifier.clickable {
-                                edited = profile.copy(settings = profile.settings.copy(model = model.id,
-                                    context = model.contextWindow?.coerceIn(512, 2_000_000) ?: profile.settings.context,
-                                    discoveredContext = model.contextWindow?.coerceIn(512, 2_000_000),
-                                    discoveredOutput = model.outputLimit))
-                                showModels = null
-                            })
-                    }
-                }
-            }, confirmButton = { TextButton({ showModels = null }) { Text("Close") } })
+                if (current == null) {
+                    if (catalogBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    else Text(t("Save the provider first.", "Önce sağlayıcıyı kaydedin."))
+                } else ModelCatalogList(current, catalogBusy, { vm.models(current) },
+                    { model -> vm.chooseModel(current, model); showModels = null },
+                    { model -> vm.favoriteModel(current, model) })
+            }, confirmButton = { TextButton({ showModels = null }) { Text(t("Close", "Kapat")) } })
     }
     verifyModel?.let { model ->
         Confirm("Run a real, billed tool-calling check on ${model.name} without providing workspace files?",
@@ -197,6 +193,7 @@ import java.util.Locale
     var removeKey by remember { mutableStateOf(false) }
     var removeHeaders by remember { mutableStateOf(false) }
     var favorite by remember { mutableStateOf(profile.favorite) }
+    val detected = suggestedProvider(key.trim())
     var expanded by remember { mutableStateOf(false) }
     var protocolMenu by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
@@ -246,8 +243,19 @@ import java.util.Locale
                 if (configuration.provider == Provider.BEDROCK) Input(configuration.region, { configuration = configuration.copy(region = it) }, t("AWS region", "AWS bölgesi"))
                 Input(configuration.endpoint, { configuration = configuration.copy(endpoint = it) }, t("HTTPS API base URL", "HTTPS API temel adresi"))
                 Input(configuration.model, { configuration = configuration.copy(model = it) }, t("Model ID", "Model kimliği"))
-                OutlinedTextField(key, { key = it }, Modifier.fillMaxWidth(), label = { Text("New API key") },
+                OutlinedTextField(key, { value ->
+                    key = value
+                    val inferred = suggestedProvider(value.trim())
+                    if (inferred != null && configuration.endpoint.isBlank() && configuration.model.isBlank() &&
+                        configuration.provider != inferred && profile.catalog.isEmpty() && profile.settings.model.isBlank()) {
+                        if (name == "Amazon Bedrock" || name == configuration.provider.name) name = inferred.name
+                        configuration = configuration.copy(provider = inferred, endpoint = "", model = "", discoveredContext = null, discoveredOutput = null)
+                        configuration = configuration.copy(protocol = configuration.protocols().first())
+                    }
+                }, Modifier.fillMaxWidth(), label = { Text(t("API key", "API anahtarı")) },
                     visualTransformation = PasswordVisualTransformation(), singleLine = true)
+                detected?.let { Text(t("Detected key format: ${it.name}. Verify the selected provider before saving.", "Algılanan anahtar biçimi: ${it.name}. Kaydetmeden önce sağlayıcıyı kontrol edin."), color = mint) }
+                Text(t("Save the connection to discover available models automatically.", "Bağlantıyı kaydedince erişilebilir modeller otomatik keşfedilir."), color = muted)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(removeKey, { removeKey = it }); Text("Remove stored API key")
                 }
@@ -261,6 +269,10 @@ import java.util.Locale
                     Text(if (advanced) t("Hide advanced settings", "Gelişmiş ayarları gizle") else t("Advanced settings", "Gelişmiş ayarlar"))
                 }
                 if (advanced) {
+                if (configuration.provider == Provider.GROQ) Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(configuration.quotaFriendly, { configuration = configuration.copy(quotaFriendly = it) })
+                    Text(t("Free quota-friendly GPT OSS mode (smaller requests)", "GPT OSS ücretsiz kota modu (daha küçük istekler)"))
+                }
                 OutlinedTextField(rawHeaders, { rawHeaders = it }, Modifier.fillMaxWidth(),
                     label = { Text("Custom headers, one Name: value per line") }, visualTransformation = PasswordVisualTransformation())
                 Row(verticalAlignment = Alignment.CenterVertically) {

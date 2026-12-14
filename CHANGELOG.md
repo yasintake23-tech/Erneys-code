@@ -1,3 +1,10 @@
+# V1.3.0 — Provider catalog and transport reliability
+
+- Automatic model discovery, per-provider persistent model catalog, direct in-chat selection, search and favorites.
+- Optional GPT OSS free-quota guard, mode-scoped tools, bounded native HTTP 429 cooldown and scoped retry.
+- More resilient GitHub clone with localized transport diagnostics and branch pagination.
+- Persistent APK signing and native content-hash caching retained.
+
 # Changelog
 
 ## 1.0.0 development
