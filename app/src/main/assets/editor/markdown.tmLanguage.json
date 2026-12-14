@@ -1,0 +1,19 @@
+{
+  "name": "ERNEYS markdown",
+  "scopeName": "source.erneys.markdown",
+  "patterns": [
+    {
+      "match": "^#{1,6}\\s+.*$",
+      "name": "markup.heading"
+    },
+    {
+      "begin": "`{3}",
+      "end": "`{3}",
+      "name": "markup.raw"
+    },
+    {
+      "match": "\\*\\*[^*]+\\*\\*",
+      "name": "markup.bold"
+    }
+  ]
+}

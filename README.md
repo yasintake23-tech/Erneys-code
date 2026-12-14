@@ -15,7 +15,7 @@ A plain Gradle build can exercise the Android application. The Codex screen requ
 
 ## Connect
 
-Create a profile in Settings, select a protocol and enter a documented model ID. Bedrock accepts AWS bearer API keys including ABS keys. Set the AWS region and use the default Runtime base or enter the documented Mantle base. Use Test connection to verify a real text response. For Codex, use a Responses profile and a model that supports streamed tool calls and results. Prices and starting credit are entered manually. Usage figures are estimates.
+Create a profile in Settings, select a protocol and enter a documented model ID. Bedrock accepts AWS bearer API keys including ABS keys. Set the AWS region and use the default Runtime base or enter the documented Mantle base. Use Test connection to verify a real text response. For Codex, use a Responses or OpenAI-compatible Chat Completions profile and a model that supports streamed tool calls and results. Prices and starting credit are entered manually. Usage figures are estimates.
 
 Settings accepts a fine-grained GitHub token restricted to selected repositories. Grant Contents read for browsing and cloning, Contents write for push, Pull requests write for pull requests, Issues read for issues and the appropriate Actions permission for logs, artifacts and dispatches. The app can open Android's normal installation screen for a downloaded APK.
 

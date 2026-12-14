@@ -1,0 +1,44 @@
+{
+  "name": "ERNEYS script",
+  "scopeName": "source.erneys.script",
+  "patterns": [
+    {
+      "match": "#.*$",
+      "name": "comment.line"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape"
+        }
+      ]
+    },
+    {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape"
+        }
+      ]
+    },
+    {
+      "match": "\\b(?:abstract|as|async|await|break|case|catch|class|const|continue|def|do|else|enum|export|extends|final|finally|fn|for|from|fun|function|if|implements|import|in|interface|internal|lambda|let|match|namespace|new|object|open|override|package|private|protected|public|return|sealed|static|struct|super|switch|this|throw|throws|try|type|using|val|var|void|when|where|while|with|yield)\\b",
+      "name": "keyword.control"
+    },
+    {
+      "match": "\\b(?:true|false|null|None|True|False|undefined)\\b",
+      "name": "constant.language"
+    },
+    {
+      "match": "\\b(?:0[xX][0-9a-fA-F]+|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)\\b",
+      "name": "constant.numeric"
+    }
+  ]
+}

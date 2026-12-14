@@ -61,7 +61,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             .native-build/target
-          key: codex-android-${{ matrix.abi }}-${{ hashFiles('native/codex-revision', 'native/codex-source.sha256', 'native/patches/*.patch', 'native/build.sh') }}
+          key: codex-android-${{ matrix.abi }}-${{ hashFiles('native/codex-revision', 'native/codex-source.sha256', 'native/patches/*.patch', 'native/build.sh', 'native/android_chat.rs') }}
       - name: Build pinned Codex Core and App Server
         shell: bash
         run: |

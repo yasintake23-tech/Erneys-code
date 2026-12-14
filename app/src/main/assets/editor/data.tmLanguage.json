@@ -1,0 +1,44 @@
+{
+  "name": "ERNEYS data",
+  "scopeName": "source.erneys.data",
+  "patterns": [
+    {
+      "match": "#.*$",
+      "name": "comment.line"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape"
+        }
+      ]
+    },
+    {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape"
+        }
+      ]
+    },
+    {
+      "match": "^\\s*[\\w.-]+(?=\\s*:)",
+      "name": "entity.name.tag"
+    },
+    {
+      "match": "\\b(?:true|false|null|None|True|False|undefined)\\b",
+      "name": "constant.language"
+    },
+    {
+      "match": "\\b(?:0[xX][0-9a-fA-F]+|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)\\b",
+      "name": "constant.numeric"
+    }
+  ]
+}

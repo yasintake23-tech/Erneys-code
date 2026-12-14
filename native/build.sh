@@ -32,6 +32,7 @@ source_dir=$(mktemp -d "$build/src.XXXXXX")
 trap 'rm -rf "$source_dir"' EXIT
 tar -xf "$archive" --strip-components=1 -C "$source_dir"
 for patch in "$root"/native/patches/*.patch; do patch --batch -d "$source_dir" -p1 < "$patch"; done
+install -m 0644 "$root/native/android_chat.rs" "$source_dir/codex-rs/codex-api/src/endpoint/android_chat.rs"
 cd "$source_dir/codex-rs"
 cargo +1.98.0 build --locked --target "$target" --release -p codex-app-server --bin codex-app-server
 destination="$root/app/src/main/jniLibs/$abi"

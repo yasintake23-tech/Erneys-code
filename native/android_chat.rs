@@ -1,0 +1,276 @@
+// Android translation for OpenAI-compatible Chat Completions providers.
+// Upstream Codex remains responsible for dispatching function calls and
+// appending function results to the conversation.
+use crate::common::{ResponseEvent, ResponseStream};
+use crate::error::ApiError;
+use codex_client::StreamResponse;
+use codex_protocol::models::{ContentItem, ResponseItem};
+use codex_protocol::protocol::TokenUsage;
+use eventsource_stream::Eventsource;
+use futures::StreamExt;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+fn error(message: &str) -> ApiError {
+    ApiError::Stream(message.to_owned())
+}
+
+fn value_str(value: &Value) -> &str {
+    value.as_str().unwrap_or_default()
+}
+
+fn text_parts(parts: &Value) -> Result<String, ApiError> {
+    if let Some(text) = parts.as_str() {
+        return Ok(text.to_owned());
+    }
+    parts.as_array().ok_or_else(|| error("Invalid Codex message content"))?
+        .iter()
+        .map(|part| part["text"].as_str().ok_or_else(|| error("Chat adapter accepts text content")))
+        .collect::<Result<Vec<_>, _>>()
+        .map(|parts| parts.join("\n"))
+}
+
+pub(super) fn request(body: &Value, token_parameter: &str, report_usage: bool) -> Result<Value, ApiError> {
+    let mut messages = Vec::new();
+    if let Some(instructions) = body["instructions"].as_str().filter(|text| !text.is_empty()) {
+        messages.push(json!({"role":"system","content":instructions}));
+    }
+    let items = body["input"].as_array().ok_or_else(|| error("Missing Codex conversation input"))?;
+    for item in items {
+        match value_str(&item["type"]) {
+            "message" => {
+                let role = match value_str(&item["role"]) {
+                    "developer" => "system",
+                    role @ ("user" | "assistant" | "system") => role,
+                    _ => return Err(error("Unsupported Chat Completions message role")),
+                };
+                messages.push(json!({"role":role,"content":text_parts(&item["content"])?}));
+            }
+            "function_call" => {
+                let call = json!({
+                    "id":item["call_id"],"type":"function",
+                    "function":{"name":item["name"],"arguments":item["arguments"]}
+                });
+                if let Some(calls) = messages.last_mut().and_then(|last| last["tool_calls"].as_array_mut()) {
+                    calls.push(call);
+                } else {
+                    messages.push(json!({"role":"assistant","content":null,"tool_calls":[call]}));
+                }
+            }
+            "function_call_output" => messages.push(json!({
+                "role":"tool","tool_call_id":item["call_id"],"content":text_parts(&item["output"])?
+            })),
+            "reasoning" | "ghost_snapshot" => {}
+            _ => return Err(error("Unsupported Codex history item for Chat Completions")),
+        }
+    }
+    let mut translated = json!({"model":body["model"],"messages":messages,"stream":true});
+    translated[token_parameter] = body["max_output_tokens"].clone();
+    if report_usage {
+        translated["stream_options"] = json!({"include_usage":true});
+    }
+    if let Some(effort) = std::env::var("ERNEYS_CHAT_REASONING").ok().filter(|value| !value.is_empty()) {
+        translated["reasoning_effort"] = json!(effort);
+    }
+    if let Some(temperature) = std::env::var("ERNEYS_CHAT_TEMPERATURE").ok().and_then(|value| value.parse::<f64>().ok()) {
+        translated["temperature"] = json!(temperature);
+    }
+    let tools = body["tools"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if !tools.is_empty() {
+        let mut mapped = Vec::with_capacity(tools.len());
+        for tool in tools {
+            if tool["type"] != "function" {
+                return Err(error("Chat adapter only supports function tools"));
+            }
+            mapped.push(json!({
+                "type":"function",
+                "function":{"name":tool["name"],"description":tool["description"],"parameters":tool["parameters"]}
+            }));
+        }
+        translated["tools"] = json!(mapped);
+        translated["tool_choice"] = json!("auto");
+    }
+    Ok(translated)
+}
+
+#[derive(Default)]
+struct Call {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+#[derive(Default)]
+struct Accumulator {
+    calls: BTreeMap<u64, Call>,
+    response_id: String,
+    text: String,
+    usage: Option<TokenUsage>,
+    finished: bool,
+}
+
+impl Accumulator {
+    fn message(&self) -> ResponseItem {
+        ResponseItem::Message {
+            id: Some(format!("{}_message", self.response_id)),
+            role: "assistant".to_owned(),
+            content: vec![ContentItem::OutputText { text: self.text.clone() }],
+            end_turn: None,
+            phase: None,
+        }
+    }
+
+    fn push(&mut self, payload: &str) -> Result<Vec<ResponseEvent>, ApiError> {
+        if payload.len() > 2_000_000 {
+            return Err(error("Chat event exceeds the Android size limit"));
+        }
+        let event: Value = serde_json::from_str(payload).map_err(|_| error("Invalid Chat Completions stream"))?;
+        if event.get("error").is_some() {
+            return Err(error("The Chat Completions provider rejected the stream"));
+        }
+        if self.response_id.is_empty() {
+            self.response_id = value_str(&event["id"]).to_owned();
+        }
+        if !event["usage"].is_null() {
+            let counts = &event["usage"];
+            let number = |value: &Value| value.as_i64().unwrap_or_default().max(0);
+            self.usage = Some(TokenUsage {
+                input_tokens: number(&counts["prompt_tokens"]),
+                output_tokens: number(&counts["completion_tokens"]),
+                cached_input_tokens: number(&counts["prompt_tokens_details"]["cached_tokens"]),
+                reasoning_output_tokens: number(&counts["completion_tokens_details"]["reasoning_tokens"]),
+                total_tokens: number(&counts["total_tokens"]),
+            });
+        }
+        let mut events = Vec::new();
+        let choice = &event["choices"][0];
+        if let Some(finish) = choice["finish_reason"].as_str() {
+            if !matches!(finish, "stop" | "tool_calls") {
+                return Err(error("Chat Completions ended before completing its response"));
+            }
+            self.finished = true;
+        }
+        let delta = &choice["delta"];
+        if let Some(text) = delta["content"].as_str().filter(|text| !text.is_empty()) {
+            if self.text.is_empty() {
+                events.push(ResponseEvent::OutputItemAdded(self.message()));
+            }
+            self.text.push_str(text);
+            if self.text.len() > 1_000_000 {
+                return Err(error("Chat response exceeds the Android size limit"));
+            }
+            events.push(ResponseEvent::OutputTextDelta(text.to_owned()));
+        }
+        if let Some(tools) = delta["tool_calls"].as_array() {
+            for tool in tools {
+                let index = tool["index"].as_u64().filter(|index| *index < 12)
+                    .ok_or_else(|| error("Invalid Chat Completions tool call index"))?;
+                let call = self.calls.entry(index).or_default();
+                if let Some(id) = tool["id"].as_str() {
+                    if !call.id.is_empty() && call.id != id {
+                        return Err(error("Chat Completions changed a tool call ID"));
+                    }
+                    call.id = id.to_owned();
+                }
+                let function = &tool["function"];
+                call.name.push_str(value_str(&function["name"]));
+                call.arguments.push_str(value_str(&function["arguments"]));
+                if call.name.len() > 100 || call.id.len() > 200 || call.arguments.len() > 70_000 {
+                    return Err(error("Chat tool call exceeds the Android size limit"));
+                }
+            }
+        }
+        Ok(events)
+    }
+
+    fn finish(self) -> Result<Vec<ResponseEvent>, ApiError> {
+        if !self.finished || self.response_id.is_empty() {
+            return Err(error("Chat stream closed before a complete response"));
+        }
+        let mut events = Vec::new();
+        if !self.text.is_empty() {
+            events.push(ResponseEvent::OutputItemDone(self.message()));
+        }
+        for call in self.calls.into_values() {
+            if call.id.is_empty() || call.name.is_empty() ||
+                !serde_json::from_str::<Value>(&call.arguments).is_ok_and(|args| args.is_object()) {
+                return Err(error("Invalid Chat Completions function call"));
+            }
+            events.push(ResponseEvent::OutputItemDone(ResponseItem::FunctionCall {
+                id: Some(call.id.clone()), call_id: call.id, namespace: None,
+                name: call.name, arguments: call.arguments,
+            }));
+        }
+        events.push(ResponseEvent::Completed { response_id: self.response_id, token_usage: self.usage });
+        Ok(events)
+    }
+}
+
+pub(super) fn stream(response: StreamResponse, idle: Duration) -> ResponseStream {
+    let (tx, rx_event) = mpsc::channel(32);
+    tokio::spawn(async move {
+        let result = async {
+            let mut data = response.bytes.eventsource();
+            let mut state = Accumulator::default();
+            if tx.send(Ok(ResponseEvent::Created)).await.is_err() { return Ok(()); }
+            loop {
+                let next = tokio::select! {
+                    _ = tx.closed() => return Ok(()),
+                    next = tokio::time::timeout(idle, data.next()) => next,
+                };
+                let Some(event) = next.map_err(|_| error("Chat stream timed out"))? else { break; };
+                let event = event.map_err(|_| error("Chat stream transport failed"))?;
+                if event.data == "[DONE]" { break; }
+                for event in state.push(&event.data)? {
+                    if tx.send(Ok(event)).await.is_err() { return Ok(()); }
+                }
+            }
+            for event in state.finish()? {
+                if tx.send(Ok(event)).await.is_err() { return Ok(()); }
+            }
+            Ok::<(), ApiError>(())
+        }.await;
+        if let Err(failure) = result {
+            let _ = tx.send(Err(failure)).await;
+        }
+    });
+    ResponseStream { rx_event }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translates_tool_chain_and_pricing_fields() {
+        let body = json!({
+            "model":"test","max_output_tokens":100,"instructions":"Test",
+            "input":[
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"Read a file"}]},
+                {"type":"function_call","call_id":"call_1","name":"read_file","arguments":"{}"},
+                {"type":"function_call_output","call_id":"call_1","output":[{"type":"input_text","text":"contents"}]}
+            ],
+            "tools":[{"type":"function","name":"read_file","description":"Read file","parameters":{"type":"object"}}]
+        });
+        let result = request(&body, "max_tokens", true).unwrap();
+        assert_eq!(result["messages"][2]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(result["messages"][3]["tool_call_id"], "call_1");
+        assert_eq!(result["messages"][3]["content"], "contents");
+        assert_eq!(result["max_tokens"], 100);
+        assert_eq!(result["stream_options"]["include_usage"], true);
+    }
+
+    #[test]
+    fn accumulates_fragmented_function_arguments_and_usage() {
+        let mut state = Accumulator::default();
+        state.push(r#"{"id":"turn","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}"#).unwrap();
+        state.push(r#"{"id":"turn","choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.kt\"}"}}]}}]}"#).unwrap();
+        state.push(r#"{"id":"turn","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":12,"total_tokens":112}}"#).unwrap();
+        let result = state.finish().unwrap();
+        assert!(matches!(&result[0], ResponseEvent::OutputItemDone(ResponseItem::FunctionCall { call_id, arguments, .. })
+            if call_id == "call_1" && arguments == r#"{"path":"a.kt"}"#));
+        assert!(matches!(&result[1], ResponseEvent::Completed { token_usage: Some(usage), .. } if usage.input_tokens == 100));
+    }
+}

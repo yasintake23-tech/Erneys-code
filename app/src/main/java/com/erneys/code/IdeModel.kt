@@ -10,6 +10,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import java.io.File
+import okio.source
 import java.time.LocalDate
 
 enum class Page { HOME, PROJECTS, FILES, EDITOR, CHAT, AGENT, GIT, ACTIONS, SETTINGS, USAGE }
@@ -261,7 +262,16 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         notice("Conversation exported")
     }
     fun importConversation(uri: android.net.Uri) = operation {
-        val raw = app.contentResolver.openInputStream(uri)?.use { it.readNBytes(8_000_001) } ?: error("Document unavailable")
+        val raw = app.contentResolver.openInputStream(uri)?.use { input ->
+            input.source().let { source ->
+                val buffer = okio.Buffer()
+                while (buffer.size < 8_000_001) {
+                    val read = source.read(buffer, minOf(32_768, 8_000_001 - buffer.size))
+                    if (read == -1L) break
+                }
+                buffer.readByteArray()
+            }
+        } ?: error("Document unavailable")
         require(raw.size <= 8_000_000) { "Conversation file exceeds 8 MB" }
         val archive = json.decodeFromString<ConversationArchive>(raw.decodeToString())
         require(archive.messages.all { it.role in setOf("user", "assistant") } && archive.conversation.title.length <= 200)
@@ -387,7 +397,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun agent(prompt: String, mode: AgentMode, resume: String? = null) = runTask {
-        val profile = selected.value ?: error("Select a Responses API provider")
+        val profile = selected.value ?: error("Select a Responses or Chat Completions provider")
         val settings = profile.settings
         val name = project.value.ifBlank { error("Open a workspace first") }
         require(prompt.isNotBlank() && roughTokens(prompt) <= settings.context / 3)

@@ -129,14 +129,14 @@ class CodexRuntime private constructor(
 
     companion object {
         fun executable(context: Context) = File(context.applicationInfo.nativeLibraryDir, "libcodex_app_server.so")
-        fun compatible(settings: ProviderSettings) = settings.protocol == Protocol.RESPONSES
+        fun compatible(settings: ProviderSettings) = settings.protocol in setOf(Protocol.RESPONSES, Protocol.CHAT)
         fun start(context: Context, scope: CoroutineScope, profile: ProviderProfile, secret: ProfileSecret,
                   onRequest: suspend (String, JsonObject) -> JsonObject): CodexRuntime {
             val binary = executable(context)
             check(binary.isFile && binary.canExecute()) { "Codex ARM64 executable is missing from this build" }
             val settings = profile.settings
             settings.validate()
-            check(compatible(settings)) { "This Codex build connects directly to Responses API profiles" }
+            check(compatible(settings)) { "This Codex build requires a Responses or Chat Completions profile" }
             check(secret.key.isNotBlank() || settings.provider.optionalKey) { "Save an API key first" }
             validateHeaders(secret.headers)
             val home = File(context.noBackupFilesDir, "codex/${profile.id}").apply { mkdirs() }
@@ -191,6 +191,15 @@ class CodexRuntime private constructor(
                     environment()["PATH"] = "/nonexistent"
                     environment()["ERNEYS_PROVIDER_KEY"] = secret.key
                     environment()["ERNEYS_MAX_OUTPUT_TOKENS"] = settings.maxTokens.toString()
+                    if (settings.protocol == Protocol.CHAT) {
+                        environment()["ERNEYS_CHAT_COMPLETIONS"] = "1"
+                        if (settings.provider == Provider.OPENAI) environment()["ERNEYS_CHAT_MAX_COMPLETION_TOKENS"] = "1"
+                        if (settings.provider in setOf(Provider.OPENAI, Provider.BEDROCK, Provider.OPENROUTER)) {
+                            environment()["ERNEYS_CHAT_USAGE"] = "1"
+                        }
+                        if (settings.reasoning.isNotBlank()) environment()["ERNEYS_CHAT_REASONING"] = settings.reasoning
+                        settings.temperature?.let { environment()["ERNEYS_CHAT_TEMPERATURE"] = it.toString() }
+                    }
                     secret.headers.values.forEachIndexed { index, value -> environment()["ERNEYS_HEADER_$index"] = value }
                 }.start()
             return CodexRuntime(process, CodexRpc(process.inputStream.reader(), process.outputStream.writer(), scope, onRequest), sandbox)

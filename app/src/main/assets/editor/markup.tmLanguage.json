@@ -1,0 +1,37 @@
+{
+  "name": "ERNEYS markup",
+  "scopeName": "source.erneys.markup",
+  "patterns": [
+    {
+      "begin": "<!--",
+      "end": "-->",
+      "name": "comment.block"
+    },
+    {
+      "match": "</?[A-Za-z][-\\w:]*",
+      "name": "entity.name.tag"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape"
+        }
+      ]
+    },
+    {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape"
+        }
+      ]
+    }
+  ]
+}

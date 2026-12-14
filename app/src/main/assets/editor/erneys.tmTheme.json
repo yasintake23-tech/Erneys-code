@@ -1,0 +1,50 @@
+{
+  "name": "Erneys",
+  "settings": [
+    {
+      "settings": {
+        "foreground": "#E9F5EF",
+        "background": "#0A0E0D",
+        "caret": "#70E9AF",
+        "lineHighlight": "#131B18",
+        "selection": "#264A3C"
+      }
+    },
+    {
+      "scope": "comment",
+      "settings": {
+        "foreground": "#839C91"
+      }
+    },
+    {
+      "scope": "keyword",
+      "settings": {
+        "foreground": "#70E9AF"
+      }
+    },
+    {
+      "scope": "string",
+      "settings": {
+        "foreground": "#E6CB88"
+      }
+    },
+    {
+      "scope": "constant",
+      "settings": {
+        "foreground": "#D0A6FA"
+      }
+    },
+    {
+      "scope": "entity",
+      "settings": {
+        "foreground": "#89D6F6"
+      }
+    },
+    {
+      "scope": "markup",
+      "settings": {
+        "foreground": "#70E9AF"
+      }
+    }
+  ]
+}

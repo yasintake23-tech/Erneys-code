@@ -363,6 +363,7 @@ private fun Ide(vm: IdeModel) {
                 CodeEditor(context).apply {
                     setTypefaceText(Typeface.MONOSPACE)
                     setColorScheme(SchemeDarcula())
+                    runCatching { highlight(context, path) }
                     setLineNumberEnabled(true)
                     setText(item.text)
                     subscribeAlways(ContentChangeEvent::class.java) { vm.edit(path, text.toString()) }
@@ -506,15 +507,15 @@ private fun Ide(vm: IdeModel) {
     var confirmationText by remember { mutableStateOf("") }
     ScrollPage {
         Title(stringResource(R.string.agent), project.ifBlank { "Open a workspace to use Codex" })
-        Text(if (profile?.settings?.protocol == Protocol.RESPONSES) "OpenAI Codex App Server · Responses API"
-            else "Select a Responses API profile for Codex agent sessions", color = muted)
+        Text(if (profile?.settings?.let(CodexRuntime::compatible) == true) "OpenAI Codex App Server · ${profile?.settings?.protocol?.name.orEmpty()}"
+            else "Select a Responses or Chat Completions profile for Codex sessions", color = muted)
         if (session.isNotBlank()) Text(session, color = muted, fontFamily = FontFamily.Monospace)
         Controls { AgentMode.entries.forEach { value ->
             FilterChip(selected = mode == value, onClick = { mode = value }, label = { Text(value.name) }, enabled = !busy)
         } }
         Input(input, { input = it }, "Development task", multiline = true)
         Controls {
-            val enabled = !busy && input.isNotBlank() && project.isNotBlank() && profile?.settings?.protocol == Protocol.RESPONSES
+            val enabled = !busy && input.isNotBlank() && project.isNotBlank() && profile?.settings?.let(CodexRuntime::compatible) == true
             Button({
                 confirmationText = "Send this request and relevant workspace content to ${profile?.name}? File writes stay pending until accepted."
                 confirmation = { vm.agent(input, mode) }
@@ -613,7 +614,7 @@ private fun Ide(vm: IdeModel) {
                     Text((if (profile.favorite) "★ " else "") + profile.name + if (selected?.id == profile.id) "  ·  Active" else "",
                         style = MaterialTheme.typography.titleMedium, color = mint)
                     Text(profile.settings.provider.name + " / " + profile.settings.protocol.name + " / " + profile.settings.model, color = muted)
-                    Text(if (profile.settings.protocol == Protocol.RESPONSES) "Agent compatibility unverified" else "Chat only in this build", color = muted)
+                    Text(if (CodexRuntime.compatible(profile.settings)) "Unverified · Codex protocol available" else "Chat only", color = muted)
                     Controls {
                         TextButton({ vm.selectProfile(profile) }) { Text("Select") }
                         TextButton({ edited = profile }) { Text("Edit") }
