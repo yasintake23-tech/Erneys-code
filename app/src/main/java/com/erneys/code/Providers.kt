@@ -2,6 +2,8 @@ package com.erneys.code
 
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.retryWhen
+import kotlinx.coroutines.delay
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 import okhttp3.*
@@ -139,7 +141,16 @@ sealed interface InferenceEvent {
     data class Text(val value: String) : InferenceEvent
     data class Count(val value: Tokens) : InferenceEvent
 }
-class ProviderFailure(message: String, val status: Int? = null, val retryAfterSeconds: Long? = null) : IOException(message)
+class ProviderFailure(message: String, val status: Int? = null, val retryAfterSeconds: Long? = null,
+                      val retryableRateLimit: Boolean = false) : IOException(message)
+
+internal fun normalizeProviderKey(value: String): String = value.trim().removeSurrounding("\"").removeSurrounding("'").trim()
+    .replaceFirst(Regex("^(Authorization:\\s*)?Bearer\\s+", RegexOption.IGNORE_CASE), "").trim()
+
+internal fun ProviderFailure.rateRetryDelay(): Long? {
+    if (status != 429 || !retryableRateLimit) return null
+    return (retryAfterSeconds ?: 60L).takeIf { it in 1..90 }?.plus(1)
+}
 
 internal fun suggestedProvider(key: String): Provider? = when {
     key.startsWith("gsk_") -> Provider.GROQ
@@ -250,6 +261,9 @@ internal fun ProviderSettings.withDiscoveredModel(model: DiscoveredModel): Provi
     require(model.chatUsable != false) { "This model does not support the current chat protocol" }
     val same = this.model == model.id
     return copy(model = model.id,
+        context = if (same) context else 16000,
+        maxTokens = if (same) maxTokens else 2048,
+        temperature = if (same) temperature else null,
         discoveredContext = model.contextWindow?.takeIf { it >= 512 },
         discoveredOutput = model.outputLimit,
         autoContext = true, autoOutput = true,
@@ -421,7 +435,9 @@ class Inference(private val http: OkHttpClient = safeHttp()) {
         error("Model catalog exceeded the pagination safety budget; retry or select a model manually.")
     }
 
-    fun stream(s: ProviderSettings, key: String, turns: List<Turn>, stream: Boolean = true, headers: Map<String, String> = emptyMap()) = callbackFlow {
+    fun stream(s: ProviderSettings, key: String, turns: List<Turn>, stream: Boolean = true,
+               headers: Map<String, String> = emptyMap(), retryRateLimit: Boolean = false,
+               onRateWait: (Long) -> Unit = {}) = callbackFlow<InferenceEvent> {
         val call = http.newBuilder().callTimeout(s.timeout.toLong(), TimeUnit.SECONDS).build()
             .newCall(request(s, key, turns, stream, headers))
         call.enqueue(object : Callback {
@@ -450,6 +466,16 @@ class Inference(private val http: OkHttpClient = safeHttp()) {
             }
         })
         awaitClose { call.cancel() }
+    }.retryWhen { cause, attempt ->
+        val wait = (cause as? ProviderFailure)?.rateRetryDelay()
+        if (!retryRateLimit || attempt != 0L || wait == null ||
+            listOf(s.requestLimit, s.sessionLimit, s.dailyLimit).any { it != null }) false
+        else {
+            // Typed HTTP failures happen before the response stream; never replay emitted text.
+            onRateWait(wait)
+            delay(wait * 1000)
+            true
+        }
     }
 }
 
@@ -469,7 +495,12 @@ internal fun checkResponse(response: Response) {
         response.code >= 500 -> "Provider service error."
         else -> "API request rejected."
     }
-    throw ProviderFailure("HTTP ${response.code}. $description", response.code, retryAfterSeconds(response.header("Retry-After")))
+    val detail = listOf(body?.str("message"), body?.obj("error")?.str("message"), type).filterNotNull().joinToString(" ").lowercase()
+    val header = response.header("Retry-After")
+    val seconds = retryAfterSeconds(header)
+    val retryable = response.code == 429 && (header == null || seconds != null) &&
+        listOf("request too large", "reduce your message", "insufficient_quota", "daily limit").none { it in detail }
+    throw ProviderFailure("HTTP ${response.code}. $description", response.code, seconds, retryable)
 }
 
 internal fun sse(source: BufferedSource, emit: (String, JsonObject) -> Unit) {

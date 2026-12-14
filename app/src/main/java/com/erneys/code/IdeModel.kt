@@ -262,9 +262,23 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     private fun loadRepositories(query: String, page: Int) {
-        val response = github.get("user/repos", vault.get("github"), page, mapOf("sort" to "updated", "affiliation" to "owner,collaborator,organization_member"))
-        repositories.value = response.jsonArray.map { RemoteRepository.from(it.jsonObject) }
-            .filter { it.slug.contains(query.trim(), true) || it.description.contains(query.trim(), true) }
+        val token = vault.get("github")
+        val parameters = mapOf("sort" to "updated", "affiliation" to "owner,collaborator,organization_member")
+        val term = query.trim()
+        if (term.isBlank()) {
+            repositories.value = github.get("user/repos", token, page, parameters).jsonArray.map { RemoteRepository.from(it.jsonObject) }
+            return
+        }
+        val matches = linkedMapOf<String, RemoteRepository>()
+        for (number in 1..100) {
+            val batch = github.get("user/repos", token, number, parameters).jsonArray
+            batch.map { RemoteRepository.from(it.jsonObject) }.filter {
+                it.slug.contains(term, true) || it.description.contains(term, true)
+            }.forEach { matches[it.slug] = it }
+            repositories.value = matches.values.toList()
+            if (batch.size < 30) return
+        }
+        notice(localized("Repository search reached its page budget. Paste the full repository link if missing.", "Depo araması sayfa bütçesine ulaştı. Eksik depo için tam bağlantıyı yapıştırın."))
     }
 
     fun repositoryBranches(repo: RemoteRepository) = operation {
@@ -286,7 +300,10 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
 
     private suspend fun importRepositoryInternal(repo: RemoteRepository, selectedBranch: String) {
         val slug = github.repo(repo.slug)
-        val known = projectAssociations.value.entries.firstOrNull { it.value.slug == slug && it.value.branch == selectedBranch }
+        val known = projectAssociations.value.entries.firstOrNull {
+            it.value.slug.equals(slug, true) && it.value.branch == selectedBranch &&
+                runCatching { LocalGit(workspace.root(it.key)).currentBranch() == selectedBranch }.getOrDefault(false)
+        }
         if (known != null && workspace.root(known.key).isDirectory) {
             openProjectInternal(known.key, false)
             page.value = Page.HOME
@@ -324,15 +341,15 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             val wanted = Regex("[A-Za-z0-9][A-Za-z0-9_.-]{2,}").findAll(prompt).map { it.value }
                 .filterNot { it.lowercase() in setOf("clone", "import", "repo", "repomu", "repository", "depo", "depomu", "klonla") }.toList()
             val matches = linkedSetOf<String>()
-            for (number in 1..6) {
+            for (number in 1..100) {
                 val batch = github.get("user/repos", token, number, mapOf("sort" to "updated")).jsonArray
                 batch.map { it.jsonObject }.filter { item -> wanted.any { item.str("name").equals(it, true) } }
                     .forEach { matches += it.str("full_name") }
                 if (batch.size < 30) break
-                if (number == 6) {
+                if (number == 100) {
                     repositories.value = matches.map { RemoteRepository.from(github.get("repos/$it", token).jsonObject) }
                     page.value = Page.REPOSITORIES
-                    error("Repository scan stopped at page 6. Confirm the repository in the picker or paste its full link.")
+                    error("Repository scan stopped at page 100. Confirm the repository in the picker or paste its full link.")
                 }
             }
             if (matches.size != 1) {
@@ -784,7 +801,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         val context = mutableListOf(Turn("user", combined, imageContext))
         var remaining = settings.context - roughTokens(combined) - imageContext.size * 1200 - settings.maxTokens - 128
         require(remaining >= 0) { "Input and output reservation exceed the model context; remove context or reduce the requested output." }
-        val preceding = if (existingUser && history.lastOrNull()?.role == "user") history.dropLast(1) else history
+        val retryMessage = if (existingUser) history.lastOrNull { it.role == "user" && it.body == prompt } else null
+        val preceding = if (retryMessage != null) history.filter { it.sequence < retryMessage.sequence } else history
         for (message in preceding.asReversed()) {
             remaining -= roughTokens(message.body) + 8
             if (remaining < 0) break
@@ -812,7 +830,9 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         var lastSave = 0L
         var outcome = "failed"
         try {
-            inference.stream(settings, secret.key, context, headers = secret.headers).collect { event ->
+            inference.stream(settings, secret.key, context, headers = secret.headers, retryRateLimit = true, onRateWait = { seconds ->
+                notice(localized("Provider rate limit. Retrying in ${seconds}s.", "Sağlayıcı kotası. ${seconds} sn sonra yeniden deneniyor."))
+            }).collect { event ->
                 when (event) {
                     is InferenceEvent.Text -> {
                         accumulator.append(event.value)
@@ -977,7 +997,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                     AutoAction.INSPECT, AutoAction.ASK -> AgentMode.ASK
                     else -> if (mode == AgentMode.AUTO) AgentMode.ASK else mode
                 }
-                val codex = execution != AgentMode.ASK || recognized == AutoAction.INSPECT && CodexRuntime.compatible(profile.settings)
+                val codex = resume || execution != AgentMode.ASK || recognized == AutoAction.INSPECT && CodexRuntime.compatible(profile.settings)
                 if (codex) require(name != null && CodexRuntime.compatible(profile.settings)) { "Open a project and select a Codex-compatible provider" }
                 val scopes = buildSet {
                     if (codex) add(SharingData.WORKSPACE) else add(SharingData.CHAT)

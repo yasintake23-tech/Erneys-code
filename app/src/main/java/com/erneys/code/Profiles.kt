@@ -52,7 +52,7 @@ class Profiles(private val prefs: Preferences, private val vault: Vault) {
             it.provider == profile.settings.provider && it.base() == profile.settings.base()
         } == true
         val existing = if (sameDestination) secret(profile) else ProfileSecret()
-        val next = ProfileSecret(key?.trim() ?: existing.key, headers ?: existing.headers)
+        val next = ProfileSecret(key?.let(::normalizeProviderKey) ?: existing.key, headers ?: existing.headers)
         validateHeaders(next.headers)
         vault.put("provider-${profile.id}", json.encodeToString(next))
         val retainCatalog = sameDestination && previous?.settings?.protocol == profile.settings.protocol && key == null && headers == null

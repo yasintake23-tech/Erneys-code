@@ -16,6 +16,9 @@ internal fun ModelCatalogList(profile: ProviderProfile, busy: Boolean, refresh: 
     var query by rememberSaveable(profile.id) { mutableStateOf("") }
     var onlyFavorites by rememberSaveable(profile.id) { mutableStateOf(false) }
     val catalog = profile.catalog
+    LaunchedEffect(profile.id, profile.catalogUpdatedAt) {
+        if (!busy && System.currentTimeMillis() - profile.catalogUpdatedAt > 24L * 60 * 60 * 1000) refresh()
+    }
     val matches = remember(catalog, query, onlyFavorites, profile.favoriteModels) {
         catalog.filter {
             (query.isBlank() || it.id.contains(query.trim(), true) || it.name.contains(query.trim(), true)) &&

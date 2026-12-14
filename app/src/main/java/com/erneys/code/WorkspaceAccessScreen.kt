@@ -97,6 +97,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
     var selectedBranch by remember { mutableStateOf("") }
     var query by rememberSaveable { mutableStateOf("") }
     var page by rememberSaveable { mutableIntStateOf(1) }
+    var globalSearch by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(account?.login) {
         if (account != null && repositories.isEmpty() && !working) vm.browseRepositories()
     }
@@ -105,12 +106,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
             Title(t("GitHub repositories", "GitHub depoları"),
                 t("Open the default branch or choose a branch. Clones use shallow history; LFS files remain pointers.",
                     "Varsayılan dalı açın veya başka bir dal seçin. Sığ klonlama kullanılır, LFS dosyaları işaretçi olarak kalır."))
-            Input(query, { query = it }, t("Filter this page or paste a GitHub link", "Bu sayfayı filtreleyin veya GitHub bağlantısı yapıştırın"))
+            Input(query, { query = it }, t("Search repositories or paste a GitHub link", "Depo arayın veya GitHub bağlantısı yapıştırın"))
             Controls {
                 if (account == null) TextButton(onClick = { vm.page.value = Page.GITHUB }) { Text(t("Connect GitHub", "GitHub’a bağlan")) }
-                TextButton(onClick = { vm.browseRepositories("", page) }, enabled = !working) { Text(t("Refresh", "Yenile")) }
-                TextButton(onClick = { vm.browseRepositories("", --page) }, enabled = page > 1 && !working) { Text(t("Previous", "Önceki")) }
-                TextButton(onClick = { vm.browseRepositories("", ++page) }, enabled = !working && repositories.size >= 30) { Text(t("Next", "Sonraki")) }
+                TextButton(onClick = { globalSearch = false; query = ""; page = 1; vm.browseRepositories() }, enabled = !working) { Text(t("Refresh", "Yenile")) }
+                TextButton(onClick = { globalSearch = true; vm.browseRepositories(query, 1) }, enabled = !working && query.isNotBlank() && !query.startsWith("https://")) { Text(t("Search all", "Tümünde ara")) }
+                TextButton(onClick = { vm.browseRepositories("", --page) }, enabled = !globalSearch && page > 1 && !working) { Text(t("Previous", "Önceki")) }
+                TextButton(onClick = { vm.browseRepositories("", ++page) }, enabled = !globalSearch && !working && repositories.size >= 30) { Text(t("Next", "Sonraki")) }
                 if (query.startsWith("https://github.com/")) {
                     Button(onClick = { vm.importFromPrompt(query) }, enabled = !working) { Text(t("Open from link", "Bağlantıyı aç")) }
                 }

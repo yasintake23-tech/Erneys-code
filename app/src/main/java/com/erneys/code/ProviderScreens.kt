@@ -61,7 +61,7 @@ import java.util.Locale
         ProfileForm(current, { edited = null }) { profile, key, headers ->
             vm.saveProfile(profile, key, headers)
             edited = null
-            showModels = profile
+            if (key != null || headers != null || profile.settings.model.isBlank() || profiles.none { it.id == profile.id }) showModels = profile
         }
         return
     }
@@ -193,7 +193,7 @@ import java.util.Locale
     var removeKey by remember { mutableStateOf(false) }
     var removeHeaders by remember { mutableStateOf(false) }
     var favorite by remember { mutableStateOf(profile.favorite) }
-    val detected = suggestedProvider(key.trim())
+    val detected = suggestedProvider(normalizeProviderKey(key))
     var expanded by remember { mutableStateOf(false) }
     var protocolMenu by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
@@ -242,10 +242,13 @@ import java.util.Locale
                 }
                 if (configuration.provider == Provider.BEDROCK) Input(configuration.region, { configuration = configuration.copy(region = it) }, t("AWS region", "AWS bölgesi"))
                 Input(configuration.endpoint, { configuration = configuration.copy(endpoint = it) }, t("HTTPS API base URL", "HTTPS API temel adresi"))
-                Input(configuration.model, { configuration = configuration.copy(model = it) }, t("Model ID", "Model kimliği"))
+                Input(configuration.model, { value ->
+                    if (value != configuration.model) configuration = configuration.copy(model = value, discoveredContext = null,
+                        discoveredOutput = null, imageInputEnabled = false, reasoning = "")
+                }, t("Model ID", "Model kimliği"))
                 OutlinedTextField(key, { value ->
                     key = value
-                    val inferred = suggestedProvider(value.trim())
+                    val inferred = suggestedProvider(normalizeProviderKey(value))
                     if (inferred != null && configuration.endpoint.isBlank() && configuration.model.isBlank() &&
                         configuration.provider != inferred && profile.catalog.isEmpty() && profile.settings.model.isBlank()) {
                         if (name == "Amazon Bedrock" || name == configuration.provider.name) name = inferred.name

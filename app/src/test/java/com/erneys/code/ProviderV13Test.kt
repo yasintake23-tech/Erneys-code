@@ -1,8 +1,8 @@
 package com.erneys.code
 
 import kotlinx.serialization.json.*
-import okhttp3.mockwebserver.MockResponse
-import okhttp3.mockwebserver.MockWebServer
+import okhttp3.*
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -38,6 +38,30 @@ class ProviderV13Test {
         assertTrue(isRateLimited(ProviderFailure("HTTP 429", 429, 20)))
         assertEquals(AutoAction.INSPECT, routeObvious("Repo ne hakkında", true, null))
         assertEquals(AutoAction.INSPECT, routeObvious("Repoyu analiz et", true, null))
+    }
+
+    @Test fun catalogFollowsGeminiPagesWithoutLeakingCredentials() {
+        val requested = mutableListOf<HttpUrl>()
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            requested += request.url
+            assertEquals("generativelanguage.googleapis.com", request.url.host)
+            assertEquals("synthetic-key", request.header("x-goog-api-key"))
+            val second = request.url.queryParameter("pageToken") == "second"
+            val body = if (!second) """{"models":[{"name":"models/a","supportedGenerationMethods":["generateContent"],"inputTokenLimit":12000}],"nextPageToken":"second"}"""
+                else """{"models":[{"name":"models/b","supportedGenerationMethods":["embedContent"]}]}"""
+            Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK")
+                .body(body.toResponseBody(media)).build()
+        }.build()
+        val models = Inference(http).discover(ProviderSettings(provider = Provider.GEMINI, protocol = Protocol.GEMINI), "synthetic-key")
+        assertEquals(listOf("a", "b"), models.map { it.id })
+        assertEquals(2, requested.size)
+        assertEquals(true, models[0].chatUsable)
+        assertEquals(false, models[1].chatUsable)
+        assertEquals("gsk_fixture", normalizeProviderKey("Bearer gsk_fixture"))
+        assertEquals(4L, ProviderFailure("rate", 429, 3, true).rateRetryDelay())
+        assertNull(ProviderFailure("quota", 429, 3600, true).rateRetryDelay())
+        assertNull(ProviderFailure("too large", 429, 1, false).rateRetryDelay())
     }
 
     @Test fun cloneFailureCategoriesAreStable() {

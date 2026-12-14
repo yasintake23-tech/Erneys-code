@@ -74,3 +74,5 @@ The successful V1.1 CI APK reported signing certificate SHA-256 47a1ffdd128d1016
 - Retry UI remembers a short provider/model cooldown and keeps the original conversation scoped; Agent retries do not append duplicate user messages.
 - Git clone supports anonymous public reads, authenticated retry, shallow-specific depth fallback, branch validation, progress and safe localized failure categories. Exact cause of the original device TransportException is unverified.
 - Native cache invalidates once because of the new transport retry patch; permanent signing remains mandatory. New Android unit and Rust regression tests are included; live Groq, live GitHub cloning, APK update and CI results must be verified separately.
+
+Follow-up: read-only Agent retries retain the native mode; direct chat retries at most one pre-stream rate-limit rejection, and explicit spending caps prevent extra attempts. Model switching clears stale limits/prices; model catalogs refresh on open when older than a day. Repository search spans accessible pages and branch reuse verifies the current checkout. Tests are included but final CI and physical-device results remain pending.
