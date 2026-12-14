@@ -98,7 +98,7 @@ internal fun Dashboard(vm: IdeModel) {
             ListItem(headlineContent = { Text(thread.title, maxLines = 1) },
                 supportingContent = thread.project?.let { { Text(it) } },
                 leadingContent = { Icon(Icons.Outlined.Face, null, tint = muted) },
-                modifier = Modifier.clickable(enabled = !busy) { vm.active.value = thread; vm.page.value = Page.CHAT },
+                modifier = Modifier.clickable(enabled = !busy) { vm.selectConversation(thread) },
                 colors = ListItemDefaults.colors(containerColor = surface))
         }
     }

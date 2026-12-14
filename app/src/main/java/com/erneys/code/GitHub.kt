@@ -50,6 +50,14 @@ class GitHub(private val http: OkHttpClient = safeHttp(), private val api: HttpU
         }
     }
 
+    fun branchInfo(repoName: String, branch: String, token: String): JsonObject {
+        val url = target("repos/${repo(repoName)}/branches").addPathSegment(branch).build()
+        return http.newCall(request(url, token, "GET", null)).execute().use {
+            checkGitHub(it)
+            json.parseToJsonElement(it.body!!.string()).jsonObject
+        }
+    }
+
     fun post(path: String, token: String, body: JsonObject = buildJsonObject {}): JsonElement? =
         http.newCall(request(target(path).build(), token, "POST", body)).execute().use {
             checkGitHub(it)
@@ -118,9 +126,20 @@ class GitHub(private val http: OkHttpClient = safeHttp(), private val api: HttpU
     }
 }
 
-class LocalGit(private val root: File) {
+class LocalGit(private val root: File, private val controlledRemote: File? = null) {
     private fun open() = Git.open(root)
     fun currentBranch(): String = open().use { it.repository.branch.orEmpty() }
+    fun head(): String = open().use { it.repository.resolve("HEAD")?.name().orEmpty() }
+    fun origin(): String = open().use { it.repository.config.getString("remote", "origin", "url").orEmpty() }
+    fun dirtyPaths(): Set<String> = open().use {
+        val status = it.status().call()
+        status.untracked + status.modified + status.missing + status.changed + status.added + status.removed + status.conflicting
+    }
+    fun stagedPaths(): Set<String> = open().use {
+        val status = it.status().call()
+        check(status.conflicting.isEmpty()) { "Resolve conflicts before committing" }
+        status.changed + status.added + status.removed
+    }
     fun branches() = open().use { git -> git.branchList().call().map { it.name.removePrefix("refs/heads/") } }
     fun status() = open().use { git ->
         val status = git.status().call()
@@ -168,6 +187,7 @@ class LocalGit(private val root: File) {
     private fun credentials(token: String) = UsernamePasswordCredentialsProvider("x-access-token", token)
     private fun remote(git: Git) {
         val origin = git.repository.config.getString("remote", "origin", "url").orEmpty()
+        if (controlledRemote != null && origin == controlledRemote.canonicalFile.toURI().toString()) return
         require(origin == "https://github.com/${GitHub().repo(origin)}.git") { "Only HTTPS GitHub remotes are supported" }
     }
     fun fetch(token: String, ctx: CoroutineContext) = open().use { git ->
@@ -179,12 +199,26 @@ class LocalGit(private val root: File) {
         git.pull().setRemote("origin").setCredentialsProvider(credentials(token)).setProgressMonitor(monitor(ctx))
             .setFastForward(org.eclipse.jgit.api.MergeCommand.FastForwardMode.FF_ONLY).call().toString()
     }
-    fun push(token: String, ctx: CoroutineContext): String = open().use { git ->
+    fun remoteHead(token: String, branch: String, ctx: CoroutineContext): String = open().use { git ->
+        remote(git)
+        Git.lsRemoteRepository().setRemote(origin()).setHeads(true).setCredentialsProvider(credentials(token))
+            .setTimeout(20).call().firstOrNull { it.name == "refs/heads/$branch" }?.objectId?.name().orEmpty()
+            .also { ctx.ensureActive() }
+    }
+    fun push(token: String, ctx: CoroutineContext, expectedRemote: String? = null): String = open().use { git ->
         remote(git)
         val branch = git.repository.fullBranch
         require(branch.startsWith("refs/heads/")) { "Checkout a local branch first" }
-        val updates = git.push().setRemote("origin").setRefSpecs(org.eclipse.jgit.transport.RefSpec("$branch:$branch"))
-            .setCredentialsProvider(credentials(token)).setProgressMonitor(monitor(ctx)).call().flatMap { it.remoteUpdates }
+        val refSpec = org.eclipse.jgit.transport.RefSpec("$branch:$branch")
+        val command = git.push().setRemote("origin").setRefSpecs(refSpec)
+            .setCredentialsProvider(credentials(token)).setProgressMonitor(monitor(ctx))
+        if (expectedRemote != null) {
+            val remoteHead = remoteHead(token, branch.removePrefix("refs/heads/"), ctx)
+            check(remoteHead == expectedRemote) { "Remote branch changed; synchronize before pushing" }
+            // The push remains non-forced. A racing update also fails the remote lease.
+            command.setRefLeaseSpecs(org.eclipse.jgit.transport.RefLeaseSpec(branch, expectedRemote.ifEmpty { org.eclipse.jgit.lib.ObjectId.zeroId().name() }))
+        }
+        val updates = command.call().flatMap { it.remoteUpdates }
         check(updates.isNotEmpty() && updates.all { it.status.name in setOf("OK", "UP_TO_DATE") }) {
             "Push rejected: ${updates.joinToString { it.status.name }}"
         }
@@ -192,10 +226,11 @@ class LocalGit(private val root: File) {
     }
 
     companion object {
-        fun clone(repo: String, target: File, token: String, ctx: CoroutineContext) {
+        fun clone(repo: String, target: File, token: String, ctx: CoroutineContext, branch: String? = null, onProgress: (String) -> Unit = {}) {
             val name = GitHub().repo(repo)
             val cmd = Git.cloneRepository().setURI("https://github.com/$name.git").setDirectory(target)
-                .setNoTags().setCloneAllBranches(false).setDepth(1).setProgressMonitor(monitor(ctx))
+                .setNoTags().setCloneAllBranches(false).setDepth(1).setProgressMonitor(monitor(ctx, onProgress))
+            if (!branch.isNullOrBlank()) cmd.setBranch("refs/heads/$branch").setBranchesToClone(listOf("refs/heads/$branch"))
             if (token.isNotBlank()) cmd.setCredentialsProvider(UsernamePasswordCredentialsProvider("x-access-token", token))
             cmd.call().close()
         }
@@ -206,10 +241,27 @@ private class BoundedDiff : ByteArrayOutputStream() {
     override fun write(b: Int) { if (size() < 160_000) super.write(b) }
     override fun write(b: ByteArray, off: Int, len: Int) { super.write(b, off, minOf(len, 160_000 - size())) }
 }
-private fun monitor(ctx: CoroutineContext) = object : ProgressMonitor {
+private fun monitor(ctx: CoroutineContext, onProgress: (String) -> Unit = {}) = object : ProgressMonitor {
+    private var task = ""
+    private var total = 0
+    private var count = 0
+    private var last = 0L
     override fun start(totalTasks: Int) = Unit
-    override fun beginTask(title: String, totalWork: Int) = Unit
-    override fun update(completed: Int) { ctx.ensureActive() }
+    override fun beginTask(title: String, totalWork: Int) {
+        task = title
+        total = totalWork
+        count = 0
+        onProgress(title)
+    }
+    override fun update(completed: Int) {
+        ctx.ensureActive()
+        count += completed
+        val now = System.currentTimeMillis()
+        if (now - last > 400) {
+            last = now
+            onProgress(if (total > 0) "$task · $count/$total" else "$task · $count")
+        }
+    }
     override fun endTask() = Unit
     override fun isCancelled() = runCatching { ctx.ensureActive() }.isFailure
     override fun showDuration(enabled: Boolean) = Unit

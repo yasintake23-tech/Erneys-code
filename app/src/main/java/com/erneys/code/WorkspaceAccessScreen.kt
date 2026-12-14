@@ -1,0 +1,160 @@
+package com.erneys.code
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+
+@Composable internal fun DevelopmentPolicy.label() = when (this) {
+    DevelopmentPolicy.MANUAL -> t("Manual", "Elle onay")
+    DevelopmentPolicy.TRUSTED -> t("Trusted", "Güvenilen")
+    DevelopmentPolicy.AUTONOMOUS -> t("Autonomous", "Otonom")
+}
+
+@Composable internal fun AutoAction.label() = when (this) {
+    AutoAction.ASK -> t("Ask", "Sor")
+    AutoAction.INSPECT -> t("Inspect", "İncele")
+    AutoAction.PLAN -> t("Plan", "Planla")
+    AutoAction.AGENT -> t("Agent", "Ajan")
+    AutoAction.REVIEW -> t("Review", "İnceleme")
+    AutoAction.IMPORT -> t("Import", "İçe aktar")
+}
+
+@Composable internal fun PolicyEditor(vm: IdeModel, project: String, saved: WorkspacePolicy, close: () -> Unit) {
+    val branch by vm.branch.collectAsStateWithLifecycle()
+    val association by vm.association.collectAsStateWithLifecycle()
+    var mode by rememberSaveable(saved) { mutableStateOf(saved.mode) }
+    var allowDelete by rememberSaveable(saved) { mutableStateOf(saved.allowDelete) }
+    var allowCommit by rememberSaveable(saved) { mutableStateOf(saved.allowCommit) }
+    var allowPush by rememberSaveable(saved) { mutableStateOf(saved.allowPush) }
+    var allowCi by rememberSaveable(saved) { mutableStateOf(saved.allowCi) }
+    var requests by rememberSaveable(saved) { mutableStateOf(saved.inferenceRequests.toString()) }
+    var minutes by rememberSaveable(saved) { mutableStateOf(saved.minutes.toString()) }
+    var pushes by rememberSaveable(saved) { mutableStateOf(saved.pushes.toString()) }
+    val slug = association?.slug.orEmpty()
+    SheetColumn(t("Workspace permissions", "Çalışma alanı izinleri")) {
+        if (project.isBlank()) Text(t("Open a project to change its execution policy.", "Yürütme politikasını değiştirmek için proje açın."))
+        else {
+            Text(listOf(project, slug, branch).filter(String::isNotBlank).joinToString(" · "), color = muted)
+            DevelopmentPolicy.entries.forEach { value ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    RadioButton(selected = value == mode, onClick = { mode = value },
+                        enabled = value != DevelopmentPolicy.AUTONOMOUS || slug.isNotBlank() && branch.isNotBlank())
+                    Text(value.label())
+                }
+            }
+            if (mode == DevelopmentPolicy.MANUAL) Text(t("File changes remain proposals until approved.", "Dosya değişiklikleri onaylanana kadar öneri olarak kalır."))
+            else {
+                Text(t("Scoped edits are applied immediately with checkpoints.", "Kapsam içindeki düzenlemeler kontrol noktasıyla hemen uygulanır."))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(allowDelete, { allowDelete = it })
+                    Text(t("Allow deletion and movement of regular files", "Normal dosyaların silinmesine ve taşınmasına izin ver"))
+                }
+            }
+            if (mode == DevelopmentPolicy.AUTONOMOUS) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(allowCommit, { allowCommit = it; if (!it) allowPush = false })
+                    Text(t("Commit task-owned changes", "Göreve ait değişiklikleri commit et"))
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(allowPush, { allowPush = it }, enabled = allowCommit)
+                    Text(t("Push to this non-default, unprotected branch", "Bu korumasız ve varsayılan olmayan dala push et"))
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(allowCi, { allowCi = it }, enabled = slug.isNotBlank())
+                Text(t("Allow reading this repository’s GitHub Actions logs", "Bu deponun GitHub Actions günlüklerini okumaya izin ver"))
+            }
+            if (mode == DevelopmentPolicy.AUTONOMOUS && allowPush) Input(pushes, { pushes = it }, t("Push budget per task", "Görev başına push bütçesi"))
+            Input(requests, { requests = it }, t("Maximum inference requests", "En fazla model isteği"))
+            Input(minutes, { minutes = it }, t("Task time budget (minutes)", "Görev süre bütçesi (dakika)"))
+            Button(onClick = {
+                vm.saveWorkspacePolicy(WorkspacePolicy(mode, slug, branch, allowDelete, mode == DevelopmentPolicy.AUTONOMOUS && allowCommit,
+                    mode == DevelopmentPolicy.AUTONOMOUS && allowCommit && allowPush, requests.toInt(), minutes.toInt(), pushes.toInt(), allowCi))
+                close()
+            }, enabled = (requests.toIntOrNull() ?: 0) in 1..256 && (minutes.toIntOrNull() ?: 0) in 1..30 && (pushes.toIntOrNull() ?: 0) in 1..5) {
+                Text(t("Save policy for this scope", "Bu kapsam için politikayı kaydet"))
+            }
+        }
+        TextButton(onClick = { vm.revokeSharing(); close() }) { Text(t("Revoke remembered provider sharing", "Kayıtlı sağlayıcı paylaşım izinlerini kaldır")) }
+    }
+}
+
+@Composable internal fun RepositoryPicker(vm: IdeModel) {
+    val repositories by vm.repositories.collectAsStateWithLifecycle()
+    val local by vm.projectAssociations.collectAsStateWithLifecycle()
+    val branches by vm.repositoryBranches.collectAsStateWithLifecycle()
+    val working by vm.reading.collectAsStateWithLifecycle()
+    val progress by vm.repositoryProgress.collectAsStateWithLifecycle()
+    val account by vm.gitAccount.collectAsStateWithLifecycle()
+    var chosen by remember { mutableStateOf<RemoteRepository?>(null) }
+    var selectedBranch by remember { mutableStateOf("") }
+    var query by rememberSaveable { mutableStateOf("") }
+    var page by rememberSaveable { mutableIntStateOf(1) }
+    LaunchedEffect(account?.login) {
+        if (account != null && repositories.isEmpty() && !working) vm.browseRepositories()
+    }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+        item {
+            Title(t("GitHub repositories", "GitHub depoları"),
+                t("Open the default branch or choose a branch. Clones use shallow history; LFS files remain pointers.",
+                    "Varsayılan dalı açın veya başka bir dal seçin. Sığ klonlama kullanılır, LFS dosyaları işaretçi olarak kalır."))
+            Input(query, { query = it }, t("Filter this page or paste a GitHub link", "Bu sayfayı filtreleyin veya GitHub bağlantısı yapıştırın"))
+            Controls {
+                if (account == null) TextButton(onClick = { vm.page.value = Page.GITHUB }) { Text(t("Connect GitHub", "GitHub’a bağlan")) }
+                TextButton(onClick = { vm.browseRepositories("", page) }, enabled = !working) { Text(t("Refresh", "Yenile")) }
+                TextButton(onClick = { vm.browseRepositories("", --page) }, enabled = page > 1 && !working) { Text(t("Previous", "Önceki")) }
+                TextButton(onClick = { vm.browseRepositories("", ++page) }, enabled = !working && repositories.size >= 30) { Text(t("Next", "Sonraki")) }
+                if (query.startsWith("https://github.com/")) {
+                    Button(onClick = { vm.importFromPrompt(query) }, enabled = !working) { Text(t("Open from link", "Bağlantıyı aç")) }
+                }
+            }
+            if (progress.isNotBlank()) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                Text(progress, color = muted)
+                TextButton(onClick = vm::cancelOperation) { Text(t("Cancel clone", "Klonlamayı iptal et")) }
+            }
+        }
+        items(repositories.filter { query.isBlank() || it.slug.contains(query.trim(), true) || it.description.contains(query.trim(), true) },
+            key = { it.slug }) { repo ->
+            val existing = local.entries.firstOrNull { it.value.slug == repo.slug && it.value.branch == repo.defaultBranch }
+            Block {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (repo.avatar.isNotBlank()) GitHubAvatar(repo.avatar)
+                    Text(repo.slug, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                    Text(if (repo.privateRepository) t("Private", "Özel") else t("Public", "Herkese açık"), color = muted)
+                }
+                if (repo.description.isNotBlank()) Text(repo.description, color = muted)
+                Text(listOf(repo.language, repo.defaultBranch, repo.updated.take(10)).filter(String::isNotBlank).joinToString(" · "), color = muted)
+                Controls {
+                    FilledTonalButton(onClick = { if (existing != null) vm.openProject(existing.key) else vm.importRepository(repo) },
+                        enabled = !working) { Text(if (existing != null) t("Open local project", "Yerel projeyi aç") else t("Open project", "Projeyi aç")) }
+                    TextButton(onClick = { chosen = repo; selectedBranch = repo.defaultBranch; vm.repositoryBranches(repo) },
+                        enabled = !working) { Text(t("Choose branch", "Dal seç")) }
+                }
+            }
+        }
+    }
+    chosen?.let { repo ->
+        AlertDialog(onDismissRequest = { chosen = null }, title = { Text(repo.slug) }, text = {
+            Column {
+                Input(selectedBranch, { selectedBranch = it }, t("Branch name", "Dal adı"))
+                LazyColumn(Modifier.heightIn(max = 240.dp)) {
+                    items((listOf(repo.defaultBranch) + branches).filter(String::isNotBlank).distinct()) { branch ->
+                        TextButton(onClick = { selectedBranch = branch }) { Text(branch) }
+                    }
+                }
+            }
+        }, confirmButton = {
+            Button(onClick = { vm.importRepository(repo, selectedBranch); chosen = null }, enabled = selectedBranch.isNotBlank() && !working) {
+                Text(t("Open project", "Projeyi aç"))
+            }
+        })
+    }
+}

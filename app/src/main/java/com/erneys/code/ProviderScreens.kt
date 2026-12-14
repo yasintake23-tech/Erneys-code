@@ -156,7 +156,9 @@ import java.util.Locale
                             supportingContent = { Text(model.contextWindow?.let { t("$it context tokens", "$it bağlam tokenı") } ?: t("Context length unreported", "Bağlam uzunluğu bildirilmedi")) },
                             modifier = Modifier.clickable {
                                 edited = profile.copy(settings = profile.settings.copy(model = model.id,
-                                    context = model.contextWindow?.coerceIn(512, 200000) ?: profile.settings.context))
+                                    context = model.contextWindow?.coerceIn(512, 2_000_000) ?: profile.settings.context,
+                                    discoveredContext = model.contextWindow?.coerceIn(512, 2_000_000),
+                                    discoveredOutput = model.outputLimit))
                                 showModels = null
                             })
                     }
@@ -223,7 +225,7 @@ import java.util.Locale
                         DropdownMenu(expanded, { expanded = false }) {
                             Provider.entries.forEach { provider ->
                                 DropdownMenuItem(text = { Text(provider.name.replace('_', ' ')) }, onClick = {
-                                    configuration = configuration.copy(provider = provider, endpoint = "", model = "")
+                                    configuration = configuration.copy(provider = provider, endpoint = "", model = "", discoveredContext = null, discoveredOutput = null)
                                     configuration = configuration.copy(protocol = configuration.protocols().first())
                                     expanded = false
                                 })
@@ -263,6 +265,14 @@ import java.util.Locale
                     label = { Text("Custom headers, one Name: value per line") }, visualTransformation = PasswordVisualTransformation())
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(removeHeaders, { removeHeaders = it }); Text("Remove stored custom headers")
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(configuration.autoContext, { configuration = configuration.copy(autoContext = it) })
+                    Text(t("Use documented or discovered context window", "Belgelenen veya keşfedilen bağlam penceresini kullan"))
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(configuration.autoOutput, { configuration = configuration.copy(autoOutput = it) })
+                    Text(t("Use documented or discovered output limit", "Belgelenen veya keşfedilen çıktı sınırını kullan"))
                 }
                 Input(context, { context = it }, t("Context window", "Bağlam penceresi"))
                 Input(max, { max = it }, t("Maximum output tokens", "En fazla çıktı tokenı"))

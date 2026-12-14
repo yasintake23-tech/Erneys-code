@@ -57,6 +57,10 @@ import java.util.Locale
     LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
             Title(stringResource(R.string.projects), t("Local workspaces and GitHub repositories", "Yerel çalışma alanları ve GitHub depoları"))
+            FilledTonalButton(onClick = { vm.page.value = Page.REPOSITORIES }) {
+                Text(t("GitHub repositories", "GitHub depoları"))
+            }
+
             Spacer(Modifier.height(12.dp))
             Input(name, { name = it }, t("Project name", "Proje adı"))
             Controls {

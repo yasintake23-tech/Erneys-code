@@ -35,6 +35,10 @@ enum class Protocol { RESPONSES, CHAT, MESSAGES, CONVERSE, GEMINI }
 data class ProviderSettings(
     val provider: Provider = Provider.BEDROCK,
     val imageInputEnabled: Boolean = false,
+    val autoContext: Boolean = false,
+    val autoOutput: Boolean = false,
+    val discoveredContext: Int? = null,
+    val discoveredOutput: Int? = null,
     val protocol: Protocol = Protocol.RESPONSES,
     val region: String = "us-east-1",
     val endpoint: String = "",
@@ -94,7 +98,7 @@ data class ProviderSettings(
     fun validate(requireModel: Boolean = true) {
         base()
         require((!requireModel || model.isNotBlank()) && model.length <= 512 && model.none(Char::isISOControl)) { "Enter a documented model ID" }
-        require(maxTokens in 1..65536 && timeout in 5..600 && context in 512..200000)
+        require(maxTokens in 1..262144 && timeout in 5..600 && context in 512..2000000)
         require(temperature == null || temperature.isFinite() && temperature in 0.0..2.0 &&
             (protocol !in listOf(Protocol.MESSAGES, Protocol.CONVERSE) || temperature <= 1.0))
         require(reasoning in listOf("", "none", "minimal", "low", "medium", "high", "xhigh"))
@@ -106,6 +110,16 @@ data class ProviderSettings(
 
 @Serializable
 data class Turn(val role: String, val text: String, val images: List<PromptImage> = emptyList())
+
+// Groq publishes these limits for its hosted GPT OSS models. An arbitrary model
+// ID does not imply a window or an output allowance.
+internal fun ProviderSettings.effectiveLimits(): ProviderSettings {
+    val documented = provider == Provider.GROQ && model in setOf("openai/gpt-oss-120b", "openai/gpt-oss-20b")
+    val window = if (autoContext) discoveredContext ?: if (documented) 131_072 else context else context
+    val advertised = if (autoOutput) discoveredOutput ?: if (documented) 65_536 else maxTokens else maxTokens
+    val output = if (autoOutput) minOf(advertised, (window - 256).coerceAtLeast(1)) else advertised
+    return copy(context = window, maxTokens = output)
+}
 
 internal fun ProviderSettings.canAttachImages() = imageInputEnabled
 internal fun ProviderSettings.reasoningOptions(): List<String> = when {
@@ -153,7 +167,7 @@ internal val media = "application/json".toMediaType()
 internal fun safeHttp() = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
     .retryOnConnectionFailure(false).build()
 
-data class DiscoveredModel(val id: String, val contextWindow: Int?)
+data class DiscoveredModel(val id: String, val contextWindow: Int?, val outputLimit: Int? = null)
 
 class Inference(private val http: OkHttpClient = safeHttp()) {
     private fun auth(s: ProviderSettings, key: String, headers: Map<String, String>): Request.Builder {
@@ -219,7 +233,7 @@ class Inference(private val http: OkHttpClient = safeHttp()) {
                 }
                 Protocol.CHAT -> {
                     put("model", s.model); put("messages", plain(turns)); put("stream", stream)
-                    put(if (s.provider == Provider.OPENAI) "max_completion_tokens" else "max_tokens", s.maxTokens)
+                    put(if (s.provider in setOf(Provider.OPENAI, Provider.GROQ)) "max_completion_tokens" else "max_tokens", s.maxTokens)
                     if (stream && s.provider in listOf(Provider.OPENAI, Provider.BEDROCK, Provider.OPENROUTER)) putJsonObject("stream_options") { put("include_usage", true) }
                     s.temperature?.let { put("temperature", it) }
                     if (s.reasoning.isNotBlank()) put("reasoning_effort", s.reasoning)
@@ -288,7 +302,9 @@ class Inference(private val http: OkHttpClient = safeHttp()) {
                 val name = model.str("id").ifBlank { model.str("name").removePrefix("models/") }
                 val context = listOf("context_length", "context_window", "inputTokenLimit", "max_context_length")
                     .firstNotNullOfOrNull { key -> model.num(key)?.takeIf { it in 1..Int.MAX_VALUE }?.toInt() }
-                name.takeIf(String::isNotBlank)?.let { DiscoveredModel(it, context) }
+                val output = listOf("max_output_tokens", "outputTokenLimit", "max_completion_tokens")
+                    .firstNotNullOfOrNull { key -> model.num(key)?.takeIf { it in 1..262_144 }?.toInt() }
+                name.takeIf(String::isNotBlank)?.let { DiscoveredModel(it, context?.coerceAtMost(2_000_000), output) }
             }
         }
     }

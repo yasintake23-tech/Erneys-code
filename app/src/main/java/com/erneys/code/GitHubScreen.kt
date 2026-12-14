@@ -63,13 +63,13 @@ internal fun GitHubConnection(vm: IdeModel) {
             Text(t("Repository access", "Depo erişimi"), style = MaterialTheme.typography.titleMedium)
             Text(t("Select the repository owner and only the repositories you need. Grant Contents read for clone and browse, Contents write for push, and Actions read for jobs and artifacts.",
                 "Depo sahibini ve yalnızca ihtiyacınız olan depoları seçin. Klonlama ve görüntüleme için Contents okuma, push için Contents yazma, görevler ve dosyalar için Actions okuma izni verin."), color = muted)
-            if (account != null) TextButton(onClick = { vm.page.value = Page.PROJECTS }) { Text(t("List accessible repositories", "Erişilebilir depoları listele")) }
+            if (account != null) TextButton(onClick = { vm.page.value = Page.REPOSITORIES }) { Text(t("List accessible repositories", "Erişilebilir depoları listele")) }
         }
     }
 }
 
 @Composable
-private fun GitHubAvatar(url: String) {
+internal fun GitHubAvatar(url: String) {
     val image by produceState<android.graphics.Bitmap?>(null, url) {
         value = withContext(Dispatchers.IO) { runCatching {
             val parsed = url.toHttpUrlOrNull()?.takeIf { it.isHttps && it.host == "avatars.githubusercontent.com" } ?: return@runCatching null

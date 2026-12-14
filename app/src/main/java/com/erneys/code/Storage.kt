@@ -64,7 +64,10 @@ data class Usage(
     val timestamp: Long = System.currentTimeMillis(),
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val profileId: String? = null,
-    @ColumnInfo(defaultValue = "0") val reasoning: Long = 0
+    @ColumnInfo(defaultValue = "0") val reasoning: Long = 0,
+    val projectName: String? = null,
+    @ColumnInfo(defaultValue = "''") val outcome: String = "",
+    @ColumnInfo(defaultValue = "0") val measured: Boolean = false
 )
 
 @Dao
@@ -106,7 +109,15 @@ internal val workspaceMigration = object : Migration(2, 3) {
     }
 }
 
-@Database(entities = [Conversation::class, Message::class, Usage::class], version = 3, exportSchema = true)
+internal val analyticsMigration = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE usage ADD COLUMN projectName TEXT")
+        db.execSQL("ALTER TABLE usage ADD COLUMN outcome TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE usage ADD COLUMN measured INTEGER NOT NULL DEFAULT 0")
+    }
+}
+
+@Database(entities = [Conversation::class, Message::class, Usage::class], version = 4, exportSchema = true)
 abstract class IdeDatabase : RoomDatabase() {
     abstract fun dao(): IdeDao
 }

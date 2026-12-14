@@ -218,40 +218,6 @@ import java.util.Locale
     confirm?.let { Confirm(confirmText, { confirm = null }, it) }
 }
 
-@Composable internal fun UsageScreen(vm: IdeModel) {
-    val usage by vm.usage.collectAsStateWithLifecycle()
-    val profile by vm.selected.collectAsStateWithLifecycle()
-    val clock = java.time.ZoneId.systemDefault()
-    val day = java.time.LocalDate.now().atStartOfDay(clock).toInstant().toEpochMilli()
-    val month = java.time.LocalDate.now().withDayOfMonth(1).atStartOfDay(clock).toInstant().toEpochMilli()
-    val profileSpending = usage.filter { it.profileId == profile?.id && it.profileId != null }.sumOf { it.usd ?: 0.0 }
-    fun money(value: Double) = String.format(Locale.US, "\$%.5f", value)
-    LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        item {
-            Title(stringResource(R.string.usage), t("Device-recorded estimates from configured prices", "Ayarlanan fiyatlara göre cihazda kaydedilen tahminler"))
-            Block {
-                Text("${usage.size} requests · ${usage.sumOf { it.input }} input · ${usage.sumOf { it.output }} output tokens")
-                Text("${usage.sumOf { it.cached }} cached input · ${usage.sumOf { it.reasoning }} reasoning tokens reported")
-                Text("Today ${money(usage.filter { it.timestamp >= day }.sumOf { it.usd ?: 0.0 })}")
-                Text("This month ${money(usage.filter { it.timestamp >= month }.sumOf { it.usd ?: 0.0 })}")
-                profile?.settings?.startingCredit?.let { Text("Estimated remaining manual credit ${money(it - profileSpending)}", color = mint) }
-                Text("AWS billing balance is not queried.", color = muted)
-            }
-        }
-        items(usage.groupBy { "${it.provider} / ${it.model}" }.entries.toList()) { (model, records) ->
-            Block {
-                Text(model, color = mint)
-                Text("${records.size} requests · ${money(records.sumOf { it.usd ?: 0.0 })} estimated")
-            }
-        }
-        items(usage.take(125), key = { it.id }) { value ->
-            ListItem(headlineContent = { Text(value.model) }, supportingContent = {
-                Text("${value.input} in / ${value.output} out · ${value.usd?.let(::money) ?: t("Pricing unavailable", "Fiyat bilgisi yok")}")
-            })
-        }
-    }
-}
-
 @Composable private fun localActivityStatus(status: String): String = status.split(" · ").map {
     when (it) {
         "queued" -> t("Queued", "Sırada")

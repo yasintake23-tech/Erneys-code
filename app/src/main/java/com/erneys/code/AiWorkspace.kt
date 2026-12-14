@@ -38,9 +38,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
-private enum class AiSheet { HISTORY, ATTACH, MODE, MODEL, THINK, ARTIFACTS, MEMORY }
-internal fun AgentMode.isCodexMode() = this != AgentMode.ASK
+private enum class AiSheet { HISTORY, ATTACH, MODE, MODEL, THINK, ARTIFACTS, MEMORY, PROJECT, PERMISSIONS }
+internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMode.AUTO
 @Composable internal fun AgentMode.label() = when (this) {
+    AgentMode.AUTO -> t("Auto", "Otomatik")
     AgentMode.ASK -> t("Ask", "Sor")
     AgentMode.PLAN -> t("Plan", "Planla")
     AgentMode.AGENT -> t("Agent", "Ajan")
@@ -60,12 +61,19 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK
     val prompt by vm.composer.collectAsStateWithLifecycle()
     val mode by vm.composerMode.collectAsStateWithLifecycle()
     val attachments by vm.pendingAttachments.collectAsStateWithLifecycle()
-    val busy by vm.working.collectAsStateWithLifecycle()
+    val working by vm.working.collectAsStateWithLifecycle()
+    val routing by vm.routing.collectAsStateWithLifecycle()
+    val busy = working || routing
+    val permission by vm.projectPolicy.collectAsStateWithLifecycle()
+    val request by vm.authorization.collectAsStateWithLifecycle()
+    val detected by vm.autoAction.collectAsStateWithLifecycle()
+    val projects by vm.projects.collectAsStateWithLifecycle()
     val failed by vm.lastRequestFailed.collectAsStateWithLifecycle()
     val agent by vm.agentConversation.collectAsStateWithLifecycle()
     val agentText by vm.agentText.collectAsStateWithLifecycle()
     val changes by vm.changes.collectAsStateWithLifecycle()
     val checkpoints by vm.checkpointList.collectAsStateWithLifecycle()
+    val audit by vm.projectAudit.collectAsStateWithLifecycle()
     val logs by vm.textOutput.collectAsStateWithLifecycle()
     var overrideProfile by rememberSaveable { mutableStateOf("") }
     val profile = profiles.firstOrNull { it.id == overrideProfile }
@@ -98,11 +106,10 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK
         if (uri != null) conversation?.let { vm.exportConversation(it, uri, true) }
     }
     val missingVision = attachments.any(Attachment::image) && (profile?.settings?.canAttachImages() != true || mode.isCodexMode())
-    val supported = profile != null && profile.settings.model.isNotBlank() &&
+    val canImport = mode == AgentMode.AUTO && routeObvious(prompt, project.isNotBlank(), null) == AutoAction.IMPORT
+    val supported = canImport || profile != null && profile.settings.model.isNotBlank() &&
         (!mode.isCodexMode() || project.isNotBlank() && CodexRuntime.compatible(profile.settings))
     val levels = profile?.settings?.reasoningOptions().orEmpty()
-    val destination = profile?.name.orEmpty()
-    val share = t("Send selected context and relevant messages to $destination?", "Seçili bağlam ve ilgili mesajlar $destination sağlayıcısına gönderilsin mi?")
     LaunchedEffect(profile?.id) { think = null }
     LaunchedEffect(visible.size, showingAgent) {
         if (visible.isNotEmpty() && !list.isScrollInProgress) {
@@ -111,15 +118,10 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK
     }
 
     fun send(value: String, revision: Long? = null, existing: Boolean = false, extras: List<Attachment> = attachments) {
-        val selected = profile ?: return
         val effort = think?.takeIf { it in levels }.orEmpty()
-        val configured = if (think == null) selected else selected.copy(settings = selected.settings.copy(reasoning = effort))
-        val execution = mode
-        confirm = share to {
-            if (execution.isCodexMode()) vm.agent(value, execution, approved = configured, attachments = extras)
-            else vm.send(value, revision, existing, configured, extras)
-            if (!existing) { vm.changeComposer(""); edit = null }
-        }
+        val configured = if (think == null) profile else profile?.let { it.copy(settings = it.settings.copy(reasoning = effort)) }
+        vm.submit(value, mode, configured, extras, revision, existing)
+        edit = null
     }
 
     Column(Modifier.fillMaxSize().imePadding()) {
@@ -143,7 +145,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK
                     DropdownMenuItem(text = { Text(t("Memory & summaries", "Bellek ve özetler")) }, onClick = { menu = false; sheet = AiSheet.MEMORY })
                     if (mode.isCodexMode() && prompt.isNotBlank() && attachments.isEmpty() && supported) {
                         val resume = t("Resume a prior Codex session", "Önceki Codex oturumunu sürdür")
-                        val question = t("Resume the saved workspace session on $destination?", "$destination sağlayıcısındaki kayıtlı çalışma alanı oturumu sürdürülsün mü?")
+                        val question = t("Resume the saved workspace session on ${profile?.name.orEmpty()}?", "${profile?.name.orEmpty()} sağlayıcısındaki kayıtlı çalışma alanı oturumu sürdürülsün mü?")
                         DropdownMenuItem(text = { Text(resume) }, enabled = !busy, onClick = {
                             menu = false
                             confirm = question to { vm.resumeAgent(prompt, mode, profile) }
@@ -165,6 +167,14 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK
                     }
                 }
             }
+        }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = { sheet = AiSheet.PROJECT }, enabled = !busy, modifier = Modifier.weight(1f)) {
+                Text(project.ifBlank { t("Choose project", "Proje seç") } + " ▾", maxLines = 1)
+            }
+            TextButton(onClick = { sheet = AiSheet.PERMISSIONS }, enabled = !busy) { Text(permission.mode.label()) }
+            if (mode == AgentMode.AUTO && detected != null) Text(detected?.label().orEmpty(), color = muted,
+                style = MaterialTheme.typography.labelSmall)
         }
         HorizontalDivider(color = border)
         Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -188,7 +198,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK
                     }, {
                         val last = messages.lastOrNull { it.sequence < item.sequence && it.role == "user" }
                         if (last != null) send(last.body, item.sequence, true, attachmentList(last.attachments))
-                    }, busy, item.role == "assistant" && item == visible.lastOrNull() && item.execution.isBlank() && mode == AgentMode.ASK && profile != null)
+                    }, busy, item.role == "assistant" && item == visible.lastOrNull() && item.execution.isBlank() && mode in setOf(AgentMode.ASK, AgentMode.AUTO) && profile != null)
                 }
                 if (showingAgent) item("timeline") {
                     AgentTimeline(vm) { sheet = AiSheet.ARTIFACTS }
@@ -217,21 +227,29 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK
 
     sheet?.let { state -> ModalBottomSheet(onDismissRequest = { sheet = null }, containerColor = surface) {
         when (state) {
+            AiSheet.PROJECT -> SheetColumn(t("Projects", "Projeler")) {
+                projects.forEach { name ->
+                    SheetChoice(name, null, project == name) { vm.openProject(name, Page.CHAT); sheet = null }
+                }
+                TextButton(onClick = { vm.page.value = Page.REPOSITORIES; sheet = null }) { Text(t("Open a GitHub repository", "GitHub deposu aç")) }
+            }
+            AiSheet.PERMISSIONS -> PolicyEditor(vm, project, permission) { sheet = null }
             AiSheet.HISTORY -> Column(Modifier.padding(horizontal = 18.dp)) {
                 Title(t("Conversation history", "Sohbet geçmişi"))
                 Input(search, { search = it }, t("Search conversations", "Sohbetlerde ara"))
                 TextButton(onClick = { archive = !archive }) { Text(if (archive) t("Show active", "Etkin sohbetleri göster") else t("Show archived", "Arşivi göster")) }
                 LazyColumn(Modifier.heightIn(max = 415.dp)) {
-                    items(conversations.filter { it.archived == archive && it.title.contains(search, true) }, key = { it.id }) { entry ->
+                    items(conversations.filter { it.project == project.ifBlank { null } && it.archived == archive && it.title.contains(search, true) }, key = { it.id }) { entry ->
                         ListItem(headlineContent = { Text(entry.title) },
                             leadingContent = if (entry.pinned) ({ Icon(Icons.Outlined.Star, null, tint = mint) }) else null,
-                            modifier = Modifier.clickable(enabled = !busy) { vm.active.value = entry; sheet = null })
+                            modifier = Modifier.clickable(enabled = !busy) { vm.selectConversation(entry); sheet = null })
                     }
                 }
             }
             AiSheet.MODE -> SheetColumn(t("Mode", "Mod")) {
                 AgentMode.entries.forEach { choice ->
                     val details = when (choice) {
+                        AgentMode.AUTO -> t("Route the request automatically", "İsteği otomatik yönlendir")
                         AgentMode.ASK -> t("Questions and explanations", "Sorular ve açıklamalar")
                         AgentMode.PLAN -> t("Inspect and draft a plan", "İncele ve plan hazırla")
                         AgentMode.AGENT -> t("Run Codex tools and propose changes", "Codex araçlarını çalıştır ve değişiklik öner")
@@ -287,6 +305,12 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK
                         }
                     }
                 }
+                TextButton(onClick = vm::loadProjectAudit, enabled = project.isNotBlank() && !busy) {
+                    Text(t("Load task audit log", "Görev denetim günlüğünü yükle"))
+                }
+                if (audit.isNotBlank()) SelectionContainer {
+                    Text(audit, fontFamily = mono, style = MaterialTheme.typography.bodySmall)
+                }
                 TextButton(onClick = vm::checkpoints, enabled = project.isNotBlank()) { Text(t("Load checkpoints", "Kontrol noktalarını yükle")) }
                 checkpoints.forEach { checkpoint ->
                     val question = t("Restore this checkpoint?", "Bu kontrol noktası geri yüklensin mi?")
@@ -323,6 +347,25 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK
                 enabled = name.isNotBlank()) { Text(t("Save", "Kaydet")) } })
     }
     image?.let { PhotoPreview(vm.attachmentStore.file(it), it.name) { image = null } }
+    request?.let { needed ->
+        val scopes = needed.scopes.map { scope -> when (scope) {
+            SharingData.CHAT -> t("messages", "mesajlar")
+            SharingData.WORKSPACE -> t("workspace files and task context", "çalışma alanı dosyaları ve görev bağlamı")
+            SharingData.ATTACHMENTS -> t("selected attachments", "seçili ekler")
+            SharingData.CI -> t("GitHub Actions logs", "GitHub Actions günlükleri")
+        } }.joinToString(", ")
+        AlertDialog(onDismissRequest = { vm.resolveSharing(null) },
+            title = { Text(t("Authorize ${needed.provider}", "${needed.provider} için izin ver")) },
+            text = {
+                Column {
+                    Text(t("Allow sharing $scopes with this provider?", "$scopes bu sağlayıcıyla paylaşılsın mı?"))
+                    TextButton(onClick = { vm.resolveSharing(SharingScope.EACH_REQUEST) }) { Text(t("Allow this request", "Yalnızca bu isteğe izin ver")) }
+                    if (project.isNotBlank()) TextButton(onClick = { vm.resolveSharing(SharingScope.PROJECT) }) { Text(t("Trust for this project", "Bu proje için güven")) }
+                }
+            },
+            confirmButton = { Button(onClick = { vm.resolveSharing(SharingScope.CONVERSATION) }) { Text(t("Trust conversation", "Bu sohbete güven")) } },
+            dismissButton = { TextButton(onClick = { vm.resolveSharing(null) }) { Text(t("Cancel", "İptal")) } })
+    }
     confirm?.let { (text, action) -> Confirm(text, { confirm = null }, action) }
 }
 

@@ -15,3 +15,12 @@
 - Added a dedicated GitHub connection screen with PAT normalization, user identity, avatar and specific failure states.
 - Added expandable folder browsing, recent files, favorites, editor selection actions, richer build metadata and an Actions log-to-composer action.
 - Added a non-destructive Room migration, new tests and CI screenshot capture. Preserved the pinned native inputs and binary cache.
+
+## 1.2.0
+
+- Fixed the Groq Chat Completions history translation so assistant tools and ordered results survive multiple turns without mutating user messages.
+- Added default Auto intent routing, remembered conversation and project sharing permissions, and explicit project execution policies.
+- Added paginated workspace inspection, checkpointed file editing, task-scoped commit and push tools, and GitHub Actions queries with bounded wait and push budgets.
+- Added one-click shallow repository import with branch selection, project conversation filtering and conversation-scoped native sessions.
+- Added model limit selection and usage analytics with outcome, estimated versus measured usage and project/model/conversation grouping.
+- Made a pinned persistent certificate and monotonically increasing CI version code mandatory for APK publication.

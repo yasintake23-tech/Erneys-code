@@ -36,7 +36,7 @@ class AndroidSmokeTest {
             original.execSQL("INSERT INTO messages (conversationId,role,body,created) VALUES ('old','user','Existing message',1)")
             original.version = 1
         }
-        val updated = Room.databaseBuilder(context, IdeDatabase::class.java, name).addMigrations(usageMigration, workspaceMigration).build()
+        val updated = Room.databaseBuilder(context, IdeDatabase::class.java, name).addMigrations(usageMigration, workspaceMigration, analyticsMigration).build()
         try {
             val amount = withContext(Dispatchers.IO) { updated.dao().allUsage().first().single() }
             assertEquals(100L, amount.input)

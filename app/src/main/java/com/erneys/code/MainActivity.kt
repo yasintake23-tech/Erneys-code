@@ -48,7 +48,7 @@ private val secondary = listOf(
 )
 private fun mainPage(page: Page) = when (page) {
     Page.AGENT -> Page.CHAT
-    Page.FILES -> Page.PROJECTS
+    Page.FILES, Page.REPOSITORIES -> Page.PROJECTS
     Page.GIT, Page.USAGE -> Page.ACTIONS
     else -> page
 }
@@ -176,6 +176,7 @@ private fun Ide(vm: IdeModel) {
                                 Page.ACTIONS -> Actions(vm)
                                 Page.SETTINGS -> Settings(vm)
                                 Page.GITHUB -> GitHubConnection(vm)
+                                Page.REPOSITORIES -> RepositoryPicker(vm)
                                 Page.USAGE -> UsageScreen(vm)
                             }
                         }

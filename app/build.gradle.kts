@@ -5,6 +5,8 @@ plugins {
     kotlin("plugin.serialization") version "2.1.21"
     kotlin("kapt") version "2.1.21"
 }
+val persistentSigning = providers.environmentVariable("ERNEYS_SIGNING_STORE").orNull
+
 android {
     namespace = "com.erneys.code"
     compileSdk = 35
@@ -12,8 +14,8 @@ android {
         applicationId = "com.erneys.code"
         minSdk = 29
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = providers.environmentVariable("ERNEYS_VERSION_CODE").orNull?.toInt() ?: 3
+        versionName = "1.2.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         javaCompileOptions {
             annotationProcessorOptions {
@@ -21,7 +23,6 @@ android {
             }
         }
     }
-    val persistentSigning = providers.environmentVariable("ERNEYS_SIGNING_STORE").orNull
     if (!persistentSigning.isNullOrBlank()) {
         signingConfigs.named("debug") {
             storeFile = file(persistentSigning)
@@ -29,6 +30,7 @@ android {
             keyAlias = providers.environmentVariable("ERNEYS_SIGNING_KEY_ALIAS").get()
             keyPassword = providers.environmentVariable("ERNEYS_SIGNING_KEY_PASSWORD").get()
         }
+        buildTypes.named("release") { signingConfig = signingConfigs.getByName("debug") }
     }
     buildFeatures { compose = true }
     sourceSets.getByName("main").assets.srcDir(rootProject.file("native/licenses"))

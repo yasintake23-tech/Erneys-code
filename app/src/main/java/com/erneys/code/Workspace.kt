@@ -14,6 +14,7 @@ import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 private const val MAX_EDITOR_BYTES = 1_000_000L
+internal const val MAX_BROKER_FILE_BYTES = 8_000_000L
 
 @Serializable
 data class Change(val path: String, val before: String?, val after: String?)
@@ -47,9 +48,9 @@ class Workspace(private val projects: File, private val privateDir: File) {
         .filter { !it.name.equals(".git", true) && !Files.isSymbolicLink(it.toPath()) }
         .sortedWith(compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase() })
 
-    fun read(project: String, path: String): String {
+    fun read(project: String, path: String, maxBytes: Long = MAX_EDITOR_BYTES): String {
         val file = resolve(project, path)
-        require(file.isFile && file.length() <= MAX_EDITOR_BYTES) { "Select a text file under 1 MB" }
+        require(file.isFile && file.length() <= maxBytes.coerceAtMost(MAX_BROKER_FILE_BYTES)) { "Select a text file within the editable size limit" }
         val bytes = file.readBytes()
         require(bytes.none { it == 0.toByte() }) { "Binary file" }
         return Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString()
@@ -111,15 +112,15 @@ class Workspace(private val projects: File, private val privateDir: File) {
     fun clearDraft(project: String, path: String) { draft(project, path).delete() }
 
     @Synchronized
-    fun apply(project: String, changes: List<Change>): Checkpoint {
+    fun apply(project: String, changes: List<Change>, maxBytes: Long = MAX_EDITOR_BYTES): Checkpoint {
         require(changes.isNotEmpty() && changes.size <= 20 && changes.map { it.path }.distinct().size == changes.size)
         val targets = changes.associateWith { change ->
             require(change.path.isNotEmpty())
             val file = resolve(project, change.path)
-            val current = if (file.exists()) read(project, change.path) else null
+            val current = if (file.exists()) read(project, change.path, maxBytes) else null
             check(current == change.before) { "Changed on disk: ${change.path}" }
             require(current?.startsWith("version https://git-lfs.github.com/spec/v1") != true)
-            require((change.after?.toByteArray()?.size ?: 0) <= MAX_EDITOR_BYTES)
+            require((change.after?.toByteArray()?.size ?: 0) <= maxBytes.coerceAtMost(MAX_BROKER_FILE_BYTES))
             file
         }
         val checkpoint = Checkpoint(id(), changes)
@@ -143,6 +144,29 @@ class Workspace(private val projects: File, private val privateDir: File) {
         return checkpoint
     }
 
+    fun auditText(project: String): String {
+        val log = File(metadata(project), "agent-audit.log")
+        if (!log.isFile) return ""
+        return java.io.RandomAccessFile(log, "r").use {
+            val start = (it.length() - 24_000L).coerceAtLeast(0L)
+            it.seek(start)
+            ByteArray((it.length() - start).toInt()).also(it::readFully).decodeToString()
+        }
+    }
+
+    fun recoveryBytes(project: String): Long = File(metadata(project), "checkpoints").listFiles()
+        .orEmpty().sumOf(File::length)
+
+    @Synchronized
+    fun audit(project: String, entry: String) {
+        val log = File(metadata(project), "agent-audit.log")
+        log.parentFile?.mkdirs()
+        if (log.length() > 2_000_000) {
+            Files.move(log.toPath(), File(log.parentFile, "agent-audit.previous.log").toPath(), REPLACE_EXISTING)
+        }
+        log.appendText("${System.currentTimeMillis()} $entry\n")
+    }
+
     fun checkpoints(project: String): List<Checkpoint> = File(metadata(project), "checkpoints").listFiles()
         .orEmpty().filter { it.extension == "json" }.sortedByDescending(File::lastModified).take(50)
         .map { json.decodeFromString(it.readText()) }
@@ -150,12 +174,12 @@ class Workspace(private val projects: File, private val privateDir: File) {
     @Synchronized
     fun restore(project: String, checkpoint: Checkpoint): Checkpoint {
         val reverse = checkpoint.changes.map { change ->
-            val current = resolve(project, change.path).takeIf(File::exists)?.let { read(project, change.path) }
+            val current = resolve(project, change.path).takeIf(File::exists)?.let { read(project, change.path, MAX_BROKER_FILE_BYTES) }
             check(current == change.before || current == change.after) { "File changed after checkpoint: ${change.path}" }
             Change(change.path, current, change.before)
         }.filter { it.before != it.after }
         check(reverse.isNotEmpty()) { "Checkpoint state is already restored" }
-        return apply(project, reverse)
+        return apply(project, reverse, MAX_BROKER_FILE_BYTES)
     }
 
     fun importZip(project: String, input: InputStream) {

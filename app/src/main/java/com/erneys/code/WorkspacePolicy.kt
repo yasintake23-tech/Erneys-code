@@ -1,0 +1,99 @@
+package com.erneys.code
+
+import kotlinx.serialization.Serializable
+
+enum class DevelopmentPolicy { MANUAL, TRUSTED, AUTONOMOUS }
+enum class SharingScope { EACH_REQUEST, CONVERSATION, PROJECT }
+enum class SharingData { CHAT, WORKSPACE, ATTACHMENTS, CI }
+enum class AutoAction { ASK, INSPECT, PLAN, AGENT, REVIEW, IMPORT }
+
+@Serializable
+data class WorkspacePolicy(
+    val mode: DevelopmentPolicy = DevelopmentPolicy.MANUAL,
+    val repository: String = "",
+    val branch: String = "",
+    val allowDelete: Boolean = false,
+    val allowCommit: Boolean = false,
+    val allowPush: Boolean = false,
+    val inferenceRequests: Int = 32,
+    val minutes: Int = 6,
+    val pushes: Int = 2,
+    val allowCi: Boolean = false,
+    val account: String = ""
+) {
+    fun validate() {
+        require(inferenceRequests in 1..256 && minutes in 1..30 && pushes in 1..5)
+        require(mode != DevelopmentPolicy.AUTONOMOUS || repository.isNotBlank() && branch.isNotBlank()) {
+            "Select an explicit repository and branch for autonomous development"
+        }
+        require(!allowPush || mode == DevelopmentPolicy.AUTONOMOUS && allowCommit)
+    }
+}
+
+@Serializable
+data class SharingGrant(val destination: String, val data: SharingData, val project: String?, val conversation: String?) {
+    fun allows(candidate: SharingGrant): Boolean = destination == candidate.destination && data == candidate.data &&
+        project == candidate.project && (conversation == null || conversation == candidate.conversation)
+}
+
+@Serializable
+data class RepoAssociation(val slug: String, val defaultBranch: String, val branch: String)
+
+internal fun routeObvious(prompt: String, hasProject: Boolean, previousMode: AgentMode?): AutoAction? {
+    val text = prompt.trim().lowercase(java.util.Locale.forLanguageTag("tr"))
+    if (text.isBlank()) return AutoAction.ASK
+    if (Regex("^(hi|hello|hey|selam|merhaba|naber|nasılsın)[!?. ]*$").matches(text)) return AutoAction.ASK
+    if (Regex("^(başla|devam et|continue|go ahead|start|proceed)[!?. ]*$").matches(text)) {
+        return when (previousMode) {
+            AgentMode.PLAN, AgentMode.AGENT -> AutoAction.AGENT
+            AgentMode.REVIEW -> AutoAction.REVIEW
+            AgentMode.ASK -> AutoAction.ASK
+            else -> null
+        }
+    }
+    if (Regex("^https://github[.]com/[^/ ]+/[^/ ]+/?$").matches(text) ||
+        Regex("(repo|depo|repository).*(çek|klonla|clone|import)|(clone|import).*(repo|depo|repository)").containsMatchIn(text)) {
+        return AutoAction.IMPORT
+    }
+    if (Regex("(plan hazırla|geliştirme planı|implementation plan|make a plan)").containsMatchIn(text)) return AutoAction.PLAN
+    if (Regex("(derleme|build|workflow).*(başarısız|fail|neden)|(neden|why).*(derleme|build|workflow)").containsMatchIn(text)) return AutoAction.REVIEW
+    if (hasProject && Regex("(push|github.a gönder|düzelt|oluştur|dosya.*sil|(^| )fix |(^| )create )").containsMatchIn(text)) return AutoAction.AGENT
+    if (hasProject && Regex("(bu kod|this code|which file|hangi dosya|nerede tanımlı)").containsMatchIn(text)) return AutoAction.INSPECT
+    return null
+}
+
+internal fun selectContext(messages: List<Message>, capacity: Long, query: String = ""): String {
+    var remaining = capacity
+    val recent = mutableListOf<Pair<Long, String>>()
+    val terms = Regex("[\\p{L}\\p{N}_]{4,}").findAll(query.lowercase()).map { it.value }.distinct().take(20).toList()
+    val recentBudget = capacity * 3 / 4
+    for (message in messages.asReversed()) {
+        val part = "${message.role}: ${message.body}"
+        val cost = roughTokens(part) + 8
+        if (cost > remaining - (capacity - recentBudget)) break
+        recent += message.sequence to part
+        remaining -= cost
+    }
+    val present = recent.mapTo(hashSetOf()) { it.first }
+    messages.asReversed().asSequence().filter { it.sequence !in present && (it.bookmarked ||
+        terms.any { term -> it.body.contains(term, ignoreCase = true) }) }.forEach { message ->
+        val part = "${message.role}: ${message.body}"
+        val cost = roughTokens(part) + 8
+        if (cost <= remaining) {
+            recent += message.sequence to part
+            remaining -= cost
+        }
+    }
+    return recent.sortedBy { it.first }.joinToString("\n\n") { it.second }
+}
+
+data class SharingRequest(val provider: String, val scopes: Set<SharingData>)
+data class RemoteRepository(val slug: String, val description: String, val defaultBranch: String,
+                            val privateRepository: Boolean, val language: String, val updated: String, val avatar: String) {
+    companion object {
+        fun from(item: kotlinx.serialization.json.JsonObject) = RemoteRepository(
+            item.str("full_name"), item.str("description"), item.str("default_branch"),
+            item.str("private") == "true", item.str("language"), item.str("updated_at"), item.child("owner").str("avatar_url")
+        )
+    }
+}

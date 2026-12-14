@@ -1,0 +1,469 @@
+package com.erneys.code
+
+import kotlinx.coroutines.ensureActive
+import kotlinx.serialization.json.*
+import java.io.File
+import java.io.RandomAccessFile
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
+
+private data class ToolSpec(val name: String, val summary: String, val required: List<String> = emptyList(), val optional: List<String> = emptyList())
+private val tools = listOf(
+    ToolSpec("list_files", "List a workspace directory (relative path, empty for root) with a continuation cursor", listOf("path"), listOf("cursor")),
+    ToolSpec("list_tree", "List descendant paths with a continuation cursor", listOf("path"), listOf("cursor")),
+    ToolSpec("read_file", "Read a UTF-8 file page; large files report next byte offset", listOf("path")),
+    ToolSpec("read_file_range", "Read a UTF-8 file from a byte offset; use the returned next offset", listOf("path", "offset"), listOf("bytes")),
+    ToolSpec("search_code", "Find files containing a literal string, with continuation", listOf("query"), listOf("cursor")),
+    ToolSpec("search_files", "Find files by name, with continuation", listOf("query"), listOf("cursor")),
+    ToolSpec("file_info", "Get file type, size and modification time", listOf("path")),
+    ToolSpec("propose_file", "Replace or create a file, or propose the change under Manual policy", listOf("path", "text")),
+    ToolSpec("create_file", "Create a new UTF-8 file", listOf("path", "text")),
+    ToolSpec("write_file", "Replace an existing UTF-8 file", listOf("path", "text")),
+    ToolSpec("apply_patch", "Apply an exact single-file unified diff. Supply the scoped path separately", listOf("path", "patch")),
+    ToolSpec("replace_text", "Replace an exact string that occurs once in the file", listOf("path", "old", "text")),
+    ToolSpec("create_directory", "Create a workspace directory", listOf("path")),
+    ToolSpec("delete_file", "Delete an authorized regular file with recovery", listOf("path")),
+    ToolSpec("rename_file", "Rename a scoped regular file", listOf("path", "destination")),
+    ToolSpec("move_file", "Move a scoped regular file", listOf("path", "destination")),
+    ToolSpec("git_status", "List working tree changes", optional = listOf("cursor")),
+    ToolSpec("git_diff", "Read a diff page for a workspace path or the whole repository", listOf("path"), listOf("cursor")),
+    ToolSpec("git_log", "Read recent Git commits"),
+    ToolSpec("git_branch", "Show the current branch and local branches"),
+    ToolSpec("git_checkout", "Confirm the task branch. A task cannot switch to another branch", listOf("branch")),
+    ToolSpec("git_fetch", "Fetch the authorized Git origin"),
+    ToolSpec("git_pull", "Fast-forward the authorized branch before changing files"),
+    ToolSpec("git_stage", "Stage only an unchanged task-owned file", listOf("path")),
+    ToolSpec("git_commit", "Commit only task-owned staged files", listOf("message")),
+    ToolSpec("git_push", "Push a verified task commit to the authorized unprotected branch"),
+    ToolSpec("github_workflows", "Read workflow definitions for the associated repository", optional = listOf("cursor")),
+    ToolSpec("github_workflow_runs", "Read recent workflow runs, optionally filtered by commit SHA", optional = listOf("cursor", "commit", "wait_seconds")),
+    ToolSpec("github_workflow_jobs", "Read jobs for an Actions run in this repository", listOf("run"), listOf("cursor")),
+    ToolSpec("github_job_logs", "Read a page of logs for an Actions job in this repository", listOf("job"), listOf("cursor")),
+    ToolSpec("github_artifacts", "Read artifact metadata for an Actions run in this repository", listOf("run"), listOf("cursor"))
+)
+private val writeTools = setOf("propose_file", "create_file", "write_file", "apply_patch", "replace_text", "create_directory",
+    "delete_file", "rename_file", "move_file", "git_checkout", "git_fetch", "git_pull", "git_stage", "git_commit", "git_push")
+
+class WorkspaceTools(
+    private val workspace: Workspace,
+    private val project: String,
+    private val knownSecrets: List<String>,
+    private val policy: WorkspacePolicy = WorkspacePolicy(),
+    private val association: RepoAssociation? = null,
+    private val token: String = "",
+    private val identity: GitHubAccount? = null,
+    private val github: GitHub = GitHub(),
+    private val hasOpenEdits: (String) -> Boolean = { false },
+    private val controlledRemote: File? = null
+) {
+    var mode: AgentMode = AgentMode.ASK
+    var steps = 0
+        private set
+    val proposals = linkedMapOf<String, Change>()
+    private val git = LocalGit(workspace.root(project), controlledRemote)
+    private val editableBytes = if (policy.mode == DevelopmentPolicy.MANUAL) 1_000_000L else MAX_BROKER_FILE_BYTES
+    private var originalDirty = runCatching(git::dirtyPaths).getOrDefault(emptySet())
+    private var baseline = runCatching(git::head).getOrDefault("")
+    private val touched = linkedMapOf<String, String?>()
+    private var lastCommit = ""
+    private var lastPushed = ""
+    private var pushCount = 0
+    private val repetition = ArrayDeque<String>()
+    private val deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(policy.minutes.toLong())
+    private val taskId = id()
+
+    fun schema() = buildJsonArray {
+        tools.forEach { tool -> addJsonObject {
+            put("name", tool.name)
+            put("description", tool.summary)
+            putJsonObject("inputSchema") {
+                put("type", "object")
+                put("additionalProperties", false)
+                putJsonObject("properties") { (tool.required + tool.optional).forEach { field ->
+                    putJsonObject(field) { put("type", "string") }
+                } }
+                putJsonArray("required") { tool.required.forEach { add(it) } }
+            }
+        } }
+    }
+
+    @Synchronized
+    fun handle(method: String, params: JsonObject, context: CoroutineContext = EmptyCoroutineContext): JsonObject {
+        if (method.endsWith("/requestApproval")) return buildJsonObject { put("decision", "decline") }
+        require(method == "item/tool/call")
+        context.ensureActive()
+        val name = params.str("tool")
+        val args = params.child("arguments")
+        val outcome = runCatching {
+            check(System.nanoTime() < deadline) { "Task time budget reached" }
+            // Permit hundreds of calls across requests while halting repeated no-progress operations.
+            check(++steps <= policy.inferenceRequests * 8) { "Task resource budget reached" }
+            val signal = "$name:${args.hashCode()}"
+            check(repetition.count { it == signal } < 4) { "Repeated identical operation. Change the arguments or inspect the result." }
+            repetition.addLast(signal)
+            if (repetition.size > 16) repetition.removeFirst()
+            check(mode == AgentMode.AGENT || name !in writeTools) { "This mode is read-only" }
+            execute(name, args, context)
+        }
+        val result = protect(outcome.getOrElse { "Tool failed: ${it.message.orEmpty().take(220)}" })
+        if (name in writeTools) workspace.audit(project, "$taskId ${if (outcome.isSuccess) "ok" else "denied"} $name " +
+            protect(args.str("path")).replace(Regex("[\\r\\n]"), " ").take(250))
+        return buildJsonObject {
+            put("success", outcome.isSuccess)
+            putJsonArray("contentItems") { addJsonObject { put("type", "inputText"); put("text", result) } }
+        }
+    }
+
+    private fun execute(name: String, args: JsonObject, context: CoroutineContext): String {
+        fun argument(key: String) = (args[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            ?: error("Expected string parameter: $key")
+        fun cursor() = args.str("cursor").ifBlank { "0" }.toInt().also { require(it >= 0) }
+        fun path(field: String = "path", write: Boolean = false): String = argument(field).also {
+            require(allowedPath(it, write)) { "Sensitive or reserved path excluded" }
+            workspace.resolve(project, it)
+        }
+        fun read(relative: String): String = if (relative in proposals) proposals.getValue(relative).after
+            ?: error("File is queued for deletion") else workspace.read(project, relative, editableBytes)
+        fun numeric(field: String) = argument(field).toLong().also { require(it > 0) }
+        fun target() = path(write = true)
+        fun before(relative: String): String? = if (relative in proposals) proposals.getValue(relative).after
+            else workspace.resolve(project, relative).takeIf(File::exists)?.let { workspace.read(project, relative, editableBytes) }
+        fun write(relative: String, after: String?): String = apply(listOf(Change(relative, before(relative), after)))
+        val root = workspace.root(project)
+        return when (name) {
+            "list_files", "list_tree" -> {
+                val dir = path()
+                val entries = if (name == "list_files") workspace.children(project, dir).asSequence() else
+                    workspace.scan(project, Int.MAX_VALUE).filter { it.relativeTo(root).invariantSeparatorsPath.let {
+                        relative -> dir.isEmpty() || relative.startsWith("$dir/")
+                    } }
+                page(entries.filter { allowedPath(it.relativeTo(root).invariantSeparatorsPath, false) }
+                    .map { it.relativeTo(root).invariantSeparatorsPath + if (it.isDirectory) "/" else "" }, cursor())
+            }
+            "search_files", "search_code" -> {
+                val query = argument("query")
+                require(query.isNotBlank() && query.length <= 512)
+                val paths = workspace.scan(project, Int.MAX_VALUE).filter {
+                    context.ensureActive()
+                    it.isFile && allowedPath(it.relativeTo(root).invariantSeparatorsPath, false) &&
+                        if (name == "search_files") it.name.contains(query, true) else containsText(it, query, context)
+                }.map { it.relativeTo(root).invariantSeparatorsPath }
+                page(paths, cursor())
+            }
+            "read_file", "read_file_range" -> {
+                val relative = path()
+                val offset = if (name == "read_file_range") argument("offset").toLong() else 0L
+                val bytes = args.str("bytes").toIntOrNull()?.coerceIn(1024, 64000) ?: 32000
+                if (relative in proposals) {
+                    val text = read(relative)
+                    sliceText(text, offset, bytes)
+                } else readRange(workspace.resolve(project, relative), offset, bytes)
+            }
+            "file_info" -> {
+                val file = workspace.resolve(project, path())
+                require(file.exists())
+                buildJsonObject { put("directory", file.isDirectory); put("bytes", file.length()); put("modified", file.lastModified()) }.toString()
+            }
+            "propose_file", "create_file", "write_file" -> {
+                val relative = target()
+                if (name == "create_file") check(before(relative) == null) { "File already exists" }
+                if (name == "write_file") check(before(relative) != null) { "File does not exist" }
+                write(relative, argument("text"))
+            }
+            "replace_text" -> {
+                val relative = target()
+                val old = argument("old")
+                val text = read(relative)
+                val index = text.indexOf(old)
+                require(old.isNotEmpty() && index >= 0 && index == text.lastIndexOf(old)) { "Match must occur exactly once" }
+                write(relative, text.replaceRange(index, index + old.length, argument("text")))
+            }
+            "apply_patch" -> {
+                val relative = target()
+                write(relative, applyExactPatch(read(relative), argument("patch")))
+            }
+            "create_directory" -> {
+                check(policy.mode != DevelopmentPolicy.MANUAL) { "Create directories in the explorer or enable Trusted mode" }
+                assertScope()
+                workspace.mkdir(project, target())
+                "Directory created"
+            }
+            "delete_file" -> {
+                val relative = target()
+                if (policy.mode != DevelopmentPolicy.MANUAL) check(policy.allowDelete) { "Deletion is outside the saved policy" }
+                check(before(relative) != null) { "File does not exist" }
+                write(relative, null)
+            }
+            "rename_file", "move_file" -> {
+                val from = target()
+                val destination = path("destination", true)
+                check(from != destination && before(destination) == null) { "Destination must be a new file" }
+                if (policy.mode != DevelopmentPolicy.MANUAL) check(policy.allowDelete) { "Moving a file requires deletion permission" }
+                apply(listOf(Change(from, read(from), null), Change(destination, null, read(from))))
+            }
+            "git_status" -> page(git.status().asSequence(), cursor())
+            "git_diff" -> {
+                val diff = git.diff(path(), false)
+                page(diff.lineSequence(), cursor()) + if (diff.length >= 159_000) "\nDiff limited; request a single path." else ""
+            }
+            "git_log" -> git.log().joinToString("\n")
+            "git_branch" -> "${git.currentBranch()}\n" + git.branches().joinToString("\n")
+            "git_checkout" -> {
+                assertScope()
+                check(argument("branch") == policy.branch) { "A branch switch needs a new project policy" }
+                git.currentBranch()
+            }
+            "git_fetch" -> { assertScope(true); git.fetch(token, context); "Fetched origin" }
+            "git_pull" -> {
+                assertScope(true)
+                check(touched.isEmpty() && git.dirtyPaths().isEmpty()) { "Pull requires a clean tree before task changes" }
+                val result = git.pull(token, context)
+                baseline = git.head()
+                originalDirty = git.dirtyPaths()
+                result
+            }
+            "git_stage" -> {
+                assertScope(true)
+                check(policy.allowCommit)
+                val relative = target()
+                validateTouched(relative)
+                git.stage(relative)
+                "Staged $relative"
+            }
+            "git_commit" -> {
+                assertScope(true)
+                check(policy.allowCommit && identity != null) { "Allow task commits and connect an identified GitHub account" }
+                check(git.head() == lastCommit.ifBlank { baseline }) { "HEAD changed outside the task" }
+                val staged = git.stagedPaths()
+                check(staged.isNotEmpty()) { "No staged task files" }
+                staged.forEach { relative ->
+                    validateTouched(relative)
+                    check(git.diff(relative, false).isBlank()) { "Index and task file differ: $relative" }
+                }
+                lastCommit = git.commit(argument("message").take(500), identity.login, "${identity.login}@users.noreply.github.com")
+                buildJsonObject { put("commit", lastCommit); put("url", "https://github.com/${policy.repository}/commit/$lastCommit") }.toString()
+            }
+            "git_push" -> {
+                assertScope(true)
+                check(policy.allowPush && lastCommit.isNotBlank() && git.head() == lastCommit) { "A task commit and push permission are required" }
+                if (controlledRemote == null) {
+                    val repo = github.get("repos/${policy.repository}", token).jsonObject
+                    val branch = github.branchInfo(policy.repository, policy.branch, token)
+                    check(repo.str("default_branch") != policy.branch && branch["protected"]?.jsonPrimitive?.booleanOrNull == false) {
+                        "Default or protected branches require an explicit manual Git workflow"
+                    }
+                }
+                val remote = git.remoteHead(token, policy.branch, context)
+                if (remote != lastCommit) {
+                    check(pushCount < policy.pushes) { "The saved task push budget is exhausted" }
+                    val expected = lastPushed.ifBlank { baseline }
+                    check(remote == expected) { "The remote branch no longer matches the task baseline" }
+                    git.push(token, context, expected)
+                    pushCount++
+                    lastPushed = lastCommit
+                }
+                buildJsonObject { put("commit", lastCommit); put("branch", policy.branch); put("url", "https://github.com/${policy.repository}/commit/$lastCommit") }.toString()
+            }
+            "github_workflows", "github_workflow_runs", "github_workflow_jobs", "github_artifacts" -> {
+                check(policy.allowCi) { "CI context is outside the saved policy" }
+                val repo = connectedRepository()
+                val endpoint = when (name) {
+                    "github_workflows" -> "workflows"
+                    "github_workflow_runs" -> "runs"
+                    "github_workflow_jobs" -> "runs/${numeric("run")}/jobs"
+                    else -> "runs/${numeric("run")}/artifacts"
+                }
+                val field = when (name) {
+                    "github_workflows" -> "workflows"
+                    "github_workflow_runs" -> "workflow_runs"
+                    "github_workflow_jobs" -> "jobs"
+                    else -> "artifacts"
+                }
+                val index = cursor().coerceAtLeast(1)
+                val query = args.str("commit").takeIf { it.matches(Regex("[a-fA-F0-9]{40}")) }
+                    ?.let { mapOf("head_sha" to it) }.orEmpty()
+                var items = github.get("repos/$repo/actions/$endpoint", token, index, query).jsonObject.arr(field)
+                val wait = args.str("wait_seconds").toLongOrNull()?.coerceIn(0, 60) ?: 0L
+                if (name == "github_workflow_runs" && query.isNotEmpty() && wait >= 12) {
+                    val stop = minOf(deadline, System.nanoTime() + TimeUnit.SECONDS.toNanos(wait))
+                    while (items.none { it.jsonObject.str("status") == "completed" } &&
+                        stop - System.nanoTime() >= TimeUnit.SECONDS.toNanos(12)) {
+                        repeat(24) {
+                            context.ensureActive()
+                            Thread.sleep(500)
+                        }
+                        items = github.get("repos/$repo/actions/$endpoint", token, index, query).jsonObject.arr(field)
+                    }
+                }
+                val keys = listOf("id", "name", "status", "conclusion", "head_sha", "head_branch", "html_url", "expiry_at", "size_in_bytes")
+                buildJsonObject {
+                    putJsonArray("items") {
+                        items.forEach { item -> addJsonObject { keys.forEach { key -> item.jsonObject[key]?.let { put(key, it) } } } }
+                    }
+                    if (items.size == 30) put("next_cursor", index + 1)
+                }.toString()
+            }
+            "github_job_logs" -> {
+                check(policy.allowCi) { "CI context is outside the saved policy" }
+                val logs = github.jobLog(connectedRepository(), numeric("job"), token)
+                page(logs.lineSequence(), cursor()) + if (logs.length >= 90_000) "\nLog download is bounded." else ""
+            }
+            else -> error("Unsupported tool")
+        }
+    }
+
+    private fun connectedRepository(): String {
+        val slug = association?.slug ?: error("Associate this project with a GitHub repository")
+        check(git.origin() == "https://github.com/$slug.git") { "Workspace origin differs from the associated repository" }
+        return slug
+    }
+
+    private fun assertScope(remote: Boolean = false) {
+        policy.validate()
+        check(policy.mode != DevelopmentPolicy.MANUAL) { "This operation requires a saved workspace permission" }
+        if (policy.branch.isNotBlank()) check(git.currentBranch() == policy.branch) { "The branch no longer matches the saved policy" }
+        if (policy.repository.isNotBlank() && controlledRemote == null) check(connectedRepository() == policy.repository)
+        if (remote) check(policy.mode == DevelopmentPolicy.AUTONOMOUS &&
+            (controlledRemote != null || token.isNotBlank() && !policy.account.isBlank() && identity?.login == policy.account)) {
+            "Git mutation requires autonomous access scoped to the authenticated origin"
+        }
+    }
+
+    private fun validateTouched(path: String) {
+        check(path in touched && path !in originalDirty && !hasOpenEdits(path)) { "File is not owned by this task: $path" }
+        val value = workspace.resolve(project, path).takeIf(File::isFile)?.let { workspace.read(project, path, editableBytes) }
+        check(value == touched[path]) { "File changed outside the task: $path" }
+    }
+
+    private fun apply(changes: List<Change>): String {
+        changes.forEach { change ->
+            check(change.path.isNotBlank() && !hasOpenEdits(change.path)) { "Save open editor changes first" }
+            require(change.before?.startsWith("version https://git-lfs.github.com/spec/v1") != true) { "Git LFS pointer excluded" }
+            require(change.after == null || change.after.toByteArray().size <= editableBytes && protect(change.after) == change.after) {
+                "Replacement exceeds the editable file limit or contains a credential"
+            }
+        }
+        if (policy.mode == DevelopmentPolicy.MANUAL) {
+            changes.forEach { change ->
+                val prior = proposals[change.path]
+                val original = if (prior == null) change.before else prior.before
+                val next = change.copy(before = original)
+                if (next.before == next.after) proposals.remove(change.path) else proposals[change.path] = next
+            }
+            return "Proposed ${changes.joinToString { it.path }}; later reads see the proposal. Disk is unchanged."
+        }
+        assertScope()
+        check(changes.none { it.path in originalDirty }) { "A file contains user changes that predate this task" }
+        check(changes.all { it.path !in touched || touched[it.path] == it.before }) { "A file changed outside this task" }
+        check(workspace.recoveryBytes(project) <= 64L * 1024 * 1024) { "Checkpoint storage budget reached; review or clear older records" }
+        val checkpoint = workspace.apply(project, changes, editableBytes)
+        changes.forEach { touched[it.path] = it.after }
+        return "Updated ${changes.joinToString { it.path }} · checkpoint ${checkpoint.id}"
+    }
+
+    private fun protect(text: String): String {
+        var safe = text
+        knownSecrets.filter { it.length >= 4 }.forEach { safe = safe.replace(it, "[redacted]") }
+        return safe.replace(Regex("(?i)(github_pat_|gh[pousr]_|sk-(?:ant-)?|ABS)[A-Za-z0-9_+/=-]{12,}"), "[redacted]")
+    }
+}
+
+private fun allowedPath(path: String, write: Boolean): Boolean = path.split('/').none { segment ->
+    val name = segment.lowercase()
+    if (name.any(Char::isISOControl)) return@none true
+    name.startsWith(".env") || name in setOf(".ssh", ".aws", ".git", ".netrc", ".npmrc", "credentials", "secrets",
+        "local.properties", "google-services.json", "id_rsa", "id_ed25519") ||
+        listOf(".pem", ".key", ".p12", ".keystore", ".jks").any(name::endsWith) ||
+        write && name in setOf(".github", ".gitmodules", ".gitattributes", "codeowners", "security.md")
+}
+
+private fun containsText(file: File, query: String, context: CoroutineContext): Boolean = runCatching {
+    file.inputStream().bufferedReader().use { reader ->
+        val buffer = CharArray(8192)
+        var trailing = ""
+        while (true) {
+            context.ensureActive()
+            val length = reader.read(buffer)
+            if (length < 0) return@use false
+            val section = trailing + String(buffer, 0, length)
+            if (section.contains('\u0000')) return@use false
+            if (section.contains(query, true)) return@use true
+            trailing = section.takeLast(query.length - 1)
+        }
+        @Suppress("UNREACHABLE_CODE")
+        false
+    }
+}.getOrDefault(false)
+
+private fun page(entries: Sequence<String>, cursor: Int): String {
+    val indexed = entries.drop(cursor).take(81).toList()
+    return buildJsonObject {
+        putJsonArray("items") { indexed.take(80).forEach { add(it.take(1800)) } }
+        if (indexed.size > 80) put("next_cursor", cursor + 80)
+        if (indexed.take(80).any { it.length > 1800 }) put("notice", "Long lines abbreviated; read the relevant file range.")
+    }.toString()
+}
+
+private fun readRange(file: File, offset: Long, count: Int): String {
+    require(file.isFile && offset in 0..file.length()) { "Invalid file or offset" }
+    return RandomAccessFile(file, "r").use {
+        it.seek(offset)
+        val buffer = ByteArray(minOf(count.toLong() + 4, it.length() - offset).toInt())
+        it.readFully(buffer)
+        require(buffer.none { byte -> byte == 0.toByte() }) { "Binary file"}
+        decodePage(buffer, offset, count, it.length())
+    }
+}
+
+private fun sliceText(text: String, offset: Long, count: Int): String {
+    val bytes = text.toByteArray()
+    require(offset in 0..bytes.size.toLong())
+    return decodePage(bytes.copyOfRange(offset.toInt(), minOf(bytes.size, offset.toInt() + count + 4)), offset, count, bytes.size.toLong())
+}
+
+private fun decodePage(bytes: ByteArray, offset: Long, count: Int, size: Long): String {
+    var end = minOf(bytes.size, count)
+    while (end < bytes.size && bytes[end].toInt() and 0xC0 == 0x80) end++
+    val text = Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes, 0, end)).toString()
+    if (offset == 0L && end.toLong() == size) return text
+    return buildJsonObject {
+        put("text", text); put("offset", offset); put("size", size)
+        if (offset + end < size) put("next_offset", offset + end)
+    }.toString()
+}
+
+internal fun applyExactPatch(original: String, patch: String): String {
+    require(patch.length <= 1_000_000 && !original.contains('\r')) { "Use exact replacement for CRLF files" }
+    val header = Regex("^@@ -(\\d+)(?:,(\\d+))? \\+(\\d+)(?:,(\\d+))? @@.*$")
+    val source = original.split('\n')
+    val records = patch.trimEnd('\n').split('\n').dropWhile { !it.startsWith("@@ ") }
+    require(records.isNotEmpty())
+    var position = 0
+    var cursor = 0
+    val output = mutableListOf<String>()
+    while (cursor < records.size) {
+        val match = header.matchEntire(records[cursor++]) ?: error("Invalid unified diff")
+        val consumed = match.groupValues[2].ifBlank { "1" }.toInt()
+        val added = match.groupValues[4].ifBlank { "1" }.toInt()
+        val beginning = match.groupValues[1].toInt() - if (consumed == 0) 0 else 1
+        require(beginning in position..source.size) { "Overlapping or invalid patch hunk" }
+        output.addAll(source.subList(position, beginning))
+        position = beginning
+        var oldCount = 0
+        var newCount = 0
+        while (cursor < records.size && !records[cursor].startsWith("@@ ")) {
+            val record = records[cursor++]
+            val line = record.drop(1)
+            when (record.firstOrNull()) {
+                ' ' -> { check(source.getOrNull(position++) == line) { "Patch context does not match" }; oldCount++; newCount++; output += line }
+                '-' -> { check(source.getOrNull(position++) == line) { "Patch removal does not match" }; oldCount++ }
+                '+' -> { output += line; newCount++ }
+                else -> error("Unsupported patch record")
+            }
+        }
+        require(oldCount == consumed && newCount == added) { "Patch hunk lengths do not match" }
+    }
+    output.addAll(source.drop(position))
+    return output.joinToString("\n")
+}

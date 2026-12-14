@@ -9,7 +9,7 @@ use codex_protocol::protocol::TokenUsage;
 use eventsource_stream::Eventsource;
 use futures::StreamExt;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -53,7 +53,8 @@ pub(super) fn request(body: &Value, token_parameter: &str, report_usage: bool) -
                     "id":item["call_id"],"type":"function",
                     "function":{"name":item["name"],"arguments":item["arguments"]}
                 });
-                if let Some(calls) = messages.last_mut().and_then(|last| last["tool_calls"].as_array_mut()) {
+                if let Some(calls) = messages.last_mut().filter(|last| last.get("role").and_then(Value::as_str) == Some("assistant"))
+                    .and_then(|last| last.get_mut("tool_calls")).and_then(Value::as_array_mut) {
                     calls.push(call);
                 } else {
                     messages.push(json!({"role":"assistant","content":null,"tool_calls":[call]}));
@@ -66,6 +67,7 @@ pub(super) fn request(body: &Value, token_parameter: &str, report_usage: bool) -
             _ => return Err(error("Unsupported Codex history item for Chat Completions")),
         }
     }
+    let messages = complete_tool_exchanges(messages);
     let mut translated = json!({"model":body["model"],"messages":messages,"stream":true});
     translated[token_parameter] = body["max_output_tokens"].clone();
     if report_usage {
@@ -93,6 +95,43 @@ pub(super) fn request(body: &Value, token_parameter: &str, report_usage: bool) -
         translated["tool_choice"] = json!("auto");
     }
     Ok(translated)
+}
+
+// Rollouts may end between a function call and its result (cancellation or
+// provider errors). Keep valid pairs in call order and mark interrupted calls.
+fn complete_tool_exchanges(messages: Vec<Value>) -> Vec<Value> {
+    let mut input = messages.into_iter().peekable();
+    let mut output = Vec::new();
+    let mut seen = HashSet::new();
+    while let Some(mut message) = input.next() {
+        if message["role"] == "tool" {
+            // A tool result with no adjacent assistant call is not valid on the wire.
+            continue;
+        }
+        let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) else {
+            output.push(message);
+            continue;
+        };
+        calls.retain(|call| call["id"].as_str().is_some_and(|id| !id.is_empty() && seen.insert(id.to_owned())));
+        let ids = calls.iter().filter_map(|call| call["id"].as_str().map(str::to_owned)).collect::<Vec<_>>();
+        if !ids.is_empty() {
+            output.push(message);
+        }
+        let mut results = HashMap::new();
+        while input.peek().is_some_and(|next| next["role"] == "tool") {
+            let result = input.next().expect("peeked tool result");
+            if let Some(id) = result["tool_call_id"].as_str() {
+                results.entry(id.to_owned()).or_insert(result);
+            }
+        }
+        for id in ids {
+            output.push(results.remove(&id).unwrap_or_else(|| json!({
+                "role": "tool", "tool_call_id": id,
+                "content": "{\"success\":false,\"error\":\"Previous tool call was interrupted before a result was recorded. Reinspect the workspace before retrying.\"}"
+            })));
+        }
+    }
+    output
 }
 
 pub(super) fn messages_request(body: &Value) -> Result<Value, ApiError> {
@@ -374,6 +413,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn complete_outbound_history_preserves_roles_and_order_across_rounds() {
+        let mut input = vec![json!({"type":"message","role":"user","content":[{"text":"Inspect"}]})];
+        let call = |id: &str| json!({"type":"function_call","call_id":id,"name":"read_file","arguments":"{}"});
+        let result = |id: &str| json!({"type":"function_call_output","call_id":id,"output":"content"});
+        let user = json!({"role":"user","content":"Inspect"});
+        let system = json!({"role":"system","content":"Work"});
+        let wire_call = |id: &str| json!({"id":id,"type":"function","function":{"name":"read_file","arguments":"{}"}});
+        let wire_result = |id: &str| json!({"role":"tool","tool_call_id":id,"content":"content"});
+        let make = |input: &[Value]| request(&json!({"model":"fixture","instructions":"Work","input":input,
+            "max_output_tokens":256,"tools":[]}), "max_tokens", false).unwrap()["messages"].clone();
+        assert_eq!(make(&input), json!([system, user]));
+        input.extend([call("a"), call("b"), result("b"), result("a")]);
+        let group = json!({"role":"assistant","content":null,"tool_calls":[wire_call("a"),wire_call("b")]});
+        assert_eq!(make(&input), json!([system,user,group,wire_result("a"),wire_result("b")]));
+        input.extend([result("orphan"), call("c"), result("c")]);
+        assert_eq!(make(&input), json!([system,user,group,wire_result("a"),wire_result("b"),
+            {"role":"assistant","content":null,"tool_calls":[wire_call("c")]},wire_result("c")]));
+        input.push(call("interrupted"));
+        let restored = make(&input);
+        assert_eq!(restored.as_array().unwrap().last().unwrap()["tool_call_id"], "interrupted");
+        assert!(restored.as_array().unwrap().iter().all(|message|
+            message["role"] == "assistant" || message.get("tool_calls").is_none()));
+    }
+
+    #[test]
     fn translates_tool_chain_and_pricing_fields() {
         let body = json!({
             "model":"test","max_output_tokens":100,"instructions":"Test",
@@ -412,7 +476,7 @@ mod tests {
         for event in [
             r#"{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":15,"cache_read_input_tokens":2}}}"#,
             r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file","input":{}}}"#,
-            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{"path":"a.kt"}"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.kt\"}"}}"#,
             r#"{"type":"content_block_stop","index":0}"#,
             r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":8}}"#,
         ] {

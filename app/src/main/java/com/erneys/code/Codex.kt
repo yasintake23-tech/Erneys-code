@@ -114,7 +114,7 @@ class CodexRpc(
     }
 }
 
-enum class AgentMode { ASK, PLAN, AGENT, REVIEW }
+enum class AgentMode { AUTO, ASK, PLAN, AGENT, REVIEW }
 
 class CodexRuntime private constructor(
     private val process: Process,
@@ -146,7 +146,7 @@ class CodexRuntime private constructor(
         fun executable(context: Context) = File(context.applicationInfo.nativeLibraryDir, "libcodex_app_server.so")
         fun compatible(settings: ProviderSettings) = settings.protocol in setOf(Protocol.RESPONSES, Protocol.CHAT, Protocol.MESSAGES)
         fun start(context: Context, scope: CoroutineScope, profile: ProviderProfile, secret: ProfileSecret,
-                  requestLimit: Int = 13, onRequest: suspend (String, JsonObject) -> JsonObject): CodexRuntime {
+                  requestLimit: Int = 32, onRequest: suspend (String, JsonObject) -> JsonObject): CodexRuntime {
             val binary = executable(context)
             check(binary.isFile && binary.canExecute()) { "Codex ARM64 executable is missing from this build" }
             val settings = profile.settings
@@ -210,11 +210,11 @@ class CodexRuntime private constructor(
                     environment()["TMPDIR"] = temp.path
                     environment()["PATH"] = "/nonexistent"
                     environment()["ERNEYS_PROVIDER_KEY"] = secret.key
-                    environment()["ERNEYS_REQUEST_LIMIT"] = requestLimit.coerceIn(1, 13).toString()
+                    environment()["ERNEYS_REQUEST_LIMIT"] = requestLimit.coerceIn(1, 256).toString()
                     environment()["ERNEYS_MAX_OUTPUT_TOKENS"] = settings.maxTokens.toString()
                     if (settings.protocol == Protocol.CHAT) {
                         environment()["ERNEYS_CHAT_COMPLETIONS"] = "1"
-                        if (settings.provider == Provider.OPENAI) environment()["ERNEYS_CHAT_MAX_COMPLETION_TOKENS"] = "1"
+                        if (settings.provider in setOf(Provider.OPENAI, Provider.GROQ)) environment()["ERNEYS_CHAT_MAX_COMPLETION_TOKENS"] = "1"
                         if (settings.provider in setOf(Provider.OPENAI, Provider.BEDROCK, Provider.OPENROUTER)) {
                             environment()["ERNEYS_CHAT_USAGE"] = "1"
                         }
@@ -228,85 +228,6 @@ class CodexRuntime private constructor(
                     secret.headers.values.forEachIndexed { index, value -> environment()["ERNEYS_HEADER_$index"] = value }
                 }.start()
             return CodexRuntime(process, CodexRpc(process.inputStream.reader(), process.outputStream.writer(), scope, onRequest), sandbox)
-        }
-    }
-}
-
-class WorkspaceTools(private val workspace: Workspace, private val project: String, private val knownSecrets: List<String>) {
-    var mode: AgentMode = AgentMode.ASK
-    var steps = 0
-    val proposals = linkedMapOf<String, Change>()
-    fun schema() = buildJsonArray {
-        fun tool(name: String, description: String, fields: List<String>, required: List<String>) = addJsonObject {
-            put("name", name)
-            put("description", description)
-            putJsonObject("inputSchema") {
-                put("type", "object")
-                put("additionalProperties", false)
-                putJsonObject("properties") { fields.forEach { field -> putJsonObject(field) { put("type", "string") } } }
-                putJsonArray("required") { required.forEach { add(it) } }
-            }
-        }
-        tool("list_files", "List a project folder using a workspace-relative path. Use an empty path for the root.", listOf("path"), listOf("path"))
-        tool("read_file", "Read a workspace text file. Output is capped at 12000 characters.", listOf("path"), listOf("path"))
-        tool("search_code", "Find files containing a case-insensitive literal string.", listOf("query"), listOf("query"))
-        tool("git_status", "Describe changes in the local project Git repository.", emptyList(), emptyList())
-        tool("git_diff", "Read a bounded unstaged Git diff, optionally filtered by project-relative file.", listOf("path"), listOf("path"))
-        tool("propose_file", "Propose a complete text replacement or new file for user review. This tool cannot write files.", listOf("path", "text"), listOf("path", "text"))
-    }
-
-    private fun protect(text: String): String {
-        var value = text
-        knownSecrets.filter { it.length >= 4 }.forEach { value = value.replace(it, "[redacted]") }
-        return value.replace(Regex("(?i)(github_pat_|gh[pousr]_|sk-(?:ant-)?|ABS)[A-Za-z0-9_+/=-]{12,}"), "[redacted]")
-    }
-
-    @Synchronized
-    fun handle(method: String, params: JsonObject): JsonObject {
-        if (method.endsWith("/requestApproval")) {
-            return buildJsonObject { put("decision", "decline") }
-        }
-        require(method == "item/tool/call")
-        val outcome = runCatching {
-            check(++steps <= 12) { "Tool budget reached" }
-            val args = params.child("arguments")
-            fun arg(name: String) = (args[name] as? JsonPrimitive)?.takeIf { it.isString }?.content
-                ?: error("Expected string parameter: $name")
-            fun path(): String {
-                val value = arg("path")
-                require(value.split('/').none { it.startsWith(".env", true) || it.endsWith(".pem", true) ||
-                    it.endsWith(".keystore", true) || it.endsWith(".jks", true) || it.equals("credentials", true) }) {
-                    "Credential file excluded"
-                }
-                workspace.resolve(project, value)
-                return value
-            }
-            when (params.str("tool")) {
-                "list_files" -> workspace.children(project, path()).take(200).joinToString("\n") { it.name + if (it.isDirectory) "/" else "" }
-                "read_file" -> workspace.read(project, path()).take(12_000)
-                "search_code" -> workspace.search(project, arg("query").take(250), true).take(50).joinToString("\n")
-                "git_status" -> LocalGit(workspace.root(project)).status().joinToString("\n")
-                "git_diff" -> LocalGit(workspace.root(project)).diff(path(), false).take(12_000)
-                "propose_file" -> {
-                    check(mode == AgentMode.AGENT) { "File proposals require Agent mode" }
-                    val relative = path()
-                    require(relative.isNotBlank() && proposals.size < 20)
-                    val replacement = arg("text")
-                    require(replacement.length <= 50_000 && protect(replacement) == replacement) { "Invalid or sensitive replacement" }
-                    val before = workspace.resolve(project, relative).takeIf(File::exists)?.let { workspace.read(project, relative) }
-                    check(before?.startsWith("version https://git-lfs.github.com/spec/v1") != true)
-                    proposals[relative] = Change(relative, before, replacement)
-                    "Change added to the review queue. The workspace has not been written."
-                }
-                else -> error("Unsupported tool")
-            }
-        }
-        return buildJsonObject {
-            put("success", outcome.isSuccess)
-            putJsonArray("contentItems") { addJsonObject {
-                put("type", "inputText")
-                put("text", protect(outcome.getOrElse { "Tool failed: ${it.message.orEmpty().take(160)}" }).take(12_000))
-            } }
         }
     }
 }

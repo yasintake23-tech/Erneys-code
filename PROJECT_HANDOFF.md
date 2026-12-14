@@ -43,3 +43,23 @@ V1.1 keeps the pinned Codex source tree and CI native cache configuration. The p
 - Local Gradle validation passed 14 unit tests, Android lint, debug APK assembly and instrumentation test compilation. The final incremental Gradle invocation took 53 seconds. CPU acceleration for the Android emulator was unavailable in the local executor, so runtime instrumentation and screenshot capture are delegated to CI.
 - The local debug APK was verified with apksigner and aapt. It uses com.erneys.code, version code 2 and version name 1.1.0. Its ARM64 and x86-64 Codex payloads match the verified archive contents from workflow run 49225029151 byte-for-byte. Local validation did not rebuild the native binaries.
 - Native tree 8cdc11470edaab09966307ab2fff2d1b6b45d375 remains unchanged. The V1.1 workflow duration and signing-certificate compatibility with the physical device were not measured locally.
+
+## V1.2 handoff
+
+The Groq rejection came from mutable JSON indexing in the Android Chat Completions adapter. On a previous user or tool message, indexing a missing property inserted a null tool_calls even when the branch failed to find an array. The adapter now uses a role check and non-inserting access, preserves tool-result order, and pairs interrupted historical calls with an explicit failure result. Responses retain the pinned upstream wire implementation; Anthropic Messages uses its separate tool-use/result translation.
+
+Auto classifies obvious requests locally and uses a bounded model classifier for ambiguous project intent. It requires a remembered provider authorization before sharing relevant conversation, workspace, attachments, or enabled CI context. Native sessions are scoped by project, conversation, account profile, endpoint and model. Crossing from one project’s conversation into another selects the associated workspace.
+
+The broker exposes real JGit and GitHub reads, checkpointed file mutations, a task-owned index and lease-checked pushes. Branch checkout confirms the authorized current branch. It does not switch branches on the agent’s authority. Default/protected branch pushes, repository automation and credential file edits, pre-existing workspace changes and force pushes remain outside autonomous scope. Files and Git mutations are audited. CI has bounded per-query polling and a configurable per-task push limit. It does not run a persistent background build daemon.
+
+Range reads are paginated; exact unified patches and checkpoint recovery support UTF-8 files up to 8 MB with the Trusted or Autonomous policy. Exact recent turns and relevant bookmarked or matching earlier messages supplement native session history. V1.2 does not ship a durable background execution service, full incremental semantic indexing, or provider-agnostic summarization and lossless output continuation.
+
+The native revision stays pinned. The modified native content invalidates the V1.1 binary cache as intended. Host Rust regression testing uses the pinned upstream codex-api crate. The Android integration fixture uses a strict mock HTTPS provider, the genuine native binary, and a temporary Git remote. Live Groq credentials were not used.
+
+The successful V1.1 CI APK reported signing certificate SHA-256 47a1ffdd128d10162f9279b2b44b1dd596c2cef87db079c7ae920b3a9e2d79df. The locally generated V1.1 debug APK had a different certificate. The CI private key was not available in the artifacts. The active GitHub integration returned HTTP 403 on the repository Actions Secrets public-key endpoint, so no persistent signing key was provisioned or uploaded in this session. The publication job now fails closed. Use the README provisioner with authorized access, or configure the original matching signing key if it is available. Until then, GitHub can build and cache the native binaries but will not publish an APK or run the signing-dependent emulator job.
+
+### V1.2 verification
+
+- Local Gradle validation passed all 18 unit tests, Android lint, and instrumentation test compilation. The final validation invocation took 36 seconds. The JGit test staged, committed and pushed task-owned changes to a separate local bare repository.
+- The pinned upstream `codex-api` host regression suite passed all four targeted tests, including full outbound message history, interrupted calls, and fragmented streaming arguments. This was a host execution of the native adapter tests.
+- The Android end-to-end fixture compiled. Android emulator execution, both Android ABI builds, APK signature validation, data-preserving installation and live Groq agent execution remain unverified for V1.2. No V1.2 APK was published locally.

@@ -70,7 +70,8 @@ class V11Test {
 
     @Test fun modeAndReasoningCapabilitiesRemainIndependent() {
         assertFalse(AgentMode.ASK.isCodexMode())
-        assertTrue(AgentMode.entries.filterNot { it == AgentMode.ASK }.all(AgentMode::isCodexMode))
+        assertFalse(AgentMode.AUTO.isCodexMode())
+        assertTrue(listOf(AgentMode.PLAN, AgentMode.AGENT, AgentMode.REVIEW).all(AgentMode::isCodexMode))
         val groq = ProviderSettings(provider = Provider.GROQ, protocol = Protocol.CHAT, model = "openai/gpt-oss-120b")
         assertEquals(listOf("low", "medium", "high"), groq.reasoningOptions())
         assertTrue(groq.copy(model = "unverified-model").reasoningOptions().isEmpty())

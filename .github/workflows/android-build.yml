@@ -37,6 +37,23 @@ jobs:
             app/build/reports/lint-results-debug.*
             app/build/test-results/
 
+  native-regressions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .native-build/host-test-target
+          key: codex-host-tests-rust1.98.0-${{ hashFiles('native/**') }}
+      - name: Test outbound Codex wire format
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal
+          CARGO_BUILD_JOBS=3 ./native/build.sh --test
+
   native-android:
     runs-on: ubuntu-24.04
     timeout-minutes: 55
@@ -125,7 +142,8 @@ jobs:
           if-no-files-found: error
 
   apk:
-    needs: [android-checks, native-android]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/codex/erneys-code-v1'
+    needs: [android-checks, native-android, native-regressions]
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
@@ -151,12 +169,16 @@ jobs:
         with:
           name: codex-native-x86_64
           path: app/src/main/jniLibs/x86_64
-      - name: Prepare authorized persistent signing identity
-        if: github.event_name != 'pull_request'
+      - name: Require the permanent ERNEYS signing identity
         env:
           ERNEYS_SIGNING_STORE_BASE64: ${{ secrets.ERNEYS_SIGNING_STORE_BASE64 }}
+          ERNEYS_SIGNING_CERT_SHA256: ${{ secrets.ERNEYS_SIGNING_CERT_SHA256 }}
         run: |
-          if [[ -z "$ERNEYS_SIGNING_STORE_BASE64" ]]; then exit 0; fi
+          set -euo pipefail
+          if [[ -z "$ERNEYS_SIGNING_STORE_BASE64" || ! "$ERNEYS_SIGNING_CERT_SHA256" =~ ^[[:xdigit:]]{64}$ ]]; then
+            echo "::error::Permanent signing is required. Configure the ERNEYS signing secrets before publishing."
+            exit 1
+          fi
           test -n "$ERNEYS_SIGNING_STORE_PASSWORD"
           test -n "$ERNEYS_SIGNING_KEY_ALIAS"
           test -n "$ERNEYS_SIGNING_KEY_PASSWORD"
@@ -165,14 +187,18 @@ jobs:
           printf '%s' "$ERNEYS_SIGNING_STORE_BASE64" | base64 --decode > "$signer"
           test -s "$signer"
           printf 'ERNEYS_SIGNING_STORE=%s\n' "$signer" >> "$GITHUB_ENV"
+          printf 'ERNEYS_VERSION_CODE=%d\n' "$((1000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
       - run: ./gradlew --stacktrace assembleDebug
       - name: Verify and name APK
+        env:
+          ERNEYS_SIGNING_CERT_SHA256: ${{ secrets.ERNEYS_SIGNING_CERT_SHA256 }}
         run: |
+          set -euo pipefail
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/ERNEYS-CODE-V1.1.apk
-          test -s dist/ERNEYS-CODE-V1.1.apk
+          cp app/build/outputs/apk/debug/app-debug.apk dist/ERNEYS-CODE-V1.2.apk
+          test -s dist/ERNEYS-CODE-V1.2.apk
           for abi in arm64-v8a x86_64; do
-            unzip -p dist/ERNEYS-CODE-V1.1.apk "lib/$abi/libcodex_app_server.so" > "/tmp/codex-$abi"
+            unzip -p dist/ERNEYS-CODE-V1.2.apk "lib/$abi/libcodex_app_server.so" > "/tmp/codex-$abi"
             case "$abi" in
               arm64-v8a) architecture=AArch64 ;;
               x86_64) architecture='Advanced Micro Devices X86-64' ;;
@@ -180,7 +206,13 @@ jobs:
             readelf -h "/tmp/codex-$abi" | grep -F "$architecture"
             readelf -l "/tmp/codex-$abi" | grep -F '/system/bin/linker64'
           done
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs dist/ERNEYS-CODE-V1.1.apk
+          actual=$("$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs dist/ERNEYS-CODE-V1.2.apk |
+            awk -F ': ' '/certificate SHA-256 digest:/ {print tolower($2)}')
+          if [[ "$actual" != "${ERNEYS_SIGNING_CERT_SHA256,,}" ]]; then
+            echo "::error::APK signer does not match the pinned certificate."
+            exit 1
+          fi
+          printf 'Verified permanent signing certificate: %s\n' "$actual"
       - name: Enable KVM for the emulator
         run: |
           test -c /dev/kvm
@@ -201,11 +233,11 @@ jobs:
             app/build/outputs/androidTest-results/
       - uses: actions/upload-artifact@v4
         with:
-          name: ERNEYS-CODE-V1.1-SCREENSHOTS
+          name: ERNEYS-CODE-V1.2-SCREENSHOTS
           path: dist/screenshots/
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: ERNEYS-CODE-V1.1-APK
-          path: dist/ERNEYS-CODE-V1.1.apk
+          name: ERNEYS-CODE-V1.2-APK
+          path: dist/ERNEYS-CODE-V1.2.apk
           if-no-files-found: error

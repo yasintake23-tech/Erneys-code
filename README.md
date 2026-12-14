@@ -34,3 +34,23 @@ Use **Settings → GitHub** to paste a fine-grained personal access token. An id
 V1.1 keeps package com.erneys.code, uses version code 2 and migrates the database in place. Android accepts an in-place update only if the signing certificate matches the installed app. GitHub-hosted runners generate fresh debug keys unless a persistent key has been configured. A new persistent key will sign future updates consistently, but cannot replace a different V1.0 signing certificate. Preserve existing conversations and projects before changing signing identities. APK installation must go through Android’s installer.
 
 The CI APK job can use an existing authorized keystore through repository secrets ERNEYS_SIGNING_STORE_BASE64, ERNEYS_SIGNING_STORE_PASSWORD, ERNEYS_SIGNING_KEY_ALIAS and ERNEYS_SIGNING_KEY_PASSWORD. Store certificates and passwords outside the repository. Leave these unset to use the runner-generated debug signature.
+
+## V1.2 project automation
+
+**Auto** is the default AI mode. It resolves common requests locally, including explicit GitHub imports, greetings and continuation. Unclear project requests use the selected model to classify an intent after authorization. Manual mode selection overrides Auto. Plan, Review and project-aware Ask are read-only at the broker.
+
+Use the permissions control in the AI workspace to save Manual, Trusted or Autonomous policy. Trusted mode applies authorized file changes and records checkpoints. Autonomous Git mutation is scoped to the selected GitHub account, origin and branch. Commit and push are separate permissions. Push rejects default or protected branches and a remote tip that differs from the expected task baseline. Source files and log contents cannot change permission settings.
+
+GitHub import lists accessible repositories and shallow-clones the selected branch. Existing matching workspaces are opened in place. Folder traversal and file reads return continuation offsets. Git LFS files stay as pointers. Enable the project CI permission before giving the provider workflow logs. The broker can wait for a commit’s workflow with bounded polls and can push corrections within the saved push budget.
+
+Groq’s documented context and output limits for GPT OSS models are available in Auto capacity mode. Other models use discovered limits or the user’s explicit settings. The app reserves output capacity before adding older chat context. [Groq model documentation](https://console.groq.com/docs/model/openai/gpt-oss-120b)
+
+### Permanent signing and upgrading
+
+The APK publication job requires a persistent keystore, passwords, alias and pinned SHA-256 signing certificate. It rejects missing secrets or a certificate mismatch. Supply the original keystore if you already own the certificate used on your device. Otherwise, an authorized repository owner can run the provisioner below once. This requires GitHub repository Actions Secrets write access and private durable storage outside the checkout.
+
+    ./scripts/provision-signing.sh /absolute/path/to/private-signing-backup
+
+The provisioner preflights Secrets access before creating the keystore. It stores the PKCS#12 and password file in that directory, and publishes only their encrypted GitHub Secrets values. Retain an offline encrypted backup. It refuses to replace a previously configured certificate. CI derives the version code from the workflow run number with a fixed offset.
+
+If the original V1.1 signing key is unavailable, there is no Android in-place update across the certificate change. Before replacing V1.1, export each important conversation as JSON and each local project as ZIP. Clone or push current Git branches where applicable, and separately copy project memory and configuration details that matter to you. Download original attachments separately when available. Confirm that the exported files open, keep them encrypted, and record your provider and GitHub settings. Install the newly signed app after removing V1.1 only once those backups are secured. Import the JSON and ZIP exports and re-enter provider and GitHub credentials. Android Keystore credentials, native task state and attachment binaries are not carried over by the V1.1 exports. Subsequent builds with the same signing identity use in-place upgrades.

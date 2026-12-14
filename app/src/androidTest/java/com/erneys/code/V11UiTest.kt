@@ -30,7 +30,7 @@ class V11UiTest {
         compose.runOnUiThread { AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags("tr")) }
         compose.waitUntil(12_000) { compose.onAllNodesWithText("Yapay Zekâ", substring = false).fetchSemanticsNodes().isNotEmpty() }
         compose.onAllNodesWithText("Yapay Zekâ", substring = false).onLast().performClick()
-        compose.onNodeWithText("Sor ▾").performClick()
+        compose.onNodeWithText("Otomatik ▾").performClick()
         compose.onNodeWithText("Planla", substring = false).performClick()
         compose.onNodeWithText("Planla ▾").assertExists()
         compose.onNodeWithText("Yeni sohbet", substring = false).assertExists()
