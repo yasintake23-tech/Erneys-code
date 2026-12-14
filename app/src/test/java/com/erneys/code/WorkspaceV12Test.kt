@@ -22,6 +22,11 @@ class WorkspaceV12Test {
 
     @Test fun autoRoutingAndRememberedScopesDoNotSpillAcrossProjects() {
         assertEquals(AutoAction.ASK, routeObvious("Naber?", false, null))
+        assertEquals(AutoAction.INSPECT, routeObvious("Hangi branch e baktın?", true, AgentMode.REVIEW))
+        assertTrue(useWorkspaceEngine(true, true, false, AgentMode.ASK, false))
+        assertFalse(useWorkspaceEngine(false, true, false, AgentMode.ASK, false))
+        assertFalse(useWorkspaceEngine(true, true, true, AgentMode.ASK, false))
+        assertFalse(useWorkspaceEngine(true, false, false, AgentMode.ASK, false))
         assertEquals(AutoAction.INSPECT, routeObvious("Bu kod ne işe yarıyor?", true, null))
         assertEquals(AutoAction.PLAN, routeObvious("Projeyi incele ve geliştirme planı hazırla.", true, null))
         assertEquals(AutoAction.AGENT, routeObvious("Başla.", true, AgentMode.PLAN))

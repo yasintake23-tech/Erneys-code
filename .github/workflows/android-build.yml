@@ -195,10 +195,10 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/ERNEYS-CODE-V1.4.1.apk
-          test -s dist/ERNEYS-CODE-V1.4.1.apk
+          cp app/build/outputs/apk/debug/app-debug.apk dist/ERNEYS-CODE-V1.4.2.apk
+          test -s dist/ERNEYS-CODE-V1.4.2.apk
           for abi in arm64-v8a x86_64; do
-            unzip -p dist/ERNEYS-CODE-V1.4.1.apk "lib/$abi/libcodex_app_server.so" > "/tmp/codex-$abi"
+            unzip -p dist/ERNEYS-CODE-V1.4.2.apk "lib/$abi/libcodex_app_server.so" > "/tmp/codex-$abi"
             case "$abi" in
               arm64-v8a) architecture=AArch64 ;;
               x86_64) architecture='Advanced Micro Devices X86-64' ;;
@@ -206,7 +206,7 @@ jobs:
             readelf -h "/tmp/codex-$abi" | grep -F "$architecture"
             readelf -l "/tmp/codex-$abi" | grep -F '/system/bin/linker64'
           done
-          actual=$("$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs dist/ERNEYS-CODE-V1.4.1.apk |
+          actual=$("$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs dist/ERNEYS-CODE-V1.4.2.apk |
             awk -F ': ' '/certificate SHA-256 digest:/ {print tolower($2)}')
           if [[ "$actual" != "${ERNEYS_SIGNING_CERT_SHA256,,}" ]]; then
             echo "::error::APK signer does not match the pinned certificate."
@@ -233,11 +233,11 @@ jobs:
             app/build/outputs/androidTest-results/
       - uses: actions/upload-artifact@v4
         with:
-          name: ERNEYS-CODE-V1.4.1-SCREENSHOTS
+          name: ERNEYS-CODE-V1.4.2-SCREENSHOTS
           path: dist/screenshots/
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: ERNEYS-CODE-V1.4.1-APK
-          path: dist/ERNEYS-CODE-V1.4.1.apk
+          name: ERNEYS-CODE-V1.4.2-APK
+          path: dist/ERNEYS-CODE-V1.4.2.apk
           if-no-files-found: error

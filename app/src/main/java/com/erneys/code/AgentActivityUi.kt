@@ -50,6 +50,30 @@ import androidx.compose.ui.unit.dp
     else -> tool.replace('_', ' ')
 }
 
+@Composable internal fun SavedAgentReport(report: AgentReport) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    Surface(color = raised, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth().padding(top = 5.dp)) {
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            val title = when (report.state) {
+                "completed" -> t("Task activity", "Görev kaydı")
+                "unverified" -> t("Push not verified", "Push doğrulanmadı")
+                "cancelled" -> t("Task cancelled", "Görev iptal edildi")
+                else -> t("Task failed", "Görev başarısız")
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(title, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                TextButton(onClick = { open = !open }) { Text(if (open) t("Hide", "Gizle") else t("Details", "Ayrıntılar")) }
+            }
+            Text(t("${report.activities.size} recorded tools · ${report.elapsed / 1000}s", "${report.activities.size} kayıtlı araç · ${report.elapsed / 1000} sn"), color = muted, style = MaterialTheme.typography.labelSmall)
+            if (report.input != null) Text(t("${report.input} input / ${report.output ?: 0} output tokens", "${report.input} girdi / ${report.output ?: 0} çıktı tokenı"), color = muted, style = MaterialTheme.typography.labelSmall)
+            if (open) {
+                report.receipts.forEach { Text(it, color = mint, style = MaterialTheme.typography.labelSmall) }
+                report.activities.forEach { activity -> key(activity.id) { ActivityRow(activity) } }
+            }
+        }
+    }
+}
+
 @Composable internal fun ActivityRow(activity: AgentActivity) {
     var opened by rememberSaveable { mutableStateOf(false) }
     Surface(color = raised, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)) {

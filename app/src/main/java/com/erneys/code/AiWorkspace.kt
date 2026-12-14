@@ -27,6 +27,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -82,6 +83,11 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
     val projects by vm.projects.collectAsStateWithLifecycle()
     val failed by vm.lastRequestFailed.collectAsStateWithLifecycle()
     val agent by vm.agentConversation.collectAsStateWithLifecycle()
+    val liveAgent by vm.agentLive.collectAsStateWithLifecycle()
+    val streamed by vm.response.collectAsStateWithLifecycle()
+    val streamSequence by vm.streamingSequence.collectAsStateWithLifecycle()
+    val reportRevision by vm.reportRevision.collectAsStateWithLifecycle()
+    val phase by vm.requestPhase.collectAsStateWithLifecycle()
     val agentText by vm.agentText.collectAsStateWithLifecycle()
     val changes by vm.changes.collectAsStateWithLifecycle()
     val checkpoints by vm.checkpointList.collectAsStateWithLifecycle()
@@ -105,7 +111,11 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val visible = if (moments) messages.filter(Message::bookmarked) else messages
-    val showingAgent = agent == conversation?.id && agent.isNotBlank()
+    val showingAgent = liveAgent && agent == conversation?.id && agent.isNotBlank() && !moments
+    var followLatest by remember(conversation?.id) { mutableStateOf(true) }
+    val dragged by list.interactionSource.collectIsDraggedAsState()
+    LaunchedEffect(dragged) { if (dragged) followLatest = false }
+    LaunchedEffect(list.canScrollForward, dragged) { if (!list.canScrollForward && !dragged) followLatest = true }
     val document = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(vm::attach) }
     val gallery = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { it?.let(vm::attach) }
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
@@ -125,15 +135,19 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
     val readyFallback = profile?.let { vm.availableFallback(it, mode.isCodexMode() || mode == AgentMode.AUTO && project.isNotBlank(), attachments.any(Attachment::image), clock) }
     val levels = profile?.settings?.reasoningOptions().orEmpty()
     LaunchedEffect(profile?.id, profile?.settings?.model) { think = null }
-    LaunchedEffect(visible.size, showingAgent) {
-        if (visible.isNotEmpty() && !list.isScrollInProgress) {
-            list.animateScrollToItem(visible.lastIndex + if (showingAgent) 1 else 0)
+    LaunchedEffect(conversation?.id, visible.size, visible.lastOrNull()?.body?.length, showingAgent, agentText.length, streamed.length, busy, followLatest) {
+        if (followLatest && !dragged) {
+            withFrameNanos { }
+            val end = list.layoutInfo.totalItemsCount - 1
+            if (end >= 0) list.scrollToItem(end)
         }
     }
 
     fun send(value: String, revision: Long? = null, existing: Boolean = false, extras: List<Attachment> = attachments) {
         val effort = think?.takeIf { it in levels }.orEmpty()
         val configured = if (think == null) profile else profile?.let { it.copy(settings = it.settings.copy(reasoning = effort)) }
+        followLatest = true
+        moments = false
         vm.submit(value, mode, configured, extras, revision, existing)
         edit = null
     }
@@ -214,15 +228,28 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
                     }, {
                         val last = messages.lastOrNull { it.sequence < item.sequence && it.role == "user" }
                         if (last != null) send(last.body, item.sequence, true, attachmentList(last.attachments))
-                    }, busy, item.role == "assistant" && item == visible.lastOrNull() && item.execution.isBlank() && mode in setOf(AgentMode.ASK, AgentMode.AUTO) && profile != null)
+                    }, busy, item.role == "assistant" && item == visible.lastOrNull() && item.execution.isBlank() && mode in setOf(AgentMode.ASK, AgentMode.AUTO) && profile != null,
+                        liveText = streamed.takeIf { item.sequence == streamSequence && it.isNotEmpty() })
+                    if (item.role == "assistant" && item.execution.isNotBlank()) {
+                        val report by produceState<AgentReport?>(null, item.sequence, reportRevision) { value = vm.reportFor(item) }
+                        report?.let { SavedAgentReport(it) }
+                    }
                 }
-                if (showingAgent) item("timeline") {
+                if (showingAgent) item("live-timeline") {
                     AgentTimeline(vm) { sheet = AiSheet.ARTIFACTS }
-                    if (busy && agentText.isNotBlank()) Markdown(agentText)
+                    if (agentText.isNotBlank()) ResponseBody(agentText)
                 }
+                else if (busy && !moments && streamed.isBlank()) item("thinking") {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                        CircularProgressIndicator(Modifier.size(17.dp), strokeWidth = 2.dp)
+                        Text(if (phase == "routing") t("Understanding request…", "İstek değerlendiriliyor…") else t("Thinking · preparing a response…", "Düşünüyor · yanıt hazırlanıyor…"), color = muted)
+                    }
+                }
+                item("conversation-end") { Spacer(Modifier.height(1.dp)) }
             }
             if (list.canScrollForward) SmallFloatingActionButton(onClick = {
-                scope.launch { list.animateScrollToItem((visible.lastIndex + if (showingAgent) 1 else 0).coerceAtLeast(0)) }
+                followLatest = true
+                scope.launch { val end = list.layoutInfo.totalItemsCount - 1; if (end >= 0) list.scrollToItem(end) }
             }, modifier = Modifier.align(Alignment.BottomEnd).padding(10.dp), containerColor = raised) {
                 Icon(Icons.Outlined.KeyboardArrowDown, t("Jump to latest", "Son mesaja git"))
             }
@@ -453,7 +480,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
 }
 
 @Composable private fun MessageRow(item: Message, onPreview: (Attachment) -> Unit, bookmark: () -> Unit,
-    edit: () -> Unit, regenerate: () -> Unit, busy: Boolean, canRegenerate: Boolean) {
+    edit: () -> Unit, regenerate: () -> Unit, busy: Boolean, canRegenerate: Boolean, liveText: String? = null) {
     val user = item.role == "user"
     var menu by remember { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
@@ -478,7 +505,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
         }
         if (user) Surface(color = raised, shape = RoundedCornerShape(15.dp)) {
             SelectionContainer { Text(item.body, Modifier.padding(11.dp), style = MaterialTheme.typography.bodyMedium) }
-        } else ResponseBody(item.body)
+        } else ResponseBody(liveText ?: item.body)
         val files = remember(item.attachments) { attachmentList(item.attachments) }
         files.forEach { entry ->
             TextButton(onClick = { onPreview(entry) }, enabled = entry.image) {
@@ -585,7 +612,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
     }
     if (state.isNotBlank()) Block {
         val title = when (state) {
-            "running" -> t("Codex task running", "Codex görevi sürüyor")
+            "running" -> if (activities.isEmpty()) t("Thinking · planning the task", "Düşünüyor · görev planlanıyor") else t("Codex task running", "Codex görevi sürüyor")
             "completed" -> t("Codex response completed", "Codex yanıtı tamamlandı")
             "unverified" -> t("Push not verified", "Push doğrulanmadı")
             "cancelled" -> t("Codex task cancelled", "Codex görevi iptal edildi")

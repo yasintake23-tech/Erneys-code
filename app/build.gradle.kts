@@ -14,8 +14,8 @@ android {
         applicationId = "com.erneys.code"
         minSdk = 29
         targetSdk = 35
-        versionCode = providers.environmentVariable("ERNEYS_VERSION_CODE").orNull?.toInt() ?: 6
-        versionName = "1.4.1"
+        versionCode = providers.environmentVariable("ERNEYS_VERSION_CODE").orNull?.toInt() ?: 7
+        versionName = "1.4.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         javaCompileOptions {
             annotationProcessorOptions {
