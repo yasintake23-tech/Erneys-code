@@ -607,6 +607,15 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
     val proposals by vm.changes.collectAsStateWithLifecycle()
     val usage by vm.agentUsage.collectAsStateWithLifecycle()
     val started by vm.agentStart.collectAsStateWithLifecycle()
+    val remaining by vm.timeRemaining.collectAsStateWithLifecycle()
+    val steering by vm.steering.collectAsStateWithLifecycle()
+    var steerDialog by remember { mutableStateOf(false) }
+    var instruction by remember { mutableStateOf("") }
+    if (steerDialog) AlertDialog(onDismissRequest = { steerDialog = false }, title = { Text(t("Add instruction to current task", "Çalışan göreve talimat ekle")) },
+        text = { OutlinedTextField(value = instruction, onValueChange = { instruction = it.take(4000) }, minLines = 3) },
+        confirmButton = { Button(onClick = { vm.steerCurrentTask(instruction); steerDialog = false; instruction = "" },
+            enabled = instruction.isNotBlank() && !steering) { Text(t("Send instruction", "Talimat gönder")) } },
+        dismissButton = { TextButton(onClick = { steerDialog = false }) { Text(t("Cancel", "İptal")) } })
     var expanded by rememberSaveable(started) { mutableStateOf(true) }
     var seconds by remember(started) { mutableLongStateOf(0) }
     LaunchedEffect(started, state) {
@@ -622,6 +631,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
             "completed" -> t("Codex response completed", "Codex yanıtı tamamlandı")
             "unverified" -> t("Push not verified", "Push doğrulanmadı")
             "cancelled" -> t("Codex task cancelled", "Codex görevi iptal edildi")
+            "timed_out" -> t("Task time limit reached", "Görev süre sınırı doldu")
             else -> t("Codex task failed", "Codex görevi başarısız")
         }
         StatusDot(state == "running" || state == "completed", if (approval != null) t("Waiting for your approval", "Onayınız bekleniyor") else title)
@@ -632,7 +642,17 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
         }
         Text(t("${steps.size} tools · ${proposals.size} proposals · ${seconds}s", "${steps.size} araç · ${proposals.size} öneri · ${seconds} sn"),
             color = muted, style = MaterialTheme.typography.labelSmall)
-        if (usage.input != null) Text(t("${usage.input} input / ${usage.output} output tokens", "${usage.input} girdi / ${usage.output} çıktı tokenı"),
+        if (state == "running") {
+            remaining?.let { left ->
+                Text(t("Remaining: ${left / 60_000}m ${left / 1000 % 60}s", "Kalan: ${left / 60_000} dk ${left / 1000 % 60} sn"),
+                    color = if (left < 120_000) MaterialTheme.colorScheme.error else muted)
+            }
+            Row {
+                TextButton(onClick = vm::extendCurrentTask) { Text(t("+15 min", "+15 dk")) }
+                TextButton(onClick = { steerDialog = true }, enabled = !steering && approval == null) { Text(t("Add instruction", "Talimat ekle")) }
+            }
+        }
+        if (usage.input != null) Text(t("${usage.input} input / ${usage.output} output tokens · ${usage.cached ?: 0} cached", "${usage.input} girdi / ${usage.output} çıktı tokenı · ${usage.cached ?: 0} önbellek"),
             color = muted, style = MaterialTheme.typography.labelSmall)
         Row {
             TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) t("Hide timeline", "Zaman çizelgesini gizle") else t("Show timeline", "Zaman çizelgesini göster")) }

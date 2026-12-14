@@ -6,6 +6,7 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.util.UUID
+import kotlinx.serialization.encodeToString
 
 internal data class BackgroundLease(
     val id: String,
@@ -21,9 +22,14 @@ internal class BackgroundTaskController(private val context: Context) {
     private val store = context.getSharedPreferences("background-task-v1", Context.MODE_PRIVATE)
     private val gate = Any()
     val active = MutableStateFlow<BackgroundLease?>(null)
-    val recovery = MutableStateFlow(store.getString("active_id", null)?.let {
-        store.getString("project", "").orEmpty() to store.getString("branch", "").orEmpty()
-    })
+    private fun readJournal(): TaskJournal? {
+        val id = store.getString("active_id", null) ?: return null
+        return runCatching { store.getString("journal", null)?.let { json.decodeFromString<TaskJournal>(it) } }.getOrNull()
+            ?: TaskJournal(id, store.getString("project", "").orEmpty(), store.getString("branch", "").orEmpty(),
+                store.getString("conversation", "").orEmpty(), store.getLong("started", 0L))
+    }
+    val recovery = MutableStateFlow(readJournal())
+    private var currentJournal: TaskJournal? = null
 
     fun start(project: String, branch: String, conversation: String): BackgroundLease {
         val lease = synchronized(gate) {
@@ -46,16 +52,36 @@ internal class BackgroundTaskController(private val context: Context) {
 
     // Called on the worker before any provider request or native tool is started.
     fun persist(lease: BackgroundLease): Boolean = synchronized(gate) {
-        active.value?.id == lease.id && store.edit().putString("active_id", lease.id)
+        if (active.value?.id != lease.id) return@synchronized false
+        val journal = TaskJournal(lease.id, lease.project, lease.branch, lease.conversation, lease.started)
+        val saved = store.edit().putString("active_id", lease.id)
             .putString("project", lease.project).putString("branch", lease.branch)
-            .putString("conversation", lease.conversation).putLong("started", lease.started).commit()
+            .putString("conversation", lease.conversation).putLong("started", lease.started)
+            .putString("journal", json.encodeToString(journal)).commit()
+        if (saved) currentJournal = journal
+        saved
+    }
+
+    fun checkpoint(update: (TaskJournal) -> TaskJournal): Boolean = synchronized(gate) {
+        val previous = currentJournal ?: return@synchronized false
+        if (active.value?.id != previous.id) return@synchronized false
+        val next = update(previous)
+        check(next.id == previous.id)
+        val saved = store.edit().putString("journal", json.encodeToString(next)).commit()
+        if (saved) currentJournal = next
+        saved
+    }
+
+    fun retainInterruption() = synchronized(gate) {
+        currentJournal?.let { recovery.value = it.copy(phase = "interrupted") }
     }
 
     fun release(lease: BackgroundLease) = synchronized(gate) {
         if (active.value?.id != lease.id) return@synchronized
-        if (store.getString("active_id", null) == lease.id) {
-            if (!store.edit().clear().commit()) recovery.value = lease.project to lease.branch
+        if (store.getString("active_id", null) == lease.id && recovery.value == null) {
+            if (!store.edit().clear().commit()) recovery.value = currentJournal ?: readJournal()
         }
+        currentJournal = null
         active.value = null
     }
 

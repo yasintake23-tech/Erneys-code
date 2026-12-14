@@ -44,8 +44,14 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
         }
         if (recoveryFlow != null) {
             val interrupted by recoveryFlow.collectAsStateWithLifecycle()
-            interrupted?.let { (project, branch) ->
-                Text(t("Interrupted task: ", "Kesilen görev: ") + "$project / $branch")
+            interrupted?.let { record ->
+                Text(t("Interrupted task: ", "Kesilen görev: ") + "${record.project} / ${record.branch}")
+                Text("ID: ${record.id.take(12)} · ${record.phase} · ${record.steps} tools", color = muted)
+                if (record.repository.isNotBlank()) Text(record.repository + " · " + record.baseline.take(12), color = muted)
+                if (record.pendingOperation.isNotBlank()) Text(t("Unconfirmed operation: ", "Doğrulanmamış işlem: ") + record.pendingOperation, color = MaterialTheme.colorScheme.error)
+                if (record.expiresAt > 0) Text(t("Original budget left: ", "Eski bütçeden kalan: ") + "${record.timeLeft(System.currentTimeMillis()) / 1000}s", color = muted)
+                if (record.input != null) Text("${record.input} input / ${record.output ?: 0} output tokens", color = muted)
+                record.receipts.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
                 Text(t("Review the local diff and remote HEAD before retrying. No operations were replayed automatically.",
                     "Yeniden denemeden önce yerel farkları ve uzak HEAD'i inceleyin. Hiçbir işlem otomatik tekrar edilmedi."), color = muted)
                 OutlinedButton(onClick = { vm.page.value = Page.GIT }) { Text(t("Inspect Git", "Git durumunu incele")) }

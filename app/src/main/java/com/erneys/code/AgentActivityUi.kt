@@ -83,6 +83,7 @@ import androidx.compose.ui.unit.dp
                 "completed" -> t("Task activity", "Görev kaydı")
                 "unverified" -> t("Push not verified", "Push doğrulanmadı")
                 "cancelled" -> t("Task cancelled", "Görev iptal edildi")
+                "timed_out" -> t("Task time limit reached", "Görev süre sınırı doldu")
                 else -> t("Task failed", "Görev başarısız")
             }
             Row(verticalAlignment = Alignment.CenterVertically) {

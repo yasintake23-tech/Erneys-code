@@ -50,6 +50,7 @@ private val tools = listOf(
     ToolSpec("github_issues", "List open issues in the connected repository", optional = listOf("cursor")),
     ToolSpec("github_pull_requests", "List open pull requests in the connected repository", optional = listOf("cursor")),
     ToolSpec("github_dispatch", "Start a configured workflow on the authorized branch after user approval", listOf("workflow"), listOf("inputs")),
+    ToolSpec("github_terminal_run", "Execute a script in the repository's explicitly installed isolated ERNEYS Linux batch workflow. Requires exact script approval. Returns dispatch receipt, not execution result; inspect Actions logs. No network or persistent shell.", listOf("runtime", "script")),
     ToolSpec("github_cancel_run", "Cancel a run on the authorized branch after approval", listOf("run")),
     ToolSpec("github_rerun_failed", "Retry failed jobs on the authorized branch after approval", listOf("run")),
     ToolSpec("github_download_apk", "Download an APK artifact from the authorized branch after user approval", listOf("run", "artifact")),
@@ -60,9 +61,9 @@ private val tools = listOf(
     ToolSpec("github_artifacts", "Read artifact metadata for an Actions run in this repository", listOf("run"), listOf("cursor"))
 )
 private val writeTools = setOf("propose_file", "create_file", "write_file", "apply_patch", "replace_text", "create_directory",
-    "delete_file", "rename_file", "move_file", "git_fetch", "git_pull", "git_stage", "git_commit", "git_push", "github_dispatch", "github_cancel_run", "github_rerun_failed", "github_download_apk", "web_download")
+    "delete_file", "rename_file", "move_file", "git_fetch", "git_pull", "git_stage", "git_commit", "git_push", "github_dispatch", "github_terminal_run", "github_cancel_run", "github_rerun_failed", "github_download_apk", "web_download")
 
-private val actionTools = setOf("github_dispatch", "github_cancel_run", "github_rerun_failed", "github_download_apk")
+private val actionTools = setOf("github_terminal_run", "github_dispatch", "github_cancel_run", "github_rerun_failed", "github_download_apk")
 
 class WorkspaceTools(
     private val workspace: Workspace,
@@ -81,7 +82,8 @@ class WorkspaceTools(
     private val publicWeb: PublicWeb? = null,
     private val showWebPage: ((WebPage) -> Unit)? = null,
     private val saveWebFile: ((String, String) -> WebDownload)? = null,
-    private val deadline: Long = taskDeadline(policy.minutes)
+    private val deadline: Long = taskDeadline(policy.minutes),
+    private val remainingBudget: () -> Long = { remainingTaskMillis(deadline) }
 ) {
     var mode: AgentMode = AgentMode.ASK
     var steps = 0
@@ -146,7 +148,7 @@ class WorkspaceTools(
         val name = params.str("tool")
         val args = params.child("arguments")
         val outcome = runCatching {
-            check(remainingTaskMillis(deadline) > 0L) { "Task time budget reached" }
+            check(remainingBudget() > 0L) { "Task time budget reached" }
             // Permit hundreds of calls across requests while halting repeated no-progress operations.
             check(++steps <= policy.inferenceRequests * 8) { "Task resource budget reached" }
             val signal = "$name:${args.hashCode()}"
@@ -438,6 +440,30 @@ class WorkspaceTools(
                     }
                 }
             }
+            "github_terminal_run" -> {
+                assertScope(true)
+                check(mode == AgentMode.AGENT && policy.allowCi && approve != null)
+                val repo = connectedRepository()
+                val runtime = argument("runtime")
+                val script = argument("script")
+                require(runtime in setOf("bash", "python", "node", "java", "rust", "cpp") &&
+                    script.isNotBlank() && script.length <= 4000 && protect(script) == script) { "Invalid runtime or script contains a protected credential" }
+                val sha = git.remoteHead(token, policy.branch, context)
+                require(sha.matches(Regex("[0-9a-f]{40}")))
+                val workflow = github.get("repos/$repo/actions/workflows/erneys-terminal.yml", token).jsonObject
+                check(workflow.str("state") == "active" && workflow.str("path") == ".github/workflows/erneys-terminal.yml") { "Install and review the isolated runner workflow first" }
+                confirmAction("Run isolated Linux script", "$repo / ${policy.branch}",
+                    "Remote SHA $sha · runtime $runtime · no network, no write-back", context, null, script)
+                check(git.remoteHead(token, policy.branch, context) == sha) { "Remote branch changed; request new approval" }
+                github.post("repos/$repo/actions/workflows/erneys-terminal.yml/dispatches", token, buildJsonObject {
+                    put("ref", policy.branch)
+                    putJsonObject("inputs") { put("runtime", runtime); put("script", script); put("expected_sha", sha) }
+                })
+                buildJsonObject {
+                    put("accepted", true); put("head_sha", sha); put("branch", policy.branch)
+                    put("workflow", workflow.str("id")); put("note", "Dispatch accepted. Read workflow runs and job logs for actual exit status; do not retry blindly.")
+                }.toString()
+            }
             "github_dispatch", "github_cancel_run", "github_rerun_failed", "github_download_apk" -> {
                 assertScope(true)
                 check(policy.allowCi && approve != null)
@@ -528,21 +554,21 @@ class WorkspaceTools(
                 } else 0L
                 fun load(): JsonArray {
                     context.ensureActive()
-                    check(remainingTaskMillis(deadline) > 0L) { "Task time budget reached" }
+                    check(remainingBudget() > 0L) { "Task time budget reached" }
                     val result = github.get("repos/$repo/actions/$endpoint", token, index, query).jsonObject
                     return result["workflow_runs"] as? JsonArray ?: error("GitHub returned no workflow_runs array")
                 }
                 fun ordered(items: JsonArray) = orderedActionRuns(items.map { it.jsonObject }, selectedBranch, commit.ifEmpty { null })
                 var items = load()
                 var runs = ordered(items)
-                val stop = minOf(remainingTaskMillis(deadline), wait * 1000L)
+                val stop = minOf(remainingBudget(), wait * 1000L)
                 val pollStart = System.nanoTime()
                 // Return immediately by default; when explicitly waiting, follow the newest run, not an old success.
                 while (index == 1 && (runs.firstOrNull()?.let(::activeActionRun) ?: true) &&
                     stop - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - pollStart) >= 12_000L) {
                     repeat(24) {
                         context.ensureActive()
-                        check(remainingTaskMillis(deadline) > 0L) { "Task time budget reached" }
+                        check(remainingBudget() > 0L) { "Task time budget reached" }
                         Thread.sleep(500)
                     }
                     items = load()
@@ -663,11 +689,11 @@ class WorkspaceTools(
     private fun confirmAction(title: String, scope: String, detail: String, context: CoroutineContext,
                               before: String? = null, after: String? = null) {
         context.ensureActive()
-        check(remainingTaskMillis(deadline) > 0L)
+        check(remainingBudget() > 0L)
         val request = AgentApproval(id(), title, scope, protect(detail), before?.let(::protect), after?.let(::protect))
         check(approve?.invoke(request) == true) { "User declined or approval expired; do not retry without a new user request" }
         context.ensureActive()
-        check(remainingTaskMillis(deadline) > 0L) { "Task time budget reached" }
+        check(remainingBudget() > 0L) { "Task time budget reached" }
         workspace.audit(project, "$taskId approved " + title + " " + protect(scope).replace(Regex("[\\r\\n]"), " ").take(250))
     }
 

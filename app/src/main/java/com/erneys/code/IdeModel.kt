@@ -234,8 +234,46 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
     private fun recordSessionCost(profile: ProviderProfile, cost: Double?) {
         if (cost != null) sessionCosts.merge(profile.id, cost, Double::plus)
     }
-    private var activeAgentThread = ""
-    private var activeAgentTurn = ""
+    @Volatile private var activeAgentThread = ""
+    @Volatile private var activeAgentTurn = ""
+    @Volatile private var liveClock: AdjustableTaskClock? = null
+    val timeRemaining = MutableStateFlow<Long?>(null)
+    val steering = MutableStateFlow(false)
+
+    fun extendCurrentTask() {
+        val clock = liveClock ?: return
+        if (clock.extend(15)) {
+            timeRemaining.value = clock.remaining()
+            viewModelScope.launch(Dispatchers.IO) {
+                backgroundTasks?.checkpoint { it.copy(expiresAt = System.currentTimeMillis() + clock.remaining()) }
+            }
+        } else notice(localized("The task cannot be extended beyond 120 minutes.", "Görev 120 dakikanın üzerine uzatılamaz."))
+    }
+
+    fun steerCurrentTask(instruction: String) {
+        val native = runtime ?: return
+        val thread = activeAgentThread
+        val turn = activeAgentTurn
+        val conversation = active.value ?: return
+        if (!agentLive.value || thread.isBlank() || turn.isBlank() || steering.value ||
+            toolApproval.value != null || conversation.id != agentConversation.value) return
+        val text = instruction.trim()
+        if (text.isBlank() || text.length > 4000) return
+        steering.value = true
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val reply = native.rpc.call("turn/steer", buildJsonObject {
+                    put("threadId", thread); put("expectedTurnId", turn)
+                    putJsonArray("input") { addJsonObject { put("type", "text"); put("text", text) } }
+                })
+                check(reply.str("turnId") == turn) { "The active turn changed" }
+                dao.append(Message(conversation.id, "user", text, execution = AgentMode.AGENT.name))
+                notice(localized("Instruction delivered to the active task", "Talimat çalışan göreve iletildi"))
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (e: Exception) { notice(localized("Instruction was not confirmed. Check the current task before retrying.", "Talimat doğrulanmadı. Tekrarlamadan önce mevcut görevi kontrol edin.")) }
+            finally { steering.value = false }
+        }
+    }
 
     init {
         operation {
@@ -935,6 +973,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 notice(failure(error))
             }
             finally {
+                liveClock = null
+                timeRemaining.value = null
                 lease?.let { backgroundTasks?.release(it) }
                 agentLive.value = false; working.value = false; response.value = ""; streamingSequence.value = 0L
                 requestPhase.value = ""; activeAgentTurn = ""
@@ -1342,6 +1382,9 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         val secret = profiles.secret(profile)
         val taskContext = currentCoroutineContext()
         val githubToken = vault.get("github")
+        val clock = AdjustableTaskClock(policy.minutes)
+        liveClock = clock
+        timeRemaining.value = clock.remaining()
         val deadline = taskDeadline(policy.minutes)
         val toolHost = WorkspaceTools(workspace, name, listOf(secret.key, githubToken) + secret.headers.values,
             policy, association.value, githubToken, gitAccount.value, github,
@@ -1351,7 +1394,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 downloaded.value = file
                 file.length()
             }, publicWeb = publicWeb, showWebPage = { browserPage.value = it },
-            saveWebFile = { url, filename -> saveWebDownload(url, filename, taskContext) }, deadline = deadline)
+            saveWebFile = { url, filename -> saveWebDownload(url, filename, taskContext) }, deadline = deadline, remainingBudget = { clock.remaining() })
         toolHost.mode = mode
         val daily = dao.spend(startOfDay(), profile.id)
         val estimatePerCall = enforceBudget(settings, settings.context.toLong(), costFor(profile), daily)
@@ -1360,6 +1403,14 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             (spendingRoom / estimatePerCall).toInt().coerceAtMost(policy.inferenceRequests)
         } else policy.inferenceRequests
         check(safeRequests > 0) { "The remaining task budget cannot cover one request" }
+        backgroundTasks?.let { manager ->
+            check(manager.checkpoint { it.copy(conversation = conversation.id, repository = association.value?.slug.orEmpty(),
+                branch = runCatching { LocalGit(workspace.root(name)).currentBranch() }.getOrDefault(""),
+                profileId = profile.id, mode = mode.name, baseline = runCatching { LocalGit(workspace.root(name)).head() }.getOrDefault(""),
+                expiresAt = System.currentTimeMillis() + clock.remaining(), requestsLimit = safeRequests, phase = "running") }) {
+                "Unable to persist task checkpoint"
+            }
+        }
         runtime?.close()
         toolHistory.value = emptyList()
         verifiedGit.value = emptyList()
@@ -1381,6 +1432,9 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                     val entry = AgentActivity(id(), tool, target, System.currentTimeMillis())
                     agentActivities.update { (it + entry).takeLast(300) }
                     try {
+                        if (journalMutation(tool)) backgroundTasks?.let { manager ->
+                            check(manager.checkpoint { it.before(tool) }) { "Cannot persist mutation intent" }
+                        }
                         val result = toolHost.handle(method, params, taskContext)
                         val ok = result["success"]?.jsonPrimitive?.booleanOrNull == true
                         val detail = result.arr("contentItems").firstOrNull()?.jsonObject?.str("text").orEmpty()
@@ -1394,7 +1448,14 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                             elapsed = System.currentTimeMillis() - entry.started, summary = summary, detail = detail.take(6000)) else it } }
                         val line = listOf(tool, target, status + ": " + summary).filter(String::isNotBlank).joinToString(" · ")
                         toolHistory.update { (it + line).takeLast(500) }
-                        if (ok && tool in setOf("git_commit", "git_push", "github_dispatch", "github_download_apk")) verifiedGit.update { it + "$tool · $detail" }
+                        val receipt = if (ok && tool in setOf("git_commit", "git_push", "github_dispatch", "github_terminal_run", "github_download_apk")) detail else null
+                        if (receipt != null) verifiedGit.update { it + "$tool · $receipt" }
+                        if (journalMutation(tool)) backgroundTasks?.let { manager ->
+                            if (!manager.checkpoint { it.after(tool, ok, receipt).copy(input = agentUsage.value.input, output = agentUsage.value.output) }) {
+                                manager.retainInterruption()
+                                error("Mutation result could not be persisted; review actual repository state")
+                            }
+                        }
                         result
                     } catch (failure: Throwable) {
                         agentActivities.update { list -> list.map { if (it.id == entry.id) it.copy(status = "failed", elapsed = System.currentTimeMillis() - entry.started,
@@ -1426,6 +1487,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                         val usage = data.child("tokenUsage")
                         counts = usageCounter.record(usage.child("total"), usage.child("last"))
                         agentUsage.value = counts
+                        backgroundTasks?.checkpoint { it.copy(input = counts.input, output = counts.output) }
                     }
                     "turn/completed" -> {
                         val turn = data.child("turn")
@@ -1439,14 +1501,19 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             }
         }
         try {
-            val completedInTime = withTimeoutOrNull(remainingTaskMillis(deadline)) {
+            val clockTicker = viewModelScope.launch {
+                while (isActive && liveClock === clock) { timeRemaining.value = clock.remaining(); delay(1000L) }
+            }
+            val completedInTime = try { awaitAdjustableTask(clock) {
                 native.rpc.initialize()
                 // The native tool list is fixed at thread creation. Never resume a thread with a different policy or mode schema.
                 val schema = toolHost.schema()
                 val schemaHash = java.security.MessageDigest.getInstance("SHA-256").digest(schema.toString().toByteArray())
                     .joinToString("") { "%02x".format(it) }.take(16)
-                val sessionKey = "workspace-v3-${profile.id}-${profile.destination()}-${settings.model}-$name-${conversation.id}-${mode.name}-$schemaHash-$compact"
-                val existing = resume ?: if (reuseHistory) prefs.get(sessionKey).ifBlank { null } else null
+                val scopeKey = changeFingerprint(json.encodeToString(policy.copy(approvedChange = null))).take(16)
+                val sessionKey = "workspace-v4-${profile.id}-${profile.destination()}-${settings.model}-$name-${conversation.id}-${mode.name}-$schemaHash-$scopeKey-$compact"
+                val turnCount = prefs.get("$sessionKey-turns").toIntOrNull() ?: 0
+                val existing = if (canReuseNativeThread(reuseHistory, turnCount)) prefs.get(sessionKey).ifBlank { null } else null
                 usageCounter.resumed = existing != null
                 val thread = native.thread(existing, settings, schema, compact = compact)
                 val threadId = thread.str("id")
@@ -1454,6 +1521,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 session.value = threadId
                 activeAgentThread = threadId
                 prefs.save(sessionKey, threadId)
+                prefs.save("$sessionKey-turns", (if (existing == null) 1 else turnCount + 1).toString())
                 fun scopedPrompt(): String {
                     val allowed = when (mode) {
                         AgentMode.AUTO, AgentMode.ASK -> "Answer using real read-only workspace and Git tools. For permission questions use workspace_permissions, distinguish current read-only mode from saved access and GitHub token permissions. For branch, commit, files or repository questions, inspect the relevant tools before answering. Never claim you cannot access the workspace when the host provides tools. Never modify files in this mode."
@@ -1484,7 +1552,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                     agentState.value = if (askedPush && verifiedGit.value.none { it.startsWith("git_push ·") }) "unverified" else "completed"
                 }
                 true
-            } ?: false
+            } ?: false } finally { clockTicker.cancel() }
             if (!completedInTime) {
                 agentState.value = "timed_out"
                 lastRequestFailed.value = true
@@ -1496,6 +1564,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         } finally {
             approvalReply?.complete(false)
             collector.cancel()
+            native.close()
+            if (runtime === native) runtime = null
             changes.value = synchronized(toolHost) { toolHost.proposals.values.toList() }
             withContext(NonCancellable) {
                 val receiptNote = if (agentState.value == "unverified") "\n\n" + localized("ERNEYS verification: no successful push receipt was received.", "ERNEYS doğrulaması: başarılı push kaydı alınmadı.") else ""
@@ -1532,10 +1602,10 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                     outcome = when (agentState.value) { "completed" -> "success"; "cancelled" -> "cancelled"; else -> if ((rateCooldowns.value[rateKey(profile)] ?: 0L) > System.currentTimeMillis()) "rate_limit" else "failed" },
                     measured = measured))
             }
-            native.close()
-            refreshGit()
-            if (project.value == name) showFolder(folder.value)
-            if (runtime === native) runtime = null
+            withContext(NonCancellable) {
+                refreshGit()
+                if (project.value == name) showFolder(folder.value)
+            }
         }
     }
 

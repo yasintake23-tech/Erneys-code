@@ -1,0 +1,73 @@
+name: ERNEYS isolated Linux batch terminal
+on:
+  workflow_dispatch:
+    inputs:
+      runtime:
+        description: Runtime (offline inside container)
+        required: true
+        type: choice
+        options: [bash, python, node, java, rust, cpp]
+      script:
+        description: Exact Bash script to execute in isolated disposable workspace
+        required: true
+        type: string
+      expected_sha:
+        description: Expected full remote commit SHA
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  isolated-command:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify snapshot and execute isolated batch
+        shell: bash
+        env:
+          RUNTIME: ${{ inputs.runtime }}
+          SCRIPT: ${{ inputs.script }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_SHA" ]]
+          [[ ${#SCRIPT} -gt 0 && ${#SCRIPT} -le 4000 ]]
+          case "$RUNTIME" in
+            bash) image=ubuntu:24.04 ;;
+            python) image=python:3.12-bookworm ;;
+            node) image=node:22-bookworm ;;
+            java) image=eclipse-temurin:17-jdk ;;
+            rust) image=rust:1.85-bookworm ;;
+            cpp) image=gcc:14-bookworm ;;
+            *) exit 2 ;;
+          esac
+          snapshot="$(mktemp -d)"
+          container="erneys-terminal-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true; rm -rf "$snapshot"' EXIT
+          git archive HEAD | tar -x -C "$snapshot"
+          chmod -R a+rX "$snapshot"
+          docker pull "$image"
+          marker="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+          echo "::stop-commands::$marker"
+          set +e
+          printf '%s\n' "$SCRIPT" | timeout --kill-after=10s 180s docker run --rm -i --name "$container" \
+            --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --pids-limit 128 --memory 2g --cpus 2 --user 65534:65534 \
+            --mount "type=bind,source=$snapshot,target=/source,readonly" \
+            --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 \
+            --tmpfs /work:rw,nosuid,nodev,size=768m,mode=1777 \
+            -e HOME=/tmp -w /work "$image" /bin/bash -c 'cp -a /source/. /work/ && exec /bin/bash -s' \
+            2>&1 | python3 -c 'import sys; n=0
+          for chunk in iter(lambda:sys.stdin.buffer.read(8192),b""):
+              if n<131072: sys.stdout.buffer.write(chunk[:131072-n]); sys.stdout.buffer.flush()
+              n+=len(chunk)
+          if n>131072: print("\n[output capped at 128 KiB]")'
+          status=${PIPESTATUS[1]}
+          set -e
+          echo "::$marker::"
+          echo "ERNEYS_TERMINAL_EXIT=$status"
+          exit "$status"

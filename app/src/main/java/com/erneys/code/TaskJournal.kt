@@ -1,0 +1,43 @@
+package com.erneys.code
+
+import kotlinx.serialization.Serializable
+
+/** Private recovery metadata only. No keys, raw prompts, source text, or approval replay. */
+@Serializable
+internal data class TaskJournal(
+    val id: String,
+    val project: String,
+    val branch: String,
+    val conversation: String,
+    val started: Long,
+    val repository: String = "",
+    val profileId: String = "",
+    val mode: String = "",
+    val baseline: String = "",
+    val expiresAt: Long = 0,
+    val requestsLimit: Int = 0,
+    val steps: Int = 0,
+    val input: Long? = null,
+    val output: Long? = null,
+    val pendingOperation: String = "",
+    val receipts: List<String> = emptyList(),
+    val phase: String = "starting"
+) {
+    fun before(tool: String): TaskJournal = copy(pendingOperation = tool, phase = "executing")
+    fun after(tool: String, ok: Boolean, receipt: String?): TaskJournal = copy(
+        steps = steps + 1, pendingOperation = "", phase = "running",
+        receipts = if (ok && receipt != null) (receipts + "$tool · " + receipt.take(700)).takeLast(12) else receipts
+    )
+    fun timeLeft(now: Long): Long = if (expiresAt > now) expiresAt - now else 0L
+}
+
+/** Bounded thread reuse; policy and scope are part of the stored key. */
+internal fun canReuseNativeThread(reuseRequested: Boolean, previousTurns: Int): Boolean =
+    reuseRequested && previousTurns in 1..3
+
+internal fun journalMutation(tool: String): Boolean = tool in setOf(
+    "create_file", "write_file", "replace_text", "apply_patch", "propose_file", "create_directory",
+    "delete_file", "move_file", "rename_file", "git_checkout", "git_pull", "git_fetch", "git_stage",
+    "git_commit", "git_push", "github_dispatch", "github_cancel_run", "github_rerun_failed",
+    "github_terminal_run", "github_download_apk", "web_download", "terminal"
+)

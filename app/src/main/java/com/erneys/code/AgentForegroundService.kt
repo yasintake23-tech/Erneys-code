@@ -66,6 +66,13 @@ class AgentForegroundService : Service() {
             releaseWake()
             if (owner.backgroundTasks.active.value == null) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
+                val manager = getSystemService(NotificationManager::class.java)
+                if (androidx.core.app.NotificationManagerCompat.from(this@AgentForegroundService).areNotificationsEnabled()) {
+                    val phase = owner.ide.agentState.value
+                    runCatching { manager.notify(COMPLETION_ID, NotificationCompat.Builder(this@AgentForegroundService, CHANNEL)
+                        .setSmallIcon(R.drawable.ic_erneys).setContentTitle("ERNEYS CODE · Task ended")
+                        .setContentText(phase.take(80)).setAutoCancel(true).setVisibility(NotificationCompat.VISIBILITY_PRIVATE).build()) }
+                }
                 stopSelfResult(startId)
             }
         }
@@ -107,6 +114,7 @@ class AgentForegroundService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
+        owner.backgroundTasks.retainInterruption()
         lease?.let { owner.ide.stopBackgroundTask(it.id) }
         releaseWake()
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -126,5 +134,6 @@ class AgentForegroundService : Service() {
         private const val STOP = "com.erneys.code.STOP_TASK"
         private const val CHANNEL = "coding-tasks"
         private const val NOTIFICATION_ID = 1501
+        private const val COMPLETION_ID = 1502
     }
 }
