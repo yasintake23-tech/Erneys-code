@@ -396,6 +396,8 @@ private fun Ide(vm: IdeModel) {
     val messages by vm.messages.collectAsStateWithLifecycle()
     val profile by vm.selected.collectAsStateWithLifecycle()
     val profiles by vm.allProfiles.collectAsStateWithLifecycle()
+    val fallbackId by vm.fallbackProfile.collectAsStateWithLifecycle()
+    val fallback = profiles.firstOrNull { it.id == fallbackId && it.id != profile?.id }
     val busy by vm.working.collectAsStateWithLifecycle()
     var query by rememberSaveable { mutableStateOf("") }
     var input by rememberSaveable { mutableStateOf("") }
@@ -430,6 +432,12 @@ private fun Ide(vm: IdeModel) {
                         })
                     }
                 }
+            }
+            fallback?.let { choice ->
+                TextButton({
+                    confirmText = "Switch to ${choice.name}? Existing conversation context may be sent there on the next request."
+                    confirm = { vm.selectProfile(choice) }
+                }, enabled = !busy) { Text("Use fallback") }
             }
             TextButton({ importer.launch(arrayOf("application/json", "text/plain")) }) { Text("Import JSON") }
             if (conversation != null) {
@@ -469,7 +477,11 @@ private fun Ide(vm: IdeModel) {
                         if (!busy && message.role == "assistant" && message == messages.lastOrNull()) {
                             TextButton({
                                 val last = messages.lastOrNull { it.sequence < message.sequence && it.role == "user" }
-                                if (last != null) vm.send(last.body, message.sequence, true)
+                                if (last != null && profile != null) {
+                                    val destination = profile
+                                    confirmText = "Send prior messages to ${destination?.name} to regenerate this response?"
+                                    confirm = { vm.send(last.body, message.sequence, true, destination) }
+                                }
                             }) { Text("Regenerate") }
                         }
                     }
@@ -479,7 +491,13 @@ private fun Ide(vm: IdeModel) {
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         Input(input, { input = it }, if (edits == null) "Message" else "Edit and resend", multiline = true)
         Controls {
-            Button({ vm.send(input, edits); input = ""; edits = null }, enabled = !busy && input.isNotBlank() && profile != null) { Text("Send") }
+            Button({
+                val destination = profile
+                val prompt = input
+                val revision = edits
+                confirmText = "Send this message and relevant earlier messages to ${destination?.name}?"
+                confirm = { vm.send(prompt, revision, approved = destination); input = ""; edits = null }
+            }, enabled = !busy && input.isNotBlank() && profile != null) { Text("Send") }
             if (busy) OutlinedButton(vm::stop) { Text("Stop") }
             if (edits != null) TextButton({ edits = null; input = "" }) { Text("Cancel edit") }
         }
@@ -496,11 +514,14 @@ private fun Ide(vm: IdeModel) {
     val proposals by vm.changes.collectAsStateWithLifecycle()
     val checkpoints by vm.checkpointList.collectAsStateWithLifecycle()
     val busy by vm.working.collectAsStateWithLifecycle()
-    val profile by vm.selected.collectAsStateWithLifecycle()
+    val selected by vm.selected.collectAsStateWithLifecycle()
+    val roles by vm.roleProfiles.collectAsStateWithLifecycle()
+    val profiles by vm.allProfiles.collectAsStateWithLifecycle()
     val output by vm.textOutput.collectAsStateWithLifecycle()
     var input by rememberSaveable { mutableStateOf("") }
     var memory by rememberSaveable { mutableStateOf("") }
     var mode by rememberSaveable { mutableStateOf(AgentMode.ASK) }
+    val profile = profiles.firstOrNull { it.id == roles[mode] } ?: selected
     var detail by remember { mutableStateOf(false) }
     var reasoning by remember { mutableStateOf(false) }
     var confirmation by remember { mutableStateOf<(() -> Unit)?>(null) }
@@ -518,11 +539,11 @@ private fun Ide(vm: IdeModel) {
             val enabled = !busy && input.isNotBlank() && project.isNotBlank() && profile?.settings?.let(CodexRuntime::compatible) == true
             Button({
                 confirmationText = "Send this request and relevant workspace content to ${profile?.name}? File writes stay pending until accepted."
-                confirmation = { vm.agent(input, mode) }
+                confirmation = { vm.agent(input, mode, approved = profile) }
             }, enabled = enabled) { Text("Run Codex") }
             OutlinedButton({
                 confirmationText = "Resume the saved session and share relevant local project context with ${profile?.name}?"
-                confirmation = { vm.resumeAgent(input, mode) }
+                confirmation = { vm.resumeAgent(input, mode, profile) }
             }, enabled = enabled) { Text("Resume") }
             if (busy) TextButton(vm::stop) { Text("Stop") }
         }
@@ -600,11 +621,16 @@ private fun Ide(vm: IdeModel) {
 @Composable private fun Settings(vm: IdeModel) {
     val profiles by vm.allProfiles.collectAsStateWithLifecycle()
     val selected by vm.selected.collectAsStateWithLifecycle()
+    val roleProfiles by vm.roleProfiles.collectAsStateWithLifecycle()
+    val fallback by vm.fallbackProfile.collectAsStateWithLifecycle()
     val output by vm.textOutput.collectAsStateWithLifecycle()
     var edited by remember { mutableStateOf<ProviderProfile?>(null) }
     var deleting by remember { mutableStateOf<ProviderProfile?>(null) }
     var token by remember { mutableStateOf("") }
     var showModels by remember { mutableStateOf(false) }
+    var verifyModel by remember { mutableStateOf<ProviderProfile?>(null) }
+    var notices by remember { mutableStateOf(false) }
+    val context = LocalContext.current
     ScrollPage {
         Title(stringResource(R.string.settings), "AI connections, credentials and language")
         Block {
@@ -614,12 +640,19 @@ private fun Ide(vm: IdeModel) {
                     Text((if (profile.favorite) "★ " else "") + profile.name + if (selected?.id == profile.id) "  ·  Active" else "",
                         style = MaterialTheme.typography.titleMedium, color = mint)
                     Text(profile.settings.provider.name + " / " + profile.settings.protocol.name + " / " + profile.settings.model, color = muted)
-                    Text(if (CodexRuntime.compatible(profile.settings)) "Unverified · Codex protocol available" else "Chat only", color = muted)
+                    Text(when {
+                        profile.agentVerified -> "Limited Agent Support · tool call verified"
+                        CodexRuntime.compatible(profile.settings) -> "Unverified · Codex protocol available"
+                        else -> "Chat Only"
+                    }, color = muted)
                     Controls {
                         TextButton({ vm.selectProfile(profile) }) { Text("Select") }
                         TextButton({ edited = profile }) { Text("Edit") }
                         TextButton({ edited = profile.copy(id = id(), name = "${profile.name} copy") }) { Text("Duplicate") }
                         TextButton({ vm.testProvider(profile) }) { Text("Test connection") }
+                        if (CodexRuntime.compatible(profile.settings)) {
+                            TextButton({ verifyModel = profile }) { Text("Verify tool calling") }
+                        }
                         TextButton({ showModels = true; vm.models(profile) }) { Text("Discover models") }
                         TextButton({ deleting = profile }) { Text("Delete") }
                     }
@@ -628,6 +661,16 @@ private fun Ide(vm: IdeModel) {
             }
             Button({ edited = ProviderProfile() }) { Text("Add provider profile") }
             if (showModels && output.isNotBlank()) SelectionContainer { Text(output, fontFamily = FontFamily.Monospace) }
+        }
+        if (profiles.isNotEmpty()) Block {
+            Text("Task models and fallback", style = MaterialTheme.typography.titleLarge)
+            listOf(AgentMode.PLAN, AgentMode.AGENT, AgentMode.REVIEW).forEach { mode ->
+                ProfileChoice(mode.name.lowercase().replaceFirstChar(Char::uppercase),
+                    profiles.filter { CodexRuntime.compatible(it.settings) }, roleProfiles[mode].orEmpty()) {
+                    vm.useRoleProfile(mode, it)
+                }
+            }
+            ProfileChoice("Manual fallback", profiles, fallback, vm::setFallback)
         }
         Block {
             Text("GitHub", style = MaterialTheme.typography.titleLarge)
@@ -649,12 +692,42 @@ private fun Ide(vm: IdeModel) {
         Block {
             Text("ERNEYS CODE · 1.0.0", style = MaterialTheme.typography.titleLarge)
             Text("An independent Erneys Studio application incorporating the open-source OpenAI Codex engine.", color = muted)
+            TextButton({ notices = true }) { Text("Open-source notices") }
         }
+    }
+    if (notices) AlertDialog(onDismissRequest = { notices = false }, title = { Text("Codex license and notices") },
+        text = {
+            val text = remember {
+                listOf("NOTICE", "LICENSE").joinToString("\n\n") { name ->
+                    context.assets.open(name).bufferedReader().use { it.readText() }
+                }
+            }
+            SelectionContainer { Text(text, Modifier.verticalScroll(rememberScrollState()), style = MaterialTheme.typography.bodySmall) }
+        }, confirmButton = { TextButton({ notices = false }) { Text("Close") } })
+    verifyModel?.let { model ->
+        Confirm("Run a real, billed tool-calling check on ${model.name} without providing workspace files?",
+            { verifyModel = null }) { vm.verifyAgentProfile(model) }
     }
     edited?.let { ProfileForm(it, { edited = null }) { profile, key, headers ->
         vm.saveProfile(profile, key, headers); edited = null
     } }
     deleting?.let { profile -> Confirm("Remove ${profile.name} and its stored credentials?", { deleting = null }) { vm.deleteProfile(profile) } }
+}
+
+@Composable private fun ProfileChoice(label: String, profiles: List<ProviderProfile>, id: String,
+                                      choice: (ProviderProfile?) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        TextButton({ expanded = true }) {
+            Text("$label: ${profiles.firstOrNull { it.id == id }?.name ?: "Use active profile"} ▾")
+        }
+        DropdownMenu(expanded, { expanded = false }) {
+            DropdownMenuItem(text = { Text("Clear selection") }, onClick = { expanded = false; choice(null) })
+            profiles.forEach { profile ->
+                DropdownMenuItem(text = { Text(profile.name) }, onClick = { expanded = false; choice(profile) })
+            }
+        }
+    }
 }
 
 @Composable private fun ProfileForm(profile: ProviderProfile, dismiss: () -> Unit,

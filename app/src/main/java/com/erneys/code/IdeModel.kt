@@ -42,6 +42,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
     val usage = dao.allUsage().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val allProfiles = MutableStateFlow(emptyList<ProviderProfile>())
     val selected = MutableStateFlow<ProviderProfile?>(null)
+    val roleProfiles = MutableStateFlow(emptyMap<AgentMode, String>())
+    val fallbackProfile = MutableStateFlow("")
     val working = MutableStateFlow(false)
     val reading = MutableStateFlow(false)
     val status = MutableStateFlow("")
@@ -68,6 +70,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         operation {
             projects.value = workspace.names()
             allProfiles.value = profiles.list()
+            roleProfiles.value = AgentMode.entries.map { it to prefs.get("role-${it.name}") }.toMap()
+            fallbackProfile.value = prefs.get("fallback-profile")
             val last = prefs.get("active-profile")
             selected.value = allProfiles.value.firstOrNull { it.id == last } ?: allProfiles.value.firstOrNull()
             val previous = prefs.get("active-project")
@@ -204,7 +208,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
     fun saveProfile(profile: ProviderProfile, key: String?, headers: Map<String, String>?) = operation {
         profiles.save(profile, key, headers)
         allProfiles.value = profiles.list()
-        selected.value = profile
+        selected.value = allProfiles.value.first { it.id == profile.id }
         prefs.save("active-profile", profile.id)
         notice("Provider profile saved")
     }
@@ -213,6 +217,19 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         prefs.save("active-profile", profile.id)
         notice("Provider selected. Review the destination before sharing existing context.")
     }
+    fun useRoleProfile(mode: AgentMode, profile: ProviderProfile?) = operation {
+        val id = profile?.id.orEmpty()
+        prefs.save("role-${mode.name}", id)
+        roleProfiles.update { it + (mode to id) }
+    }
+    fun setFallback(profile: ProviderProfile?) = operation {
+        val choice = profile?.id.orEmpty()
+        prefs.save("fallback-profile", choice)
+        fallbackProfile.value = choice
+    }
+    fun profileFor(mode: AgentMode): ProviderProfile? =
+        allProfiles.value.firstOrNull { it.id == roleProfiles.value[mode] } ?: selected.value
+
     fun deleteProfile(profile: ProviderProfile) = operation {
         check(!working.value) { "Stop the current task before removing credentials" }
         profiles.delete(profile)
@@ -231,6 +248,83 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         }
         check(received) { "The provider returned no text" }
         notice("Provider returned a real text response")
+    }
+    fun verifyAgentProfile(profile: ProviderProfile) = operation {
+        check(!working.value) { "Stop the active task before testing a model" }
+        check(CodexRuntime.compatible(profile.settings))
+        val secret = profiles.secret(profile)
+        val settings = profile.settings.copy(maxTokens = minOf(profile.settings.maxTokens, 256))
+        enforceBudget(settings.copy(maxTokens = settings.maxTokens * 3), settings.context.toLong() * 3,
+            sessionCost, dao.spend(startOfDay()))
+        val challenge = "ERNEYS-" + id().take(8)
+        val called = java.util.concurrent.atomic.AtomicBoolean()
+        val probeTools = buildJsonArray { addJsonObject {
+            put("name", "connection_probe")
+            put("description", "Return a verification code")
+            putJsonObject("inputSchema") {
+                put("type", "object"); putJsonObject("properties") {}
+                put("additionalProperties", false)
+            }
+        } }
+        val native = CodexRuntime.start(app, viewModelScope, profile.copy(settings = settings), secret, requestLimit = 3) { method, params ->
+            require(method == "item/tool/call" && params.str("tool") == "connection_probe" && params.child("arguments").isEmpty())
+            require(called.compareAndSet(false, true))
+            buildJsonObject {
+                put("success", true)
+                putJsonArray("contentItems") { addJsonObject { put("type", "inputText"); put("text", challenge) } }
+            }
+        }
+        native.use {
+            coroutineScope {
+                val complete = CompletableDeferred<String>()
+                val answer = StringBuilder()
+                var usage = Tokens()
+                val observer = launch(start = CoroutineStart.UNDISPATCHED) {
+                    native.rpc.notifications.collect { event ->
+                        val data = event.params
+                        when (event.method) {
+                            "item/agentMessage/delta" -> answer.append(data.str("delta"))
+                            "thread/tokenUsage/updated" -> {
+                                val total = data.child("tokenUsage").child("total")
+                                fun get(name: String) = (total[name] as? JsonPrimitive)?.longOrNull
+                                usage = Tokens(get("inputTokens"), get("outputTokens"), get("cachedInputTokens"))
+                            }
+                            "turn/completed" -> complete.complete(data.child("turn").str("status"))
+                        }
+                    }
+                }
+                try {
+                    native.rpc.initialize()
+                    val thread = native.thread(null, settings, probeTools, ephemeral = true)
+                    native.rpc.call("turn/start", buildJsonObject {
+                        put("threadId", thread.str("id"))
+                        putJsonArray("input") { addJsonObject {
+                            put("type", "text")
+                            put("text", "Call connection_probe with no arguments. Then reply with the exact value it returns.")
+                        } }
+                    })
+                    val result = withTimeout(settings.timeout.toLong() * 1000) { complete.await() }
+                    check(result == "completed" && called.get() && challenge in answer) {
+                        "The model did not complete a real tool call and return its result"
+                    }
+                    profiles.markVerified(profile)
+                    allProfiles.value = profiles.list()
+                    if (selected.value?.id == profile.id) selected.value = allProfiles.value.first { it.id == profile.id }
+                    notice("Tool call and result verified. Android workspace tools are available in limited agent mode.")
+                } finally {
+                    observer.cancel()
+                    withContext(NonCancellable) {
+                        val input = usage.input ?: 0
+                        val output = usage.output ?: 0
+                        if (input + output > 0) {
+                            val cost = estimate(settings, input, output)
+                            sessionCost += cost ?: 0.0
+                            dao.record(Usage(null, settings.provider.name, settings.model, input, output, usage.cached ?: 0, cost))
+                        }
+                    }
+                }
+            }
+        }
     }
     fun models(profile: ProviderProfile) = operation {
         val secret = profiles.secret(profile)
@@ -291,8 +385,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
     private fun startOfDay() = LocalDate.now().atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
-    fun send(prompt: String, replaceFrom: Long? = null, existingUser: Boolean = false) = runTask {
-        val profile = selected.value ?: error("Select a provider profile")
+    fun send(prompt: String, replaceFrom: Long? = null, existingUser: Boolean = false, approved: ProviderProfile? = null) = runTask {
+        val profile = approved ?: selected.value ?: error("Select a provider profile")
         val settings = profile.settings
         val secret = profiles.secret(profile)
         val thread = active.value ?: Conversation(title = prompt.take(70), project = project.value.ifBlank { null }).also {
@@ -396,8 +490,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun agent(prompt: String, mode: AgentMode, resume: String? = null) = runTask {
-        val profile = selected.value ?: error("Select a Responses or Chat Completions provider")
+    fun agent(prompt: String, mode: AgentMode, resume: String? = null, approved: ProviderProfile? = null) = runTask {
+        val profile = approved ?: profileFor(mode) ?: error("Select a Responses or Chat Completions provider")
         val settings = profile.settings
         val name = project.value.ifBlank { error("Open a workspace first") }
         require(prompt.isNotBlank() && roughTokens(prompt) <= settings.context / 3)
@@ -455,14 +549,14 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         try {
             withTimeout(settings.timeout.toLong() * 1000 * 3) {
                 native.rpc.initialize()
-                val existing = resume ?: session.value.takeIf { rememberedProfile == profile.id && it.isNotBlank() }
+                val existing = resume ?: session.value.takeIf { rememberedProfile == "${profile.id}-${profile.destination()}" && it.isNotBlank() }
                 val thread = native.thread(existing, settings, toolHost.schema())
                 val threadId = thread.str("id")
                 check(threadId.isNotBlank()) { "Codex did not return a session ID" }
                 session.value = threadId
-                rememberedProfile = profile.id
+                rememberedProfile = "${profile.id}-${profile.destination()}"
                 activeAgentThread = threadId
-                prefs.save("session-${profile.id}-$name", threadId)
+                prefs.save("session-${profile.id}-${profile.destination()}-$name", threadId)
                 fun scopedPrompt(): String {
                     val allowed = when (mode) {
                         AgentMode.ASK -> "Answer using the read-only project tools as needed."
@@ -497,11 +591,11 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun resumeAgent(prompt: String, mode: AgentMode) {
+    fun resumeAgent(prompt: String, mode: AgentMode, approved: ProviderProfile? = null) {
         viewModelScope.launch {
-            val provider = selected.value ?: return@launch
-            val existing = prefs.get("session-${provider.id}-${project.value}")
-            if (existing.isBlank()) notice("No saved Codex session for this project and provider") else agent(prompt, mode, existing)
+            val provider = approved ?: profileFor(mode) ?: return@launch
+            val existing = prefs.get("session-${provider.id}-${provider.destination()}-${project.value}")
+            if (existing.isBlank()) notice("No saved Codex session for this project and provider") else agent(prompt, mode, existing, provider)
         }
     }
     private suspend fun interruptAgent() {

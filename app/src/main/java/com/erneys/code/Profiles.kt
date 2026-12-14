@@ -10,11 +10,18 @@ data class ProviderProfile(
     val id: String = id(),
     val name: String = "Amazon Bedrock",
     val settings: ProviderSettings = ProviderSettings(),
-    val favorite: Boolean = false
+    val favorite: Boolean = false,
+    val agentVerified: Boolean = false
 )
 
 @Serializable
 data class ProfileSecret(val key: String = "", val headers: Map<String, String> = emptyMap())
+
+internal fun ProviderProfile.destination(): String {
+    val identity = "${settings.provider}|${settings.base()}"
+    return java.security.MessageDigest.getInstance("SHA-256").digest(identity.toByteArray())
+        .joinToString("") { "%02x".format(it) }.take(24)
+}
 
 fun validateHeaders(headers: Map<String, String>) {
     val reserved = setOf("authorization", "host", "connection", "cookie", "content-length", "content-type",
@@ -45,7 +52,15 @@ class Profiles(private val prefs: Preferences, private val vault: Vault) {
         val next = ProfileSecret(key?.trim() ?: existing.key, headers ?: existing.headers)
         validateHeaders(next.headers)
         vault.put("provider-${profile.id}", json.encodeToString(next))
-        prefs.save("profiles", json.encodeToString(list.filterNot { it.id == profile.id } + profile))
+        prefs.save("profiles", json.encodeToString(list.filterNot { it.id == profile.id } + profile.copy(agentVerified = false)))
+    }
+
+    suspend fun markVerified(profile: ProviderProfile) = mutex.withLock {
+        val profiles = list()
+        require(profiles.any { it.id == profile.id && it.settings == profile.settings })
+        prefs.save("profiles", json.encodeToString(profiles.map {
+            if (it.id == profile.id) it.copy(agentVerified = true) else it
+        }))
     }
 
     suspend fun delete(profile: ProviderProfile) = mutex.withLock {

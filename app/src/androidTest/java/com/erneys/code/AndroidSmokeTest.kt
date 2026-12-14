@@ -25,12 +25,18 @@ class AndroidSmokeTest {
         val name = "instrumentation.db"
         context.deleteDatabase(name)
         val thread = Conversation(title = "Persistence smoke test")
-        Room.databaseBuilder(context, IdeDatabase::class.java, name).build().use { db ->
-            db.dao().save(thread)
-            db.dao().append(Message(thread.id, "user", "Saved locally"))
+        val written = Room.databaseBuilder(context, IdeDatabase::class.java, name).build()
+        try {
+            written.dao().save(thread)
+            written.dao().append(Message(thread.id, "user", "Saved locally"))
+        } finally {
+            written.close()
         }
-        Room.databaseBuilder(context, IdeDatabase::class.java, name).build().use { db ->
-            assertEquals("Saved locally", db.dao().messages(thread.id).first().single().body)
+        val reopened = Room.databaseBuilder(context, IdeDatabase::class.java, name).build()
+        try {
+            assertEquals("Saved locally", reopened.dao().messages(thread.id).first().single().body)
+        } finally {
+            reopened.close()
         }
         context.deleteDatabase(name)
         val vault = Vault(context)

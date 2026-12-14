@@ -109,7 +109,7 @@ class CodexRuntime private constructor(
     val rpc: CodexRpc,
     private val runtimeWorkspace: File
 ) : Closeable {
-    suspend fun thread(saved: String?, settings: ProviderSettings, tools: JsonArray): JsonObject {
+    suspend fun thread(saved: String?, settings: ProviderSettings, tools: JsonArray, ephemeral: Boolean = false): JsonObject {
         val params = buildJsonObject {
             put("cwd", runtimeWorkspace.path)
             put("model", settings.model)
@@ -117,7 +117,10 @@ class CodexRuntime private constructor(
             put("sandbox", "readOnly")
             put("approvalPolicy", "on-request")
             put("persistExtendedHistory", true)
-            if (saved == null) put("dynamicTools", tools) else put("threadId", saved)
+            if (saved == null) {
+                put("dynamicTools", tools)
+                if (ephemeral) put("ephemeral", true)
+            } else put("threadId", saved)
         }
         return rpc.call(if (saved == null) "thread/start" else "thread/resume", params).child("thread")
     }
@@ -131,7 +134,7 @@ class CodexRuntime private constructor(
         fun executable(context: Context) = File(context.applicationInfo.nativeLibraryDir, "libcodex_app_server.so")
         fun compatible(settings: ProviderSettings) = settings.protocol in setOf(Protocol.RESPONSES, Protocol.CHAT)
         fun start(context: Context, scope: CoroutineScope, profile: ProviderProfile, secret: ProfileSecret,
-                  onRequest: suspend (String, JsonObject) -> JsonObject): CodexRuntime {
+                  requestLimit: Int = 13, onRequest: suspend (String, JsonObject) -> JsonObject): CodexRuntime {
             val binary = executable(context)
             check(binary.isFile && binary.canExecute()) { "Codex ARM64 executable is missing from this build" }
             val settings = profile.settings
@@ -139,7 +142,7 @@ class CodexRuntime private constructor(
             check(compatible(settings)) { "This Codex build requires a Responses or Chat Completions profile" }
             check(secret.key.isNotBlank() || settings.provider.optionalKey) { "Save an API key first" }
             validateHeaders(secret.headers)
-            val home = File(context.noBackupFilesDir, "codex/${profile.id}").apply { mkdirs() }
+            val home = File(context.noBackupFilesDir, "codex/${profile.id}-${profile.destination()}").apply { mkdirs() }
             val sandbox = File(home, "empty-workspace").apply { mkdirs() }
             val temp = File(home, "tmp").apply { mkdirs() }
             val roots = File(home, "system-ca.pem")
@@ -190,6 +193,7 @@ class CodexRuntime private constructor(
                     environment()["TMPDIR"] = temp.path
                     environment()["PATH"] = "/nonexistent"
                     environment()["ERNEYS_PROVIDER_KEY"] = secret.key
+                    environment()["ERNEYS_REQUEST_LIMIT"] = requestLimit.coerceIn(1, 13).toString()
                     environment()["ERNEYS_MAX_OUTPUT_TOKENS"] = settings.maxTokens.toString()
                     if (settings.protocol == Protocol.CHAT) {
                         environment()["ERNEYS_CHAT_COMPLETIONS"] = "1"
