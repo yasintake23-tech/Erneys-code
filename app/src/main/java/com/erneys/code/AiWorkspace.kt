@@ -122,6 +122,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
     val canImport = mode == AgentMode.AUTO && routeObvious(prompt, project.isNotBlank(), null) == AutoAction.IMPORT
     val supported = canImport || profile != null && profile.settings.model.isNotBlank() &&
         (!mode.isCodexMode() || project.isNotBlank() && CodexRuntime.compatible(profile.settings))
+    val readyFallback = profile?.let { vm.availableFallback(it, mode.isCodexMode() || mode == AgentMode.AUTO && project.isNotBlank(), attachments.any(Attachment::image), clock) }
     val levels = profile?.settings?.reasoningOptions().orEmpty()
     LaunchedEffect(profile?.id, profile?.settings?.model) { think = null }
     LaunchedEffect(visible.size, showingAgent) {
@@ -138,8 +139,8 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
     }
 
     val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-    Column(Modifier.fillMaxSize().imePadding()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+    Column(Modifier.fillMaxSize()) {
+        if (!keyboardVisible) Row(Modifier.fillMaxWidth().padding(horizontal = 5.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { sheet = AiSheet.HISTORY }) { Icon(Icons.Outlined.List, t("Conversation history", "Sohbet geçmişi")) }
             Column(Modifier.weight(1f)) {
                 Text(conversation?.title ?: t("New conversation", "Yeni sohbet"), style = MaterialTheme.typography.titleMedium, maxLines = 1)
@@ -226,11 +227,11 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
             }
         }
         AnimatedVisibility(failed && !busy) {
-            TextButton(onClick = vm::retryLast, enabled = cooldown == 0L, modifier = Modifier.padding(horizontal = 12.dp)) { Text(t("Retry last request", "Son isteği yeniden dene")) }
+            TextButton(onClick = vm::retryLast, enabled = cooldown == 0L || readyFallback != null, modifier = Modifier.padding(horizontal = 12.dp)) { Text(t("Retry last request", "Son isteği yeniden dene")) }
         }
-        if (cooldown > 0 && !canImport) Text(t("Provider rate limit · retry in ${cooldown}s or switch models", "Sağlayıcı kotası · ${cooldown} sn sonra deneyin veya model değiştirin"),
+        if (cooldown > 0 && !canImport) Text(if (readyFallback != null) t("Next request uses fallback: ${readyFallback.name}", "Sonraki istek yedek sağlayıcıyı kullanır: ${readyFallback.name}") else t("Provider rate limit · retry in ${cooldown}s or switch models", "Sağlayıcı kotası · ${cooldown} sn sonra deneyin veya model değiştirin"),
             color = mint, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 14.dp))
-        Composer(prompt, vm::changeComposer, mode, busy, supported && !catalogBusy && (cooldown == 0L || canImport) && !missingVision && (prompt.isNotBlank() || attachments.isNotEmpty()),
+        Composer(prompt, vm::changeComposer, mode, busy, supported && !catalogBusy && (cooldown == 0L || canImport || readyFallback != null) && !missingVision && (prompt.isNotBlank() || attachments.isNotEmpty()),
             think, levels.isNotEmpty(), profile?.settings?.model.orEmpty(), attachments, { sheet = AiSheet.ATTACH }, { sheet = AiSheet.MODE },
             { sheet = AiSheet.MODEL }, { sheet = AiSheet.THINK }, vm::removeAttachment, { image = it }, vm::stop,
             { send(prompt.ifBlank { if (attachments.any(Attachment::image)) "Describe the attached image." else "Review the attached context." }, edit) })

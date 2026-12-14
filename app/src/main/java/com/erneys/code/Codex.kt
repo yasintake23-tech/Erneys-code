@@ -214,7 +214,7 @@ class CodexRuntime private constructor(
                     environment()["ERNEYS_PROVIDER_KEY"] = secret.key
                     environment()["ERNEYS_REQUEST_LIMIT"] = requestLimit.coerceIn(1, 256).toString()
                     environment()["ERNEYS_MAX_OUTPUT_TOKENS"] = settings.maxTokens.toString()
-                    // Retry only pre-stream rate-limit rejections; retain strict paid-budget accounting.
+                    // Retry bounded pre-stream HTTP rejections only; retain strict paid-budget accounting.
                     if (listOf(settings.requestLimit, settings.sessionLimit, settings.dailyLimit).all { it == null })
                         environment()["ERNEYS_RATE_RETRY"] = "1"
                     if (settings.protocol == Protocol.CHAT) {

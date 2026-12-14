@@ -17,6 +17,28 @@ fn error(message: &str) -> ApiError {
     ApiError::Stream(message.to_owned())
 }
 
+// Provider errors may contain prompts or API keys. Map to fixed diagnostics, never echo raw data.
+fn provider_stream_error(value: &Value) -> ApiError {
+    let detail = value.to_string().to_ascii_lowercase();
+    let matches = |terms: &[&str]| terms.iter().any(|term| detail.contains(*term));
+    let message = if matches(&["rate_limit", "rate limit", "too many requests", "429"]) {
+        "Provider rate limit (429) during stream"
+    } else if matches(&["quota", "billing", "credit", "402"]) {
+        "Provider quota or billing limit during stream"
+    } else if matches(&["tool_use", "tool_call", "function call", "failed_generation"]) {
+        "Provider rejected tool generation; try lower reasoning or another model"
+    } else if matches(&["context_length", "context window", "too many tokens", "request too large"]) {
+        "Provider context limit; reduce input or output"
+    } else if matches(&["overload", "unavailable", "503"]) {
+        "Provider unavailable (503) during stream"
+    } else if matches(&["authentication", "invalid_api_key", "401"]) {
+        "Provider authentication rejected (401)"
+    } else {
+        "Provider rejected the stream (unclassified error)"
+    };
+    error(message)
+}
+
 fn value_str(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
 }
@@ -224,8 +246,8 @@ impl Accumulator {
             return Err(error("Chat event exceeds the Android size limit"));
         }
         let event: Value = serde_json::from_str(payload).map_err(|_| error("Invalid Chat Completions stream"))?;
-        if event.get("error").is_some() {
-            return Err(error("The Chat Completions provider rejected the stream"));
+        if let Some(failure) = event.get("error").filter(|v| !v.is_null()) {
+            return Err(provider_stream_error(failure));
         }
         if self.response_id.is_empty() {
             self.response_id = value_str(&event["id"]).to_owned();
@@ -288,7 +310,7 @@ impl Accumulator {
         }
         let event: Value = serde_json::from_str(payload).map_err(|_| error("Invalid Messages event"))?;
         match value_str(&event["type"]) {
-            "error" => return Err(error("The Messages provider rejected the stream")),
+            "error" => return Err(provider_stream_error(&event["error"])),
             "message_start" => {
                 self.response_id = value_str(&event["message"]["id"]).to_owned();
                 let usage = &event["message"]["usage"];
@@ -411,6 +433,14 @@ pub(super) fn stream(response: StreamResponse, idle: Duration, messages: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_error_categories_do_not_echo_provider_payloads() {
+        let diagnostic = provider_stream_error(&json!({"code":"tool_use_failed","message":"secret-fixture"})).to_string();
+        assert!(diagnostic.contains("tool generation"));
+        assert!(!diagnostic.contains("secret-fixture"));
+        assert!(provider_stream_error(&json!({"code":"rate_limit_exceeded"})).to_string().contains("429"));
+    }
 
     #[test]
     fn complete_outbound_history_preserves_roles_and_order_across_rounds() {

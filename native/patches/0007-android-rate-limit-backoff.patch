@@ -1,6 +1,6 @@
 --- a/codex-rs/codex-client/src/retry.rs
 +++ b/codex-rs/codex-client/src/retry.rs
-@@ -1,73 +1,133 @@
+@@ -1,73 +1,143 @@
 -use crate::error::TransportError;
 -use crate::request::Request;
 -use rand::Rng;
@@ -167,6 +167,14 @@
 +    let TransportError::Http { status, headers, body, .. } = err else {
 +        return None;
 +    };
++    if matches!(status.as_u16(), 502 | 503 | 504) {
++        let seconds = match headers.as_ref().and_then(|h| h.get("retry-after")) {
++            Some(value) => value.to_str().ok()?.parse::<f64>().ok()?,
++            None => 3.0,
++        };
++        return (seconds.is_finite() && (0.0..=30.0).contains(&seconds))
++            .then(|| Duration::from_secs((seconds.ceil() as u64).max(1)));
++    }
 +    if status.as_u16() != 429 {
 +        return None;
 +    }
@@ -205,5 +213,7 @@
 +        assert_eq!(android_rate_delay(&err(429, Some("invalid"), "")), None);
 +        assert_eq!(android_rate_delay(&err(429, Some("1"), "Request too large")), None);
 +        assert_eq!(android_rate_delay(&err(401, Some("1"), "")), None);
++        assert_eq!(android_rate_delay(&err(503, None, "")), Some(Duration::from_secs(3)));
++        assert_eq!(android_rate_delay(&err(503, Some("60"), "")), None);
 +    }
 +}

@@ -126,7 +126,7 @@ import java.util.Locale
                     vm.useRoleProfile(mode, it)
                 }
             }
-            ProfileChoice(t("Manual fallback", "Elle seçilen yedek sağlayıcı"), profiles, fallback, vm::setFallback)
+            ProfileChoice(t("Automatic fallback on quota (different provider)", "Kotada otomatik yedek (farklı sağlayıcı)"), profiles, fallback, vm::setFallback)
         }
         Block {
             Title("GitHub")

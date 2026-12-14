@@ -412,7 +412,7 @@ class Inference(private val http: OkHttpClient = safeHttp()) {
         val discovered = linkedMapOf<String, DiscoveredModel>()
         val seen = hashSetOf<String>()
         var cursor: String? = null
-        val client = http.newBuilder().callTimeout(s.timeout.toLong(), TimeUnit.SECONDS).build()
+        val client = http.newBuilder().readTimeout(s.timeout.toLong(), TimeUnit.SECONDS).callTimeout(s.timeout.toLong(), TimeUnit.SECONDS).build()
         repeat(100) {
             val url = endpoint.newBuilder().apply {
                 if (s.protocol == Protocol.GEMINI) {
@@ -445,7 +445,8 @@ class Inference(private val http: OkHttpClient = safeHttp()) {
     fun stream(s: ProviderSettings, key: String, turns: List<Turn>, stream: Boolean = true,
                headers: Map<String, String> = emptyMap(), retryRateLimit: Boolean = false,
                onRateWait: (Long) -> Unit = {}) = callbackFlow<InferenceEvent> {
-        val call = http.newBuilder().callTimeout(s.timeout.toLong(), TimeUnit.SECONDS).build()
+        val call = http.newBuilder().readTimeout(s.timeout.toLong(), TimeUnit.SECONDS)
+            .callTimeout(if (stream) minOf(1200L, s.timeout.toLong() * 2) else s.timeout.toLong(), TimeUnit.SECONDS).build()
             .newCall(request(s, key, turns, stream, headers))
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) { close(e) }
@@ -560,7 +561,19 @@ internal fun awsEvents(source: BufferedSource, emit: (String, JsonObject) -> Uni
 internal fun events(protocol: Protocol, chunk: JsonObject, name: String, stream: Boolean): List<InferenceEvent> = buildList {
     val type = chunk.str("type").ifBlank { name }
     if ("error" in chunk || type in setOf("error", "response.failed", "response.incomplete")) {
-        throw ProviderFailure("The provider could not complete this response.")
+        // Do not expose provider payloads; they can echo credentials or source code.
+        val error = chunk.obj("error")
+        val diagnostic = listOf(error.str("code"), error.str("type"), error.str("message"), chunk.str("message")).joinToString(" ").lowercase()
+        val reason = when {
+            listOf("rate_limit", "rate limit", "too many requests", "429").any { it in diagnostic } -> "Provider rate limit (429)."
+            listOf("quota", "billing", "credit", "402").any { it in diagnostic } -> "Provider quota or billing limit."
+            listOf("tool_use", "tool_call", "function call", "failed_generation").any { it in diagnostic } -> "Provider rejected a tool call. Try a different model or lower reasoning."
+            listOf("context_length", "context window", "too many tokens", "request too large").any { it in diagnostic } -> "Provider context limit. Reduce input or output."
+            listOf("overload", "unavailable", "503").any { it in diagnostic } -> "Provider unavailable (503)."
+            else -> "The provider could not complete this response."
+        }
+        // This is already inside a stream. Never retry it automatically.
+        throw ProviderFailure(reason)
     }
     fun text(value: String) { if (value.isNotEmpty()) add(InferenceEvent.Text(value)) }
     fun tokens(value: Tokens) { if (value != Tokens()) add(InferenceEvent.Count(value)) }

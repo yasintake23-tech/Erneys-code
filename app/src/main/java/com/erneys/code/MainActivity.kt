@@ -27,6 +27,7 @@ import kotlinx.coroutines.launch
 class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
         setContent { ErneysTheme { Ide(viewModel()) } }
     }
 }
@@ -124,7 +125,7 @@ private fun Ide(vm: IdeModel) {
                     contentWindowInsets = WindowInsets(0, 0, 0, 0),
                     snackbarHost = { SnackbarHost(snackbars) },
                     topBar = {
-                        Column {
+                        if (!chatPage || !keyboardVisible) Column {
                             Row(Modifier.fillMaxWidth().heightIn(min = 54.dp).padding(end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                                 if (!wide) IconButton(onClick = { scope.launch { drawer.open() } }) {
                                     Icon(Icons.Outlined.Menu, t("Menu", "Menü"))

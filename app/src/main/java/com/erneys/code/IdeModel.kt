@@ -517,6 +517,15 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         prefs.save("fallback-profile", choice)
         fallbackProfile.value = choice
     }
+    internal fun availableFallback(primary: ProviderProfile, requireAgent: Boolean, images: Boolean, now: Long = System.currentTimeMillis()): ProviderProfile? =
+        allProfiles.value.firstOrNull {
+            it.id == fallbackProfile.value && it.id != primary.id &&
+                it.settings.provider != primary.settings.provider &&
+                runCatching { it.settings.base().host != primary.settings.base().host }.getOrDefault(false) &&
+                it.settings.model.isNotBlank() && (rateCooldowns.value[rateKey(it)] ?: 0L) <= now &&
+                (!requireAgent || CodexRuntime.compatible(it.settings)) && (!images || it.settings.canAttachImages())
+        }
+
     fun profileFor(mode: AgentMode): ProviderProfile? =
         allProfiles.value.firstOrNull { it.id == roleProfiles.value[mode] } ?: selected.value
 
@@ -846,7 +855,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         var outcome = "failed"
         try {
             inference.stream(settings, secret.key, context, headers = secret.headers, retryRateLimit = true, onRateWait = { seconds ->
-                notice(localized("Provider rate limit. Retrying in ${seconds}s.", "Sağlayıcı kotası. ${seconds} sn sonra yeniden deneniyor."))
+                notice(localized("Temporary provider rejection. Retrying in ${seconds}s.", "Geçici sağlayıcı hatası. ${seconds} sn sonra yeniden deneniyor."))
             }).collect { event ->
                 when (event) {
                     is InferenceEvent.Text -> {
@@ -1029,6 +1038,10 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         routeJob = viewModelScope.launch {
             routing.value = true
             try {
+                val primary = profile
+                val switched = (rateCooldowns.value[rateKey(primary)] ?: 0L) > System.currentTimeMillis()
+                val profile = if (switched) availableFallback(primary, resume || mode.isCodexMode() || name != null && mode == AgentMode.AUTO, attachments.any(Attachment::image)) ?: primary else primary
+                if (profile.id != primary.id) notice(localized("Using your configured fallback: ${profile.name}", "Kayıtlı yedek sağlayıcı kullanılıyor: ${profile.name}"))
                 checkCooldown(profile)
                 val thread = focus ?: Conversation(title = prompt.take(70), project = name)
                 val turnGrants = mutableSetOf<SharingData>()
@@ -1056,7 +1069,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 if (focus == null) { dao.save(thread); active.value = thread }
                 if (name != null) prefs.save("conversation-$name", thread.id)
                 if (!existingUser) changeComposer("")
-                if (codex) agent(prompt, execution, approved = profile, attachments = attachments, existingUser = existingUser)
+                if (codex) agent(prompt, execution, approved = profile, attachments = attachments, existingUser = existingUser,
+                    reuseHistory = resume && !existingUser && profile.id == primary.id)
                 else send(prompt, revise, existingUser, profile, attachments)
             } catch (cancel: CancellationException) { throw cancel }
             catch (error: Exception) { recordRateLimit(profile, error); notice(failure(error)) }
@@ -1095,7 +1109,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun agent(prompt: String, mode: AgentMode, resume: String? = null, approved: ProviderProfile? = null,
-              attachments: List<Attachment> = emptyList(), existingUser: Boolean = false): Unit = runTask {
+              attachments: List<Attachment> = emptyList(), existingUser: Boolean = false, reuseHistory: Boolean = false): Unit = runTask {
         val profile = approved ?: profileFor(mode) ?: error("Select a Responses, Chat Completions or Messages provider")
         checkCooldown(profile)
         val settings = profile.settings.requestLimits()
@@ -1205,7 +1219,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 val schemaHash = java.security.MessageDigest.getInstance("SHA-256").digest(schema.toString().toByteArray())
                     .joinToString("") { "%02x".format(it) }.take(16)
                 val sessionKey = "workspace-v3-${profile.id}-${profile.destination()}-${settings.model}-$name-${conversation.id}-${mode.name}-$schemaHash-$compact"
-                val existing = if (resume != null || existingUser) resume ?: prefs.get(sessionKey).ifBlank { null } else null
+                val existing = resume ?: if (reuseHistory) prefs.get(sessionKey).ifBlank { null } else null
                 val thread = native.thread(existing, settings, schema, compact = compact)
                 val threadId = thread.str("id")
                 check(threadId.isNotBlank()) { "Codex did not return a session ID" }
@@ -1224,8 +1238,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                         AgentMode.REVIEW -> "Review the requested project or Git changes. Report findings with file references. Do not propose changes."
                     }
                     val memory = redact(workspace.memory(name).take(if (compact) 800 else 2000), listOf(secret.key, vault.get("github")) + secret.headers.values)
-                    val continuation = if (existingUser && existing != null) "Continue the failed task. Inspect current state before repeating any write, commit or push. " else ""
-                    return if (existing == null) "$allowed\nProject notes:\n$memory\nRelevant conversation context:\n$earlier\n\nUser request:\n$promptContext"
+                    val continuation = if (existingUser) "Continue the failed task. Inspect current state before repeating any write, commit or push. " else ""
+                    return if (existing == null) "$allowed\n${continuation}Project notes:\n$memory\nRelevant conversation context:\n$earlier\n\nUser request:\n$promptContext"
                     else "$allowed\n\n${continuation}User request:\n$promptContext"
                 }
                 val turn = native.rpc.call("turn/start", buildJsonObject {

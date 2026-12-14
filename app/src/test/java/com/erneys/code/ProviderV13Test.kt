@@ -65,6 +65,8 @@ class ProviderV13Test {
         assertEquals(4L, ProviderFailure("rate", 429, 3, true).rateRetryDelay())
         assertNull(ProviderFailure("quota", 429, 3600, true).rateRetryDelay())
         assertNull(ProviderFailure("too large", 429, 1, false).rateRetryDelay())
+        assertEquals(3L, ProviderFailure("unavailable", 503).rateRetryDelay())
+        assertNull(ProviderFailure("unavailable", 503, 60).rateRetryDelay())
     }
 
     @Test fun cloneFailureCategoriesAreStable() {
