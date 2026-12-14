@@ -1,0 +1,2 @@
+# A unified patch uses a literal space for a blank context line.
+native/patches/*.patch whitespace=-blank-at-eol,-blank-at-eof

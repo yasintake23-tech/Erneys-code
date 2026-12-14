@@ -19,7 +19,9 @@ jobs:
       - uses: gradle/actions/wrapper-validation@v4
       - uses: gradle/actions/setup-gradle@v4
       - uses: android-actions/setup-android@v3
-      - run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+          log-accepted-android-sdk-licenses: false
       - run: ./gradlew --stacktrace testDebugUnitTest lintDebug
       - uses: actions/upload-artifact@v4
         if: always()
@@ -49,7 +51,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: android-actions/setup-android@v3
-      - run: sdkmanager 'ndk;28.2.13676358'
+        with:
+          packages: 'platform-tools ndk;28.2.13676358'
+          log-accepted-android-sdk-licenses: false
       - run: rustup toolchain install 1.98.0 --profile minimal --target ${{ matrix.target }}
       - uses: actions/cache@v4
         with:
@@ -86,7 +90,9 @@ jobs:
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
       - uses: android-actions/setup-android@v3
-      - run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+          log-accepted-android-sdk-licenses: false
       - uses: actions/download-artifact@v4
         with:
           name: codex-native-arm64-v8a
