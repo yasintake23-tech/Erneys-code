@@ -57,11 +57,13 @@ internal fun publicHttps(raw: String): HttpUrl {
 internal fun safeDownloadName(name: String): Boolean = name.matches(Regex("[A-Za-z0-9][A-Za-z0-9_.-]{0,100}")) &&
     ".." !in name && name.substringAfterLast('.', "").lowercase() in setOf("txt","md","json","csv","pdf","png","jpg","jpeg","webp","zip","glb","gltf","obj","fbx","blend","wav","ogg","mp3")
 
-private val publicDns = Dns { host ->
-    val resolved = Dns.SYSTEM.lookup(host)
-    val ipv4 = resolved.filterIsInstance<Inet4Address>()
-    if (ipv4.isEmpty() || ipv4.any { !publicIpv4(it) }) throw UnknownHostException("Public IPv4 destination required")
-    ipv4
+private val publicDns = object : Dns {
+    override fun lookup(hostname: String): List<InetAddress> {
+        val resolved = Dns.SYSTEM.lookup(hostname)
+        val ipv4 = resolved.filterIsInstance<Inet4Address>()
+        if (ipv4.isEmpty() || ipv4.any { !publicIpv4(it) }) throw UnknownHostException("Public IPv4 destination required")
+        return ipv4
+    }
 }
 
 class PublicWeb {
