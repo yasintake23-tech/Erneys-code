@@ -42,6 +42,10 @@ private val tools = listOf(
     ToolSpec("github_commits", "List recent remote commits for the scoped branch", optional = listOf("cursor")),
     ToolSpec("github_issues", "List open issues in the connected repository", optional = listOf("cursor")),
     ToolSpec("github_pull_requests", "List open pull requests in the connected repository", optional = listOf("cursor")),
+    ToolSpec("github_dispatch", "Start a configured workflow on the authorized branch after user approval", listOf("workflow"), listOf("inputs")),
+    ToolSpec("github_cancel_run", "Cancel a run on the authorized branch after approval", listOf("run")),
+    ToolSpec("github_rerun_failed", "Retry failed jobs on the authorized branch after approval", listOf("run")),
+    ToolSpec("github_download_apk", "Download an APK artifact from the authorized branch after user approval", listOf("run", "artifact")),
     ToolSpec("github_workflows", "Read workflow definitions for the associated repository", optional = listOf("cursor")),
     ToolSpec("github_workflow_runs", "Read recent workflow runs, optionally filtered by commit SHA", optional = listOf("cursor", "commit", "wait_seconds")),
     ToolSpec("github_workflow_jobs", "Read jobs for an Actions run in this repository", listOf("run"), listOf("cursor")),
@@ -49,7 +53,9 @@ private val tools = listOf(
     ToolSpec("github_artifacts", "Read artifact metadata for an Actions run in this repository", listOf("run"), listOf("cursor"))
 )
 private val writeTools = setOf("propose_file", "create_file", "write_file", "apply_patch", "replace_text", "create_directory",
-    "delete_file", "rename_file", "move_file", "git_checkout", "git_fetch", "git_pull", "git_stage", "git_commit", "git_push")
+    "delete_file", "rename_file", "move_file", "git_checkout", "git_fetch", "git_pull", "git_stage", "git_commit", "git_push", "github_dispatch", "github_cancel_run", "github_rerun_failed", "github_download_apk")
+
+private val actionTools = setOf("github_dispatch", "github_cancel_run", "github_rerun_failed", "github_download_apk")
 
 class WorkspaceTools(
     private val workspace: Workspace,
@@ -62,7 +68,9 @@ class WorkspaceTools(
     private val github: GitHub = GitHub(),
     private val hasOpenEdits: (String) -> Boolean = { false },
     private val controlledRemote: File? = null,
-    private val compact: Boolean = false
+    private val compact: Boolean = false,
+    private val approve: ((AgentApproval) -> Boolean)? = null,
+    private val artifactDownload: ((String, Long) -> Long)? = null
 ) {
     var mode: AgentMode = AgentMode.ASK
     var steps = 0
@@ -97,6 +105,8 @@ class WorkspaceTools(
         tools.filter { tool ->
             (mode == AgentMode.AGENT || tool.name !in writeTools) &&
             (policy.allowCi || !tool.name.startsWith("github_")) &&
+            (tool.name !in actionTools || approve != null && policy.mode == DevelopmentPolicy.AUTONOMOUS) &&
+            (tool.name != "github_download_apk" || artifactDownload != null) &&
             (policy.mode == DevelopmentPolicy.AUTONOMOUS || tool.name !in setOf("git_checkout", "git_fetch", "git_pull", "git_stage", "git_commit", "git_push")) &&
             (policy.allowCommit || tool.name !in setOf("git_stage", "git_commit")) &&
             (policy.allowPush || tool.name != "git_push") &&
@@ -131,6 +141,7 @@ class WorkspaceTools(
             repetition.addLast(signal)
             if (repetition.size > 16) repetition.removeFirst()
             check(mode == AgentMode.AGENT || name !in writeTools) { "This mode is read-only" }
+            check(!name.startsWith("github_") || policy.allowCi) { "GitHub access is outside the saved policy" }
             execute(name, args, context)
         }
         val result = protect(outcome.getOrElse { "Tool failed: ${it.message.orEmpty().take(220)}" })
@@ -148,7 +159,11 @@ class WorkspaceTools(
         fun cursor() = args.str("cursor").ifBlank { "0" }.toInt().also { require(it >= 0) }
         fun resultPage(entries: Sequence<String>, cursor: Int) = page(entries, cursor, if (compact) 24 else 80)
         fun path(field: String = "path", write: Boolean = false): String = argument(field).also {
-            require(allowedPath(it, write)) { "Sensitive or reserved path excluded" }
+            val workflow = write && field == "path" && isWorkflowPath(it) && approve != null &&
+                name in setOf("create_file", "write_file", "replace_text", "apply_patch", "git_stage")
+            require(allowedPath(it, write) || workflow) {
+                "Use project-relative paths (empty string for the root); sensitive or reserved paths are excluded"
+            }
             workspace.resolve(project, it)
         }
         fun read(relative: String): String = if (relative in proposals) proposals.getValue(relative).after
@@ -157,7 +172,7 @@ class WorkspaceTools(
         fun target() = path(write = true)
         fun before(relative: String): String? = if (relative in proposals) proposals.getValue(relative).after
             else workspace.resolve(project, relative).takeIf(File::exists)?.let { workspace.read(project, relative, editableBytes) }
-        fun write(relative: String, after: String?): String = apply(listOf(Change(relative, before(relative), after)))
+        fun write(relative: String, after: String?): String = apply(listOf(Change(relative, before(relative), after)), context)
         val root = workspace.root(project)
         return when (name) {
             "list_files", "list_tree" -> {
@@ -229,7 +244,7 @@ class WorkspaceTools(
                 val destination = path("destination", true)
                 check(from != destination && before(destination) == null) { "Destination must be a new file" }
                 if (policy.mode != DevelopmentPolicy.MANUAL) check(policy.allowDelete) { "Moving a file requires deletion permission" }
-                apply(listOf(Change(from, read(from), null), Change(destination, null, read(from))))
+                apply(listOf(Change(from, read(from), null), Change(destination, null, read(from))), context)
             }
             "terminal" -> {
                 val cmd = argument("command").trim()
@@ -268,6 +283,7 @@ class WorkspaceTools(
                 assertScope(true)
                 check(policy.allowCommit)
                 val relative = target()
+                if (relative !in touched && relative in originalDirty) adopt(relative, context)
                 validateTouched(relative)
                 git.stage(relative)
                 "Staged $relative"
@@ -306,6 +322,51 @@ class WorkspaceTools(
                 }
                 check(git.remoteHead(token, policy.branch, context) == lastCommit) { "Remote verification did not confirm the task commit" }
                 buildJsonObject { put("commit", lastCommit); put("branch", policy.branch); put("verified", true); put("url", "https://github.com/${policy.repository}/commit/$lastCommit") }.toString()
+            }
+            "github_dispatch", "github_cancel_run", "github_rerun_failed", "github_download_apk" -> {
+                assertScope(true)
+                check(policy.allowCi && approve != null)
+                val repo = connectedRepository()
+                if (name == "github_dispatch") {
+                    val workflow = numeric("workflow")
+                    val info = github.get("repos/$repo/actions/workflows/$workflow", token).jsonObject
+                    check(info.str("state") == "active") { "Workflow is not active" }
+                    val input = args.str("inputs").ifBlank { "{}" }
+                    require(input.length <= 4000 && protect(input) == input)
+                    val inputs = json.parseToJsonElement(input).jsonObject
+                    require(inputs.size <= 20 && inputs.values.all { it is JsonPrimitive })
+                    val sha = git.remoteHead(token, policy.branch, context)
+                    check(sha.isNotBlank())
+                    confirmAction("Start GitHub Actions", "$repo / ${policy.branch}",
+                        "${info.str("name")} (#$workflow) · remote SHA $sha\nInputs: $inputs", context)
+                    check(git.remoteHead(token, policy.branch, context) == sha) { "Remote branch changed; request new approval" }
+                    github.post("repos/$repo/actions/workflows/$workflow/dispatches", token, buildJsonObject {
+                        put("ref", policy.branch)
+                        if (inputs.isNotEmpty()) put("inputs", inputs)
+                    })
+                    buildJsonObject { put("accepted", true); put("workflow", workflow); put("branch", policy.branch); put("head_sha", sha)
+                        put("note", "Dispatch accepted, not a completed build. List workflow runs to verify.") }.toString()
+                } else {
+                    val run = numeric("run")
+                    val info = github.get("repos/$repo/actions/runs/$run", token).jsonObject
+                    check(info.str("head_branch") == policy.branch) { "Run is outside the authorized branch" }
+                    if (name == "github_download_apk") {
+                        val artifact = numeric("artifact")
+                        val entries = github.get("repos/$repo/actions/runs/$run/artifacts", token, 1).jsonObject.arr("artifacts")
+                        val selected = entries.map { it.jsonObject }.firstOrNull { it.str("id") == artifact.toString() }
+                            ?: error("Artifact is not listed on this run's first page")
+                        check(selected.str("expired") != "true") { "Artifact expired" }
+                        confirmAction("Download APK artifact", "$repo / ${policy.branch}", "Run #$run · ${selected.str("name")} (#$artifact). Download only, no installation.", context)
+                        val bytes = artifactDownload?.invoke(repo, artifact) ?: error("Artifact downloader unavailable")
+                        buildJsonObject { put("downloaded", true); put("artifact", artifact); put("bytes", bytes) }.toString()
+                    } else {
+                        val command = if (name == "github_cancel_run") "cancel" else "rerun-failed-jobs"
+                        confirmAction(if (command == "cancel") "Cancel GitHub Actions run" else "Rerun failed GitHub Actions jobs",
+                            "$repo / ${policy.branch}", "Run #$run · ${info.str("name")} · ${info.str("head_sha")} · ${info.str("status")}", context)
+                        github.post("repos/$repo/actions/runs/$run/$command", token)
+                        buildJsonObject { put("accepted", true); put("run", run); put("action", command) }.toString()
+                    }
+                }
             }
             "github_repository", "github_branches", "github_commits", "github_issues", "github_pull_requests" -> {
                 check(policy.allowCi) { "GitHub inspection is outside the saved policy" }
@@ -407,13 +468,46 @@ class WorkspaceTools(
         check(value == touched[path]) { "File changed outside the task: $path" }
     }
 
-    private fun apply(changes: List<Change>): String {
+    private fun confirmAction(title: String, scope: String, detail: String, context: CoroutineContext,
+                              before: String? = null, after: String? = null) {
+        context.ensureActive()
+        check(System.nanoTime() < deadline)
+        val request = AgentApproval(id(), title, scope, protect(detail), before?.let(::protect), after?.let(::protect))
+        check(approve?.invoke(request) == true) { "User declined or approval expired; do not retry without a new user request" }
+        context.ensureActive()
+        check(System.nanoTime() < deadline) { "Task time budget reached" }
+        workspace.audit(project, "$taskId approved " + title + " " + protect(scope).replace(Regex("[\\r\\n]"), " ").take(250))
+    }
+
+    private fun adopt(path: String, context: CoroutineContext) {
+        check(approve != null && policy.allowCommit && path in originalDirty && !hasOpenEdits(path)) { "File is not owned by this task" }
+        check(allowedPath(path, true) || isWorkflowPath(path))
+        check(git.head() == lastCommit.ifBlank { baseline } && git.stagedPaths().isEmpty()) { "Review existing staged changes first" }
+        val current = workspace.read(project, path, editableBytes)
+        val diff = git.diff(path, false)
+        check(diff.isNotBlank() && diff.length < 15000 && protect(diff) == diff && protect(current) == current) { "Review this change manually in Source Control" }
+        confirmAction("Adopt existing file", "$project / ${policy.branch} / $path", diff, context)
+        assertScope(true)
+        check(git.head() == lastCommit.ifBlank { baseline } && git.stagedPaths().isEmpty() &&
+            !hasOpenEdits(path) && workspace.read(project, path, editableBytes) == current && git.diff(path, false) == diff) { "File changed during approval" }
+        touched[path] = current
+        originalDirty = originalDirty - path
+    }
+
+    private fun apply(changes: List<Change>, context: CoroutineContext = EmptyCoroutineContext): String {
         changes.forEach { change ->
             check(change.path.isNotBlank() && !hasOpenEdits(change.path)) { "Save open editor changes first" }
             require(change.before?.startsWith("version https://git-lfs.github.com/spec/v1") != true) { "Git LFS pointer excluded" }
             require(change.after == null || change.after.toByteArray().size <= editableBytes && protect(change.after) == change.after) {
                 "Replacement exceeds the editable file limit or contains a credential"
             }
+        }
+        changes.filter { isWorkflowPath(it.path) }.forEach { change ->
+            assertScope()
+            check(policy.allowCi && approve != null && change.after != null && change.after.length <= 16000 && (change.before?.length ?: 0) <= 16000 &&
+                protect(change.before.orEmpty()) == change.before.orEmpty() && change.path !in originalDirty) { "Workflow editing requires CI permission, a clean file and explicit review" }
+            confirmAction("Create or edit GitHub workflow", "$project / ${policy.branch} / ${change.path}",
+                "Review the exact YAML. GitHub may execute these commands with repository permissions when pushed.", context, change.before, change.after)
         }
         if (policy.mode == DevelopmentPolicy.MANUAL) {
             changes.forEach { change ->
@@ -436,9 +530,12 @@ class WorkspaceTools(
     private fun protect(text: String): String {
         var safe = text
         knownSecrets.filter { it.length >= 4 }.forEach { safe = safe.replace(it, "[redacted]") }
-        return safe.replace(Regex("(?i)(github_pat_|gh[pousr]_|sk-(?:ant-)?|ABS)[A-Za-z0-9_+/=-]{12,}"), "[redacted]")
+        return safe.replace(Regex("(?i)(github_pat_|gh[pousr]_|sk-(?:ant-)?|ABS|gsk_|hf_|csk-|AIza|nvapi-)[A-Za-z0-9_+/=-]{12,}"), "[redacted]")
     }
 }
+
+internal fun isWorkflowPath(path: String): Boolean = path.matches(Regex("\\.github/workflows/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}\\.ya?ml")) &&
+    path.substringAfterLast('/').let { !it.startsWith('.') && ".." !in it }
 
 internal fun allowedPath(path: String, write: Boolean): Boolean = path.split('/').none { segment ->
     val name = segment.lowercase()

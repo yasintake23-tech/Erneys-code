@@ -1,0 +1,67 @@
+package com.erneys.code
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+
+@Composable internal fun AgentApprovalDialog(request: AgentApproval, answer: (Boolean) -> Unit) {
+    AlertDialog(onDismissRequest = { answer(false) }, title = { Text(t("Agent requests permission", "Ajan izin istiyor")) },
+        text = {
+            Column(Modifier.heightIn(max = 450.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(request.title, style = MaterialTheme.typography.titleMedium, color = mint)
+                Text(request.scope, color = muted)
+                SelectionContainer { Text(request.detail) }
+                request.before?.let {
+                    Text(t("Before", "Önce"), color = muted)
+                    SelectionContainer { Text(it, fontFamily = mono, style = MaterialTheme.typography.bodySmall) }
+                }
+                request.after?.let {
+                    Text(t("Exact proposed content", "Önerilen içeriğin tamamı"), color = mint)
+                    SelectionContainer { Text(it, fontFamily = mono, style = MaterialTheme.typography.bodySmall) }
+                }
+                Text(t("Approve only if you trust the exact operation. No permanent permission is granted.",
+                    "Yalnızca bu işlemi güvenilir buluyorsanız onaylayın. Kalıcı izin verilmez."), color = muted)
+            }
+        }, confirmButton = { Button(onClick = { answer(true) }) { Text(t("Allow once", "Bu işlem için izin ver")) } },
+        dismissButton = { TextButton(onClick = { answer(false) }) { Text(t("Deny", "Reddet")) } })
+}
+
+@Composable internal fun activityLabel(tool: String): String = when (tool) {
+    "read_file", "read_file_range" -> t("Reading file", "Dosya okunuyor")
+    "list_files", "list_tree" -> t("Exploring project", "Proje taranıyor")
+    "search_code", "search_files" -> t("Searching workspace", "Projede arama")
+    "create_file", "write_file", "replace_text", "apply_patch" -> t("Editing code", "Kod düzenleme")
+    "git_stage" -> t("Preparing commit", "Commit hazırlanıyor")
+    "git_commit" -> "Git commit"
+    "git_push" -> "Git push"
+    "github_dispatch" -> t("Starting build", "Derleme başlatma")
+    "github_download_apk" -> t("Downloading APK", "APK indirme")
+    "github_job_logs" -> t("Reading build logs", "Derleme günlüğü okuma")
+    else -> tool.replace('_', ' ')
+}
+
+@Composable internal fun ActivityRow(activity: AgentActivity) {
+    var opened by rememberSaveable { mutableStateOf(false) }
+    Surface(color = raised, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+        Column(Modifier.padding(9.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(activityLabel(activity.tool), modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                Text(if (activity.status == "running") t("Running", "Sürüyor") else if (activity.status == "completed") "✓  ${activity.elapsed} ms" else t("Failed", "Başarısız"),
+                    color = if (activity.status == "failed") MaterialTheme.colorScheme.error else mint, style = MaterialTheme.typography.labelSmall)
+            }
+            if (activity.target.isNotBlank()) Text(activity.target, fontFamily = mono, style = MaterialTheme.typography.labelSmall, color = muted)
+            if (activity.summary.isNotBlank()) Text(activity.summary, style = MaterialTheme.typography.bodySmall)
+            if (activity.detail.isNotBlank()) {
+                TextButton(onClick = { opened = !opened }) { Text(if (opened) t("Hide result", "Sonucu gizle") else t("Show actual result", "Gerçek sonucu göster")) }
+                if (opened) SelectionContainer { Text(activity.detail, fontFamily = mono, style = MaterialTheme.typography.bodySmall) }
+            }
+        }
+    }
+}

@@ -99,6 +99,25 @@ class WorkspaceV12Test {
         assertEquals("delete\n", workspace.read("fixture", "drop.txt"))
     }
 
+    @Test fun workflowPathsRequireExactApprovalAndNeverGrantGeneralGithubWrites() {
+        val workspace = Workspace(temp.newFolder(), temp.newFolder())
+        workspace.create("fixture")
+        val policy = WorkspacePolicy(DevelopmentPolicy.TRUSTED, allowCi = true)
+        val path = ".github/workflows/android.yml"
+        val requests = mutableListOf<AgentApproval>()
+        val denied = WorkspaceTools(workspace, "fixture", emptyList(), policy, approve = { requests += it; false })
+        denied.mode = AgentMode.AGENT
+        assertFalse(call(denied, "create_file", "path" to path, "text" to "name: Android")["success"]!!.jsonPrimitive.boolean)
+        assertFalse(workspace.resolve("fixture", path).exists())
+        val host = WorkspaceTools(workspace, "fixture", emptyList(), policy, approve = { requests += it; true })
+        host.mode = AgentMode.AGENT
+        success(call(host, "create_file", "path" to path, "text" to "name: Android"))
+        assertEquals("name: Android", workspace.read("fixture", path))
+        assertEquals("name: Android", requests.last().after)
+        assertFalse(call(host, "create_file", "path" to ".github/other.yml", "text" to "blocked")["success"]!!.jsonPrimitive.boolean)
+        assertFalse(isWorkflowPath(".github/workflows/../bad.yml"))
+    }
+
     @Test fun paginatesLargeUtf8FilesAndHonorsCancellation() {
         val workspace = Workspace(temp.newFolder(), temp.newFolder())
         workspace.create("fixture")

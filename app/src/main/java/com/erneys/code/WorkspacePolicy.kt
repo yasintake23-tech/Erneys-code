@@ -35,6 +35,9 @@ data class WorkspacePolicy(
 
 @Serializable
 data class ApprovedChange(val path: String, val head: String, val fingerprint: String)
+data class AgentApproval(val id: String, val title: String, val scope: String, val detail: String, val before: String? = null, val after: String? = null)
+data class AgentActivity(val id: String, val tool: String, val target: String, val started: Long,
+    val status: String = "running", val elapsed: Long = 0, val summary: String = "", val detail: String = "")
 data class AdoptionPreview(val project: String, val branch: String, val change: ApprovedChange, val diff: String)
 
 internal fun changeFingerprint(text: String): String = java.security.MessageDigest.getInstance("SHA-256")

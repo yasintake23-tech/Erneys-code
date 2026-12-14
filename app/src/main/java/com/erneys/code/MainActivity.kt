@@ -69,6 +69,8 @@ private fun Ide(vm: IdeModel) {
     val scope = rememberCoroutineScope()
     val snackbars = remember { SnackbarHostState() }
     val holder = rememberSaveableStateHolder()
+    val toolApproval by vm.toolApproval.collectAsStateWithLifecycle()
+    toolApproval?.let { AgentApprovalDialog(it) { accepted -> vm.resolveToolApproval(it.id, accepted) } }
 
     LaunchedEffect(status) {
         if (status.isNotBlank()) {

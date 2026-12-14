@@ -559,6 +559,10 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
 @Composable private fun AgentTimeline(vm: IdeModel, onChanges: () -> Unit) {
     val state by vm.agentState.collectAsStateWithLifecycle()
     val steps by vm.toolHistory.collectAsStateWithLifecycle()
+    val activities by vm.agentActivities.collectAsStateWithLifecycle()
+    val approval by vm.toolApproval.collectAsStateWithLifecycle()
+    val apk by vm.downloaded.collectAsStateWithLifecycle()
+    val context = androidx.compose.ui.platform.LocalContext.current
     val receipts by vm.verifiedGit.collectAsStateWithLifecycle()
     val reasoning by vm.reasoning.collectAsStateWithLifecycle()
     val proposals by vm.changes.collectAsStateWithLifecycle()
@@ -581,7 +585,12 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
             "cancelled" -> t("Codex task cancelled", "Codex görevi iptal edildi")
             else -> t("Codex task failed", "Codex görevi başarısız")
         }
-        StatusDot(state == "running" || state == "completed", title)
+        StatusDot(state == "running" || state == "completed", if (approval != null) t("Waiting for your approval", "Onayınız bekleniyor") else title)
+        activities.lastOrNull()?.let { latest ->
+            Text(activityLabel(latest.tool), color = mint, style = MaterialTheme.typography.titleSmall)
+            if (latest.target.isNotBlank()) Text(latest.target, color = muted, style = MaterialTheme.typography.labelSmall)
+            if (latest.status == "running") LinearProgressIndicator(Modifier.fillMaxWidth())
+        }
         Text(t("${steps.size} tools · ${proposals.size} proposals · ${seconds}s", "${steps.size} araç · ${proposals.size} öneri · ${seconds} sn"),
             color = muted, style = MaterialTheme.typography.labelSmall)
         if (usage.input != null) Text(t("${usage.input} input / ${usage.output} output tokens", "${usage.input} girdi / ${usage.output} çıktı tokenı"),
@@ -591,9 +600,17 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
             if (state != "running") TextButton(onClick = onChanges) { Text(t("Changes", "Değişiklikler")) }
         }
         receipts.forEach { Text(it, color = mint, fontFamily = mono, style = MaterialTheme.typography.labelSmall) }
+        if (apk != null && receipts.any { it.startsWith("github_download_apk") }) TextButton(onClick = {
+            val file = apk ?: return@TextButton
+            val uri = androidx.core.content.FileProvider.getUriForFile(context, "com.erneys.code.downloads", file)
+            val intent = android.content.Intent(android.content.Intent.ACTION_SEND).setType("application/vnd.android.package-archive")
+                .putExtra(android.content.Intent.EXTRA_STREAM, uri).addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            runCatching { context.startActivity(android.content.Intent.createChooser(intent, "APK")) }.onFailure { vm.notice("APK sharing unavailable") }
+        }) { Text(t("Share downloaded APK", "İndirilen APK’yı paylaş")) }
         if (steps.any { " · failed:" in it } && !expanded) Text(t("Some tools failed. Open timeline for details.", "Bazı araçlar başarısız. Nedenleri zaman çizelgesinden gör."), color = muted)
         AnimatedVisibility(expanded) { Column {
-            steps.forEach { Text(it, fontFamily = mono, style = MaterialTheme.typography.labelSmall) }
+            if (activities.isEmpty()) steps.forEach { Text(it, fontFamily = mono, style = MaterialTheme.typography.labelSmall) }
+            else activities.forEach { activity -> key(activity.id) { ActivityRow(activity) } }
             if (reasoning.isNotBlank()) {
                 Text(t("Provider reasoning summary", "Sağlayıcının akıl yürütme özeti"), color = muted)
                 Markdown(reasoning)
