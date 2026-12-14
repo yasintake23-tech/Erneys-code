@@ -25,3 +25,21 @@ GitHub Actions builds were left running. The branch's Actions view also includes
 - [4e1f3ce · Tool capability probe and task profiles](https://github.com/yasintake23-tech/Erneys-code/actions/runs/49224000580)
 - [a11ab60 · Chat Completions adapter](https://github.com/yasintake23-tech/Erneys-code/actions/runs/49223506179)
 - [0a1d8ef · Android SDK package correction](https://github.com/yasintake23-tech/Erneys-code/actions/runs/49223163864)
+
+## V1.1 handoff
+
+V1.1 keeps the pinned Codex source tree and CI native cache configuration. The packaged workflow still requires binary architecture verification for both ABIs, APK signature verification and emulator instrumentation. The APK is named ERNEYS-CODE-V1.1.apk. The workflow also collects emulator screenshots in ERNEYS-CODE-V1.1-SCREENSHOTS.
+
+- The V1.0 Groq conversation and device installation were user-reported. V1.1 does not use those observations as verification for other providers or the redesigned app.
+- PAT header construction and GitHub error mapping are exercised by HTTP fixtures. No user PAT was available to diagnose the original 401 from the physical device. GitHub device authorization is still unavailable without a registered OAuth or GitHub App client.
+- The app shell and primary redesigned flows support English and Turkish. Some lower-level validation, provider diagnostics and legacy command output remain English. GitHub service data and source code retain their original language.
+- PDF attachments support text extraction and do not OCR scanned pages. Vision payloads are implemented for supported Ask protocols, opt-in per model, and not independently live-verified. Agent attachments are text context only.
+- Agent activity is live while the app process is running. The transcript and execution mode persist. Full historical tool output, detailed timings, automatic memory retrieval and automatic context summarization are not part of this update.
+- The Compose screenshot test covers the dashboard, projects, file explorer, editor, unified AI, attachments, provider setup, GitHub, settings and activity. A screenshot of an interactive, live Codex run requires a configured model.
+- The GitHub Actions job supports a persistent signing identity from authorized secrets. Without the same signing certificate as V1.0, Android will reject an in-place upgrade. No repository signing secrets were added during this update.
+
+### V1.1 verification
+
+- Local Gradle validation passed 14 unit tests, Android lint, debug APK assembly and instrumentation test compilation. The final incremental Gradle invocation took 53 seconds. CPU acceleration for the Android emulator was unavailable in the local executor, so runtime instrumentation and screenshot capture are delegated to CI.
+- The local debug APK was verified with apksigner and aapt. It uses com.erneys.code, version code 2 and version name 1.1.0. Its ARM64 and x86-64 Codex payloads match the verified archive contents from workflow run 49225029151 byte-for-byte. Local validation did not rebuild the native binaries.
+- Native tree 8cdc11470edaab09966307ab2fff2d1b6b45d375 remains unchanged. The V1.1 workflow duration and signing-certificate compatibility with the physical device were not measured locally.

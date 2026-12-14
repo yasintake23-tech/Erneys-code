@@ -33,7 +33,8 @@ data class Conversation(
     val project: String? = null,
     val archived: Boolean = false,
     val created: Long = System.currentTimeMillis(),
-    val summary: String = ""
+    val summary: String = "",
+    @ColumnInfo(defaultValue = "0") val pinned: Boolean = false
 )
 
 @Serializable
@@ -45,7 +46,10 @@ data class Message(
     val role: String,
     val body: String,
     val created: Long = System.currentTimeMillis(),
-    @PrimaryKey(autoGenerate = true) val sequence: Long = 0
+    @PrimaryKey(autoGenerate = true) val sequence: Long = 0,
+    @ColumnInfo(defaultValue = "''") val attachments: String = "",
+    @ColumnInfo(defaultValue = "''") val execution: String = "",
+    @ColumnInfo(defaultValue = "0") val bookmarked: Boolean = false
 )
 
 @Entity(tableName = "usage")
@@ -65,7 +69,7 @@ data class Usage(
 
 @Dao
 interface IdeDao {
-    @Query("SELECT * FROM conversations ORDER BY created DESC") fun conversations(): Flow<List<Conversation>>
+    @Query("SELECT * FROM conversations ORDER BY pinned DESC, created DESC") fun conversations(): Flow<List<Conversation>>
     @Query("SELECT * FROM messages WHERE conversationId = :id ORDER BY sequence") fun messages(id: String): Flow<List<Message>>
     @Query("SELECT * FROM messages WHERE conversationId = :id ORDER BY sequence DESC LIMIT 80") suspend fun tail(id: String): List<Message>
     @Query("SELECT * FROM usage ORDER BY timestamp DESC") fun allUsage(): Flow<List<Usage>>
@@ -93,7 +97,16 @@ internal val usageMigration = object : Migration(1, 2) {
     }
 }
 
-@Database(entities = [Conversation::class, Message::class, Usage::class], version = 2, exportSchema = true)
+internal val workspaceMigration = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE conversations ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE messages ADD COLUMN execution TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE messages ADD COLUMN bookmarked INTEGER NOT NULL DEFAULT 0")
+    }
+}
+
+@Database(entities = [Conversation::class, Message::class, Usage::class], version = 3, exportSchema = true)
 abstract class IdeDatabase : RoomDatabase() {
     abstract fun dao(): IdeDao
 }

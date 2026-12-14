@@ -12,13 +12,22 @@ android {
         applicationId = "com.erneys.code"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         javaCompileOptions {
             annotationProcessorOptions {
                 arguments["room.schemaLocation"] = "$projectDir/schemas"
             }
+        }
+    }
+    val persistentSigning = providers.environmentVariable("ERNEYS_SIGNING_STORE").orNull
+    if (!persistentSigning.isNullOrBlank()) {
+        signingConfigs.named("debug") {
+            storeFile = file(persistentSigning)
+            storePassword = providers.environmentVariable("ERNEYS_SIGNING_STORE_PASSWORD").get()
+            keyAlias = providers.environmentVariable("ERNEYS_SIGNING_KEY_ALIAS").get()
+            keyPassword = providers.environmentVariable("ERNEYS_SIGNING_KEY_PASSWORD").get()
         }
     }
     buildFeatures { compose = true }
@@ -52,8 +61,12 @@ dependencies {
     implementation("io.github.Rosemoe.sora-editor:editor:0.23.6")
     implementation("io.github.Rosemoe.sora-editor:language-textmate:0.23.6")
     implementation("io.noties.markwon:core:4.6.2")
+    implementation("io.noties.markwon:ext-tables:4.6.2")
+    implementation("com.tom-roush:pdfbox-android:2.0.27.0")
     testImplementation("junit:junit:4.13.2")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    androidTestImplementation(platform("androidx.compose:compose-bom:2025.04.01"))
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")

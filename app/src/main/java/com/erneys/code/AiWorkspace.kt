@@ -1,0 +1,531 @@
+package com.erneys.code
+
+import android.graphics.BitmapFactory
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.*
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+private enum class AiSheet { HISTORY, ATTACH, MODE, MODEL, THINK, ARTIFACTS, MEMORY }
+internal fun AgentMode.isCodexMode() = this != AgentMode.ASK
+@Composable internal fun AgentMode.label() = when (this) {
+    AgentMode.ASK -> t("Ask", "Sor")
+    AgentMode.PLAN -> t("Plan", "Planla")
+    AgentMode.AGENT -> t("Agent", "Ajan")
+    AgentMode.REVIEW -> t("Review", "İncele")
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable internal fun AiWorkspace(vm: IdeModel) {
+    val conversations by vm.conversations.collectAsStateWithLifecycle()
+    val conversation by vm.active.collectAsStateWithLifecycle()
+    val messages by vm.messages.collectAsStateWithLifecycle()
+    val profiles by vm.allProfiles.collectAsStateWithLifecycle()
+    val activeProfile by vm.selected.collectAsStateWithLifecycle()
+    val roles by vm.roleProfiles.collectAsStateWithLifecycle()
+    val fallback by vm.fallbackProfile.collectAsStateWithLifecycle()
+    val project by vm.project.collectAsStateWithLifecycle()
+    val prompt by vm.composer.collectAsStateWithLifecycle()
+    val mode by vm.composerMode.collectAsStateWithLifecycle()
+    val attachments by vm.pendingAttachments.collectAsStateWithLifecycle()
+    val busy by vm.working.collectAsStateWithLifecycle()
+    val failed by vm.lastRequestFailed.collectAsStateWithLifecycle()
+    val agent by vm.agentConversation.collectAsStateWithLifecycle()
+    val agentText by vm.agentText.collectAsStateWithLifecycle()
+    val changes by vm.changes.collectAsStateWithLifecycle()
+    val checkpoints by vm.checkpointList.collectAsStateWithLifecycle()
+    val logs by vm.textOutput.collectAsStateWithLifecycle()
+    var overrideProfile by rememberSaveable { mutableStateOf("") }
+    val profile = profiles.firstOrNull { it.id == overrideProfile }
+        ?: (if (mode.isCodexMode()) profiles.firstOrNull { it.id == roles[mode] } else null) ?: activeProfile
+    var sheet by rememberSaveable { mutableStateOf<AiSheet?>(null) }
+    var menu by remember { mutableStateOf(false) }
+    var search by rememberSaveable { mutableStateOf("") }
+    var archive by rememberSaveable { mutableStateOf(false) }
+    var moments by rememberSaveable { mutableStateOf(false) }
+    var rename by remember { mutableStateOf<String?>(null) }
+    var think by rememberSaveable { mutableStateOf<String?>(null) }
+    var edit by rememberSaveable { mutableStateOf<Long?>(null) }
+    var image by remember { mutableStateOf<Attachment?>(null) }
+    var cameraUri by rememberSaveable { mutableStateOf("") }
+    var confirm by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+    val list = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val visible = if (moments) messages.filter(Message::bookmarked) else messages
+    val showingAgent = agent == conversation?.id && agent.isNotBlank()
+    val document = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(vm::attach) }
+    val gallery = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { it?.let(vm::attach) }
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
+        vm.finishCamera(success, cameraUri.takeIf(String::isNotBlank)?.let(Uri::parse)); cameraUri = ""
+    }
+    val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(vm::importConversation) }
+    val exportJson = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) conversation?.let { vm.exportConversation(it, uri, false) }
+    }
+    val exportMd = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) { uri ->
+        if (uri != null) conversation?.let { vm.exportConversation(it, uri, true) }
+    }
+    val missingVision = attachments.any(Attachment::image) && (profile?.settings?.canAttachImages() != true || mode.isCodexMode())
+    val supported = profile != null && profile.settings.model.isNotBlank() &&
+        (!mode.isCodexMode() || project.isNotBlank() && CodexRuntime.compatible(profile.settings))
+    val levels = profile?.settings?.reasoningOptions().orEmpty()
+    val destination = profile?.name.orEmpty()
+    val share = t("Send selected context and relevant messages to $destination?", "Seçili bağlam ve ilgili mesajlar $destination sağlayıcısına gönderilsin mi?")
+    LaunchedEffect(profile?.id) { think = null }
+    LaunchedEffect(visible.size, showingAgent) {
+        if (visible.isNotEmpty() && !list.isScrollInProgress) {
+            list.animateScrollToItem(visible.lastIndex + if (showingAgent) 1 else 0)
+        }
+    }
+
+    fun send(value: String, revision: Long? = null, existing: Boolean = false, extras: List<Attachment> = attachments) {
+        val selected = profile ?: return
+        val effort = think?.takeIf { it in levels }.orEmpty()
+        val configured = if (think == null) selected else selected.copy(settings = selected.settings.copy(reasoning = effort))
+        val execution = mode
+        confirm = share to {
+            if (execution.isCodexMode()) vm.agent(value, execution, approved = configured, attachments = extras)
+            else vm.send(value, revision, existing, configured, extras)
+            if (!existing) { vm.changeComposer(""); edit = null }
+        }
+    }
+
+    Column(Modifier.fillMaxSize().imePadding()) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = { sheet = AiSheet.HISTORY }) { Icon(Icons.Outlined.List, t("Conversation history", "Sohbet geçmişi")) }
+            Column(Modifier.weight(1f)) {
+                Text(conversation?.title ?: t("New conversation", "Yeni sohbet"), style = MaterialTheme.typography.titleMedium, maxLines = 1)
+                Text(listOf(project, profile?.settings?.model.orEmpty()).filter(String::isNotBlank).joinToString(" · ")
+                    .ifBlank { t("Choose a provider to start", "Başlamak için sağlayıcı seçin") },
+                    color = muted, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+            }
+            IconButton(onClick = { vm.conversation() }, enabled = !busy) { Icon(Icons.Outlined.Add, t("New conversation", "Yeni sohbet")) }
+            Box {
+                IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, t("Conversation actions", "Sohbet işlemleri")) }
+                DropdownMenu(menu, { menu = false }) {
+                    DropdownMenuItem(text = { Text(t("Import conversation", "Sohbeti içe aktar")) }, onClick = {
+                        menu = false; importer.launch(arrayOf("application/json", "text/plain"))
+                    }, enabled = !busy)
+                    DropdownMenuItem(text = { Text(if (moments) t("All messages", "Tüm mesajlar") else t("Important moments", "Önemli anlar")) },
+                        onClick = { menu = false; moments = !moments })
+                    DropdownMenuItem(text = { Text(t("Memory & summaries", "Bellek ve özetler")) }, onClick = { menu = false; sheet = AiSheet.MEMORY })
+                    if (mode.isCodexMode() && prompt.isNotBlank() && attachments.isEmpty() && supported) {
+                        val resume = t("Resume a prior Codex session", "Önceki Codex oturumunu sürdür")
+                        val question = t("Resume the saved workspace session on $destination?", "$destination sağlayıcısındaki kayıtlı çalışma alanı oturumu sürdürülsün mü?")
+                        DropdownMenuItem(text = { Text(resume) }, enabled = !busy, onClick = {
+                            menu = false
+                            confirm = question to { vm.resumeAgent(prompt, mode, profile) }
+                        })
+                    }
+                    val current = conversation
+                    if (current != null) {
+                        DropdownMenuItem(text = { Text(t("Rename", "Yeniden adlandır")) }, onClick = { menu = false; rename = current.title }, enabled = !busy)
+                        DropdownMenuItem(text = { Text(if (current.pinned) t("Unpin", "Sabitlemeyi kaldır") else t("Pin conversation", "Sohbeti sabitle")) },
+                            onClick = { menu = false; vm.editConversation(current.copy(pinned = !current.pinned)) }, enabled = !busy)
+                        DropdownMenuItem(text = { Text(if (current.archived) t("Unarchive", "Arşivden çıkar") else t("Archive", "Arşivle")) },
+                            onClick = { menu = false; vm.editConversation(current.copy(archived = !current.archived)) }, enabled = !busy)
+                        DropdownMenuItem(text = { Text(t("Export JSON", "JSON dışa aktar")) }, onClick = { menu = false; exportJson.launch("conversation.json") })
+                        DropdownMenuItem(text = { Text(t("Export Markdown", "Markdown dışa aktar")) }, onClick = { menu = false; exportMd.launch("conversation.md") })
+                        val question = t("Permanently delete this conversation?", "Bu sohbet kalıcı olarak silinsin mi?")
+                        DropdownMenuItem(text = { Text(t("Delete", "Sil"), color = MaterialTheme.colorScheme.error) }, onClick = {
+                            menu = false; confirm = question to { vm.deleteConversation(current) }
+                        }, enabled = !busy)
+                    }
+                }
+            }
+        }
+        HorizontalDivider(color = border)
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            if (visible.isEmpty() && !busy) Column(Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Surface(color = surface, shape = RoundedCornerShape(14.dp)) {
+                    Icon(Icons.Outlined.Face, null, tint = mint, modifier = Modifier.padding(13.dp).size(26.dp))
+                }
+                Text(if (moments) t("No bookmarked messages", "Yer işaretli mesaj yok") else t("What are you working on?", "Ne üzerinde çalışıyorsunuz?"),
+                    style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                Text(if (moments) t("Bookmark a message from its menu.", "Mesaj menüsünden yer işareti ekleyin.")
+                    else t("Ask a question or hand a task to Codex.", "Bir soru sorun veya Codex’e görev verin."), color = muted)
+                if (profile == null && !moments) FilledTonalButton(onClick = { vm.page.value = Page.SETTINGS }) {
+                    Text(t("Set up provider", "Sağlayıcı ayarla"))
+                }
+            }
+            LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(13.dp)) {
+                items(visible, key = { it.sequence }) { item ->
+                    MessageRow(item, { image = it }, { vm.bookmark(item) }, {
+                        vm.changeComposer(item.body); vm.composerMode.value = AgentMode.ASK; edit = item.sequence
+                    }, {
+                        val last = messages.lastOrNull { it.sequence < item.sequence && it.role == "user" }
+                        if (last != null) send(last.body, item.sequence, true, attachmentList(last.attachments))
+                    }, busy, item.role == "assistant" && item == visible.lastOrNull() && item.execution.isBlank() && mode == AgentMode.ASK && profile != null)
+                }
+                if (showingAgent) item("timeline") {
+                    AgentTimeline(vm) { sheet = AiSheet.ARTIFACTS }
+                    if (busy && agentText.isNotBlank()) Markdown(agentText)
+                }
+            }
+            if (list.canScrollForward) SmallFloatingActionButton(onClick = {
+                scope.launch { list.animateScrollToItem((visible.lastIndex + if (showingAgent) 1 else 0).coerceAtLeast(0)) }
+            }, modifier = Modifier.align(Alignment.BottomEnd).padding(10.dp), containerColor = raised) {
+                Icon(Icons.Outlined.KeyboardArrowDown, t("Jump to latest", "Son mesaja git"))
+            }
+        }
+        AnimatedVisibility(failed && !busy) {
+            TextButton(onClick = vm::retryLast, modifier = Modifier.padding(horizontal = 12.dp)) { Text(t("Retry last request", "Son isteği yeniden dene")) }
+        }
+        Composer(prompt, vm::changeComposer, mode, busy, supported && !missingVision && (prompt.isNotBlank() || attachments.isNotEmpty()),
+            think, levels.isNotEmpty(), attachments, { sheet = AiSheet.ATTACH }, { sheet = AiSheet.MODE },
+            { sheet = AiSheet.MODEL }, { sheet = AiSheet.THINK }, vm::removeAttachment, { image = it }, vm::stop,
+            { send(prompt.ifBlank { if (attachments.any(Attachment::image)) "Describe the attached image." else "Review the attached context." }, edit) })
+        if (missingVision) Text(t("Photos need Ask mode and a vision-enabled profile.", "Fotoğraflar için Sor modu ve görsel destekli profil gerekir."),
+            color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 14.dp))
+        else if (mode.isCodexMode() && !supported) Text(t("Choose a Codex-compatible profile and open a project.", "Codex uyumlu bir profil seçip proje açın."),
+            color = muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 14.dp))
+        if (edit != null) TextButton(onClick = { edit = null; vm.changeComposer("") }) { Text(t("Cancel editing", "Düzenlemeyi iptal et")) }
+    }
+
+    sheet?.let { state -> ModalBottomSheet(onDismissRequest = { sheet = null }, containerColor = surface) {
+        when (state) {
+            AiSheet.HISTORY -> Column(Modifier.padding(horizontal = 18.dp)) {
+                Title(t("Conversation history", "Sohbet geçmişi"))
+                Input(search, { search = it }, t("Search conversations", "Sohbetlerde ara"))
+                TextButton(onClick = { archive = !archive }) { Text(if (archive) t("Show active", "Etkin sohbetleri göster") else t("Show archived", "Arşivi göster")) }
+                LazyColumn(Modifier.heightIn(max = 415.dp)) {
+                    items(conversations.filter { it.archived == archive && it.title.contains(search, true) }, key = { it.id }) { entry ->
+                        ListItem(headlineContent = { Text(entry.title) },
+                            leadingContent = if (entry.pinned) ({ Icon(Icons.Outlined.Star, null, tint = mint) }) else null,
+                            modifier = Modifier.clickable(enabled = !busy) { vm.active.value = entry; sheet = null })
+                    }
+                }
+            }
+            AiSheet.MODE -> SheetColumn(t("Mode", "Mod")) {
+                AgentMode.entries.forEach { choice ->
+                    val details = when (choice) {
+                        AgentMode.ASK -> t("Questions and explanations", "Sorular ve açıklamalar")
+                        AgentMode.PLAN -> t("Inspect and draft a plan", "İncele ve plan hazırla")
+                        AgentMode.AGENT -> t("Run Codex tools and propose changes", "Codex araçlarını çalıştır ve değişiklik öner")
+                        AgentMode.REVIEW -> t("Review source and Git changes", "Kaynak kodu ve Git değişikliklerini incele")
+                    }
+                    SheetChoice(choice.label(), details, mode == choice) { vm.composerMode.value = choice; sheet = null }
+                }
+            }
+            AiSheet.MODEL -> SheetColumn(t("Provider and model", "Sağlayıcı ve model")) {
+                profiles.sortedByDescending { it.id == fallback }.forEach { entry ->
+                    SheetChoice(entry.name, entry.settings.model, entry == profile) { overrideProfile = entry.id; sheet = null }
+                }
+                TextButton(onClick = { sheet = null; vm.page.value = Page.SETTINGS }) { Text(t("Manage providers", "Sağlayıcıları yönet")) }
+            }
+            AiSheet.THINK -> SheetColumn(t("Reasoning effort", "Akıl yürütme düzeyi")) {
+                SheetChoice(t("Use profile setting", "Profil ayarını kullan"), null, think == null) { think = null; sheet = null }
+                (listOf("") + levels).forEach { level ->
+                    val caption = when (level) {
+                        "low" -> t("Low", "Düşük")
+                        "medium" -> t("Medium", "Orta")
+                        "high" -> t("High", "Yüksek")
+                        "xhigh" -> t("Extra high", "Çok yüksek")
+                        else -> t("Off (omit parameter)", "Kapalı (parametre gönderme)")
+                    }
+                    SheetChoice(caption, null, think == level) { think = level; sheet = null }
+                }
+            }
+            AiSheet.ATTACH -> {
+                val cameraFailure = t("A camera app is unavailable.", "Kamera uygulaması kullanılamıyor.")
+                AttachmentPicker(vm, project, logs,
+                    openGallery = { sheet = null; gallery.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                    openCamera = {
+                        sheet = null
+                        runCatching { val uri = vm.captureUri(); cameraUri = uri.toString(); camera.launch(uri) }.onFailure { vm.notice(cameraFailure) }
+                    }, openFile = { sheet = null; document.launch(arrayOf("*/*")) }, close = { sheet = null })
+            }
+            AiSheet.ARTIFACTS -> SheetColumn(t("Proposed changes", "Önerilen değişiklikler")) {
+                val applyAll = t("Apply all proposed files with checkpoints?", "Önerilen tüm dosyalar kontrol noktasıyla uygulansın mı?")
+                Row {
+                    TextButton(onClick = { confirm = applyAll to { vm.applyChanges(changes) } }, enabled = changes.isNotEmpty() && !busy) { Text(t("Accept all", "Tümünü kabul et")) }
+                    TextButton(onClick = { vm.reject(changes) }, enabled = changes.isNotEmpty() && !busy) { Text(t("Reject all", "Tümünü reddet")) }
+                }
+                changes.forEach { change ->
+                    var expanded by remember(change.path) { mutableStateOf(false) }
+                    val approve = t("Apply changes to ${change.path}?", "${change.path} dosyasına değişiklikler uygulansın mı?")
+                    Block {
+                        Text(change.path, fontFamily = mono)
+                        AnimatedVisibility(expanded) { DiffText(change.before.orEmpty(), change.after.orEmpty()) }
+                        Row {
+                            TextButton(onClick = { expanded = !expanded }) { Text(t("Diff", "Fark")) }
+                            TextButton(onClick = { confirm = approve to { vm.applyChanges(listOf(change)) } }, enabled = !busy) { Text(t("Accept", "Kabul et")) }
+                            TextButton(onClick = { vm.reject(listOf(change)) }, enabled = !busy) { Text(t("Reject", "Reddet")) }
+                        }
+                    }
+                }
+                TextButton(onClick = vm::checkpoints, enabled = project.isNotBlank()) { Text(t("Load checkpoints", "Kontrol noktalarını yükle")) }
+                checkpoints.forEach { checkpoint ->
+                    val question = t("Restore this checkpoint?", "Bu kontrol noktası geri yüklensin mi?")
+                    TextButton(onClick = { confirm = question to { vm.restore(checkpoint) } }) { Text(t("Restore", "Geri yükle") + " " + checkpoint.id.take(8)) }
+                }
+            }
+            AiSheet.MEMORY -> {
+                val summary = t("Summarize this conversation. Separate decisions, completed tasks and unresolved issues.",
+                    "Bu sohbeti özetle. Kararları, tamamlanan işleri ve açık konuları ayır.")
+                val handoff = t("Write a project handoff with requirements, relevant files and next steps.",
+                    "Gereksinimler, ilgili dosyalar ve sonraki adımlarla bir proje devir notu hazırla.")
+                SheetColumn(t("Memory & summaries", "Bellek ve özetler")) {
+                    Text(t("Summary requests use API tokens. Review a draft before saving it.", "Özet istekleri API kotası kullanır. Taslağı kaydetmeden önce inceleyin."), color = muted)
+                    TextButton(onClick = { vm.changeComposer(summary); vm.composerMode.value = AgentMode.ASK; sheet = null }) { Text(t("Draft summary", "Özet taslağı hazırla")) }
+                    TextButton(onClick = { vm.changeComposer(handoff); vm.composerMode.value = AgentMode.ASK; sheet = null }) { Text(t("Draft handoff", "Devir notu taslağı hazırla")) }
+                    if (project.isNotBlank()) {
+                        var memory by rememberSaveable { mutableStateOf("") }
+                        val loaded by vm.projectMemory.collectAsStateWithLifecycle()
+                        LaunchedEffect(project) { vm.loadProjectMemory() }
+                        LaunchedEffect(loaded) { memory = loaded }
+                        Input(memory, { memory = it }, t("Project memory", "Proje belleği"), multiline = true)
+                        TextButton(onClick = { memory = messages.lastOrNull { it.role == "assistant" }?.body.orEmpty() }) { Text(t("Use last answer as draft", "Son yanıtı taslak olarak al")) }
+                        Button(onClick = { vm.memory(memory); sheet = null }) { Text(t("Save to project memory", "Proje belleğine kaydet")) }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.navigationBarsPadding().height(12.dp))
+    } }
+    rename?.let { name ->
+        AlertDialog(onDismissRequest = { rename = null }, title = { Text(t("Rename conversation", "Sohbeti yeniden adlandır")) },
+            text = { Input(name, { rename = it }, t("Title", "Başlık")) },
+            confirmButton = { Button(onClick = { conversation?.let { vm.editConversation(it.copy(title = name.trim().take(200))) }; rename = null },
+                enabled = name.isNotBlank()) { Text(t("Save", "Kaydet")) } })
+    }
+    image?.let { PhotoPreview(vm.attachmentStore.file(it), it.name) { image = null } }
+    confirm?.let { (text, action) -> Confirm(text, { confirm = null }, action) }
+}
+
+@Composable private fun Composer(prompt: String, update: (String) -> Unit, mode: AgentMode, busy: Boolean, ready: Boolean,
+    think: String?, canThink: Boolean, attachments: List<Attachment>, onAttach: () -> Unit, onMode: () -> Unit, onModel: () -> Unit,
+    onThink: () -> Unit, onRemove: (Attachment) -> Unit, onPreview: (Attachment) -> Unit, onStop: () -> Unit, onSend: () -> Unit) {
+    Surface(color = surface, shape = RoundedCornerShape(19.dp), modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp)) {
+        Column(Modifier.animateContentSize().padding(start = 10.dp, end = 9.dp, top = 10.dp, bottom = 3.dp)) {
+            AnimatedVisibility(attachments.isNotEmpty()) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(attachments, key = { it.id }) { entry ->
+                        InputChip(selected = false, onClick = { if (entry.image) onPreview(entry) },
+                            label = { Text("${entry.name.take(20)} · ${(entry.bytes + 1023) / 1024} KB", maxLines = 1) },
+                            trailingIcon = { Icon(Icons.Outlined.Close, t("Remove attachment", "Eki kaldır"), Modifier.size(22.dp).clickable { onRemove(entry) }) })
+                    }
+                }
+            }
+            BasicTextField(prompt, update, Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 3.dp),
+                textStyle = MaterialTheme.typography.bodyLarge.copy(color = ink), minLines = 1, maxLines = 5,
+                cursorBrush = SolidColor(mint), decorationBox = { inner ->
+                    Box { if (prompt.isBlank()) Text(t("Write a message", "Mesaj yazın"), color = muted, style = MaterialTheme.typography.bodyLarge); inner() }
+                })
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onAttach, enabled = !busy, modifier = Modifier.size(41.dp)) {
+                    Icon(Icons.Outlined.Add, t("Attach or add project context", "Ek veya proje bağlamı ekle"), tint = muted)
+                }
+                TextButton(onClick = onMode, enabled = !busy, contentPadding = PaddingValues(horizontal = 5.dp)) { Text(mode.label() + " ▾") }
+                IconButton(onClick = onModel, enabled = !busy, modifier = Modifier.size(41.dp)) {
+                    Icon(Icons.Outlined.Settings, t("Provider and model", "Sağlayıcı ve model"), tint = muted, modifier = Modifier.size(18.dp))
+                }
+                TextButton(onClick = onThink, enabled = !busy && canThink, contentPadding = PaddingValues(horizontal = 5.dp)) {
+                    Text(if (!think.isNullOrBlank()) t("Think · on", "Düşün · açık") else t("Think", "Düşün"), maxLines = 1)
+                }
+                Spacer(Modifier.weight(1f))
+                FilledIconButton(onClick = if (busy) onStop else onSend, enabled = busy || ready, modifier = Modifier.size(40.dp)) {
+                    AnimatedContent(targetState = busy, label = "send-stop") { working ->
+                        Icon(if (working) Icons.Outlined.Close else Icons.Outlined.Send, if (working) t("Stop", "Durdur") else t("Send", "Gönder"), Modifier.size(18.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable private fun MessageRow(item: Message, onPreview: (Attachment) -> Unit, bookmark: () -> Unit,
+    edit: () -> Unit, regenerate: () -> Unit, busy: Boolean, canRegenerate: Boolean) {
+    val user = item.role == "user"
+    var menu by remember { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = if (user) Alignment.End else Alignment.Start) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (!user) Text(item.execution.takeIf(String::isNotBlank)?.let { runCatching { AgentMode.valueOf(it) }.getOrNull()?.label() }
+                ?: t("Assistant", "Asistan"), color = muted, style = MaterialTheme.typography.labelMedium)
+            if (item.bookmarked) Icon(Icons.Outlined.Star, null, Modifier.size(15.dp), tint = mint)
+            Box {
+                IconButton(onClick = { menu = true }, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Outlined.MoreVert, t("Message actions", "Mesaj işlemleri"), Modifier.size(16.dp), tint = muted)
+                }
+                DropdownMenu(menu, { menu = false }) {
+                    DropdownMenuItem(text = { Text(t("Copy message", "Mesajı kopyala")) }, onClick = { menu = false; clipboard.setText(AnnotatedString(item.body)) })
+                    DropdownMenuItem(text = { Text(if (item.bookmarked) t("Remove bookmark", "Yer işaretini kaldır") else t("Bookmark", "Yer işareti ekle")) },
+                        onClick = { menu = false; bookmark() }, enabled = !busy)
+                    if (user && item.execution.isBlank()) DropdownMenuItem(text = { Text(t("Edit and resend", "Düzenle ve yeniden gönder")) },
+                        onClick = { menu = false; edit() }, enabled = !busy)
+                    if (canRegenerate) DropdownMenuItem(text = { Text(t("Regenerate", "Yeniden oluştur")) }, onClick = { menu = false; regenerate() }, enabled = !busy)
+                }
+            }
+        }
+        if (user) Surface(color = raised, shape = RoundedCornerShape(15.dp)) {
+            SelectionContainer { Text(item.body, Modifier.padding(11.dp), style = MaterialTheme.typography.bodyMedium) }
+        } else ResponseBody(item.body)
+        val files = remember(item.attachments) { attachmentList(item.attachments) }
+        files.forEach { entry ->
+            TextButton(onClick = { onPreview(entry) }, enabled = entry.image) {
+                Text("${entry.name} · ${entry.mime} · ${(entry.bytes + 1023) / 1024} KB", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+            }
+        }
+    }
+}
+
+@Composable private fun ResponseBody(text: String) {
+    val fence = 96.toChar().toString().repeat(3)
+    val segments = remember(text) { text.split(fence) }
+    val clipboard = LocalClipboardManager.current
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        segments.forEachIndexed { index, segment ->
+            if (index % 2 == 0) { if (segment.isNotBlank()) Markdown(segment) }
+            else {
+                val language = segment.substringBefore('\n').take(24)
+                val code = segment.substringAfter('\n', segment).trimEnd()
+                var expanded by remember(code) { mutableStateOf(false) }
+                val hasExtra = remember(code) { code.lineSequence().take(13).count() > 12 }
+                Block {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(language.ifBlank { t("Code", "Kod") }, color = mint, fontFamily = mono, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { clipboard.setText(AnnotatedString(code)) }) { Text(t("Copy code", "Kodu kopyala")) }
+                    }
+                    val excerpt = if (expanded) code.take(60_000) else code.lineSequence().take(12).joinToString("\n")
+                    val formatted = remember(excerpt) { highlightCode(excerpt) }
+                    SelectionContainer { Text(formatted, fontFamily = mono, style = MaterialTheme.typography.bodySmall) }
+                    if (hasExtra) TextButton(onClick = { expanded = !expanded }) {
+                        Text(if (expanded) t("Show less", "Daha az göster") else t("Expand code", "Kodu genişlet"))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable internal fun SheetColumn(title: String, content: @Composable ColumnScope.() -> Unit) {
+    Column(Modifier.fillMaxWidth().heightIn(max = 540.dp).verticalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 7.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp)) { Title(title); content() }
+}
+
+@Composable private fun SheetChoice(label: String, details: String?, selected: Boolean, select: () -> Unit) {
+    ListItem(headlineContent = { Text(label) }, supportingContent = details?.let { { Text(it) } },
+        trailingContent = if (selected) ({ Icon(Icons.Outlined.Check, null, tint = mint) }) else null,
+        colors = ListItemDefaults.colors(containerColor = if (selected) raised else surface), modifier = Modifier.clickable(onClick = select))
+}
+
+@Composable private fun AttachmentPicker(vm: IdeModel, project: String, logs: String,
+    openGallery: () -> Unit, openCamera: () -> Unit, openFile: () -> Unit, close: () -> Unit) {
+    var path by rememberSaveable { mutableStateOf("") }
+    var snippet by rememberSaveable { mutableStateOf("") }
+    SheetColumn(t("Add to message", "Mesaja ekle")) {
+        SheetChoice(t("Photo gallery", "Fotoğraf galerisi"), "PNG · JPEG · WebP", false, openGallery)
+        SheetChoice(t("Camera", "Kamera"), null, false, openCamera)
+        SheetChoice(t("Choose a file", "Dosya seç"), t("Text, data and source files", "Metin, veri ve kaynak dosyaları"), false, openFile)
+        if (project.isNotBlank()) {
+            Input(path, { path = it }, t("Project-relative path", "Projeye göre dosya yolu"))
+            Row {
+                TextButton(onClick = { vm.attachProjectFile(path, false); close() }, enabled = path.isNotBlank()) { Text(t("Attach file", "Dosya ekle")) }
+                TextButton(onClick = { vm.attachProjectFile(path, true); close() }) { Text(t("Folder listing", "Klasör listesi")) }
+                TextButton(onClick = { vm.attachDiff(); close() }) { Text(t("Git diff", "Git farkı")) }
+            }
+        }
+        Input(snippet, { snippet = it }, t("Paste code snippet", "Kod parçası yapıştır"), multiline = true)
+        TextButton(onClick = { vm.attachText("snippet.txt", snippet); close() }, enabled = snippet.isNotBlank()) { Text(t("Attach snippet", "Kod parçasını ekle")) }
+        if (logs.isNotBlank()) TextButton(onClick = { vm.attachText("build-context.txt", logs.take(28_000)); close() }) {
+            Text(t("Attach loaded activity output", "Yüklü etkinlik çıktısını ekle"))
+        }
+    }
+}
+
+@Composable private fun PhotoPreview(file: File, title: String, dismiss: () -> Unit) {
+    val photo by produceState<android.graphics.Bitmap?>(null, file) {
+        value = withContext(Dispatchers.IO) { if (file.isFile) BitmapFactory.decodeFile(file.path) else null }
+    }
+    AlertDialog(onDismissRequest = dismiss, title = { Text(title) }, text = {
+        photo?.let { Image(it.asImageBitmap(), title, Modifier.fillMaxWidth().heightIn(max = 420.dp)) }
+            ?: Text(t("Photo unavailable", "Fotoğrafa erişilemiyor"))
+    }, confirmButton = { TextButton(onClick = dismiss) { Text(t("Close", "Kapat")) } })
+}
+
+@Composable private fun AgentTimeline(vm: IdeModel, onChanges: () -> Unit) {
+    val state by vm.agentState.collectAsStateWithLifecycle()
+    val steps by vm.toolHistory.collectAsStateWithLifecycle()
+    val reasoning by vm.reasoning.collectAsStateWithLifecycle()
+    val proposals by vm.changes.collectAsStateWithLifecycle()
+    val usage by vm.agentUsage.collectAsStateWithLifecycle()
+    val started by vm.agentStart.collectAsStateWithLifecycle()
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    var seconds by remember(started) { mutableLongStateOf(0) }
+    LaunchedEffect(started, state) {
+        do {
+            seconds = ((System.currentTimeMillis() - started) / 1000).coerceAtLeast(0)
+            if (state != "running") break
+            delay(1000)
+        } while (true)
+    }
+    if (state.isNotBlank()) Block {
+        val title = when (state) {
+            "running" -> t("Codex task running", "Codex görevi sürüyor")
+            "completed" -> t("Codex task completed", "Codex görevi tamamlandı")
+            "cancelled" -> t("Codex task cancelled", "Codex görevi iptal edildi")
+            else -> t("Codex task failed", "Codex görevi başarısız")
+        }
+        StatusDot(state == "running" || state == "completed", title)
+        Text(t("${steps.size} tools · ${proposals.size} proposals · ${seconds}s", "${steps.size} araç · ${proposals.size} öneri · ${seconds} sn"),
+            color = muted, style = MaterialTheme.typography.labelSmall)
+        if (usage.input != null) Text(t("${usage.input} input / ${usage.output} output tokens", "${usage.input} girdi / ${usage.output} çıktı tokenı"),
+            color = muted, style = MaterialTheme.typography.labelSmall)
+        Row {
+            TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) t("Hide timeline", "Zaman çizelgesini gizle") else t("Show timeline", "Zaman çizelgesini göster")) }
+            if (state != "running") TextButton(onClick = onChanges) { Text(t("Changes", "Değişiklikler")) }
+        }
+        AnimatedVisibility(expanded) { Column {
+            steps.forEach { Text(it, fontFamily = mono, style = MaterialTheme.typography.labelSmall) }
+            if (reasoning.isNotBlank()) {
+                Text(t("Provider reasoning summary", "Sağlayıcının akıl yürütme özeti"), color = muted)
+                Markdown(reasoning)
+            }
+        } }
+    }
+}
+
+private val keyword = Regex("\\b(class|fun|let|val|var|def|return|import|if|else|when|while|public|private|function|const|true|false|null)\\b")
+private fun highlightCode(code: String) = buildAnnotatedString {
+    var offset = 0
+    for (token in keyword.findAll(code)) {
+        append(code.substring(offset, token.range.first))
+        withStyle(SpanStyle(color = mint)) { append(token.value) }
+        offset = token.range.last + 1
+    }
+    append(code.substring(offset))
+}

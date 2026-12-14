@@ -1,0 +1,303 @@
+package com.erneys.code
+
+import android.os.Bundle
+import android.content.Intent
+import android.graphics.Typeface
+import android.widget.TextView
+import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
+import androidx.core.os.LocaleListCompat
+import androidx.core.content.FileProvider
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import io.github.rosemoe.sora.event.ContentChangeEvent
+import io.github.rosemoe.sora.widget.CodeEditor
+import io.github.rosemoe.sora.widget.EditorSearcher
+import io.github.rosemoe.sora.widget.schemes.SchemeDarcula
+import io.noties.markwon.Markwon
+import kotlinx.serialization.json.*
+import java.util.Locale
+
+@Composable internal fun Settings(vm: IdeModel) {
+    val profiles by vm.allProfiles.collectAsStateWithLifecycle()
+    val selected by vm.selected.collectAsStateWithLifecycle()
+    val roleProfiles by vm.roleProfiles.collectAsStateWithLifecycle()
+    val fallback by vm.fallbackProfile.collectAsStateWithLifecycle()
+    val models by vm.discoveredModels.collectAsStateWithLifecycle()
+    var edited by remember { mutableStateOf<ProviderProfile?>(null) }
+    var deleting by remember { mutableStateOf<ProviderProfile?>(null) }
+    var showModels by remember { mutableStateOf<ProviderProfile?>(null) }
+    var verifyModel by remember { mutableStateOf<ProviderProfile?>(null) }
+    var notices by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    edited?.let { current ->
+        androidx.activity.compose.BackHandler { edited = null }
+        ProfileForm(current, { edited = null }) { profile, key, headers ->
+            vm.saveProfile(profile, key, headers)
+            edited = null
+        }
+        return
+    }
+    ScrollPage {
+        Title(stringResource(R.string.settings), t("AI connections, credentials and language", "Yapay zekâ bağlantıları, erişim bilgileri ve dil"))
+        Block {
+            Text("Provider profiles", style = MaterialTheme.typography.titleLarge)
+            profiles.sortedByDescending { it.favorite }.forEach { profile ->
+                Column {
+                    Text((if (profile.favorite) "★ " else "") + profile.name + if (selected?.id == profile.id) "  ·  Active" else "",
+                        style = MaterialTheme.typography.titleMedium, color = mint)
+                    Text(profile.settings.provider.name + " / " + profile.settings.protocol.name + " / " + profile.settings.model, color = muted)
+                    Text(when {
+                        profile.agentVerified -> t("Limited Agent Support · tool call verified", "Sınırlı ajan desteği · araç çağrısı doğrulandı")
+                        CodexRuntime.compatible(profile.settings) -> t("Unverified · Codex protocol available", "Doğrulanmadı · Codex protokolü kullanılabilir")
+                        else -> t("Chat Only", "Yalnızca sohbet")
+                    }, color = muted)
+                    Controls {
+                        if (profile.settings.model.isNotBlank()) SuggestionChip(onClick = { vm.testProvider(profile) },
+                            label = { Text(t("Chat test", "Sohbet testi")) })
+                        if (profile.settings.imageInputEnabled) SuggestionChip(onClick = { edited = profile },
+                            label = { Text(t("Vision configured", "Görsel girişi ayarlı")) })
+                        if (profile.settings.reasoningOptions().isNotEmpty()) SuggestionChip(onClick = { edited = profile },
+                            label = { Text(t("Reasoning", "Akıl yürütme")) })
+                    }
+                    var profileMenu by remember(profile.id) { mutableStateOf(false) }
+                    Row {
+                        TextButton(onClick = { vm.selectProfile(profile) }) { Text(t("Select", "Seç")) }
+                        TextButton(onClick = { edited = profile }) { Text(t("Edit", "Düzenle")) }
+                        Box {
+                            TextButton(onClick = { profileMenu = true }) { Text(t("More", "Diğer")) }
+                            DropdownMenu(profileMenu, { profileMenu = false }) {
+                                val copy = t("copy", "kopya")
+                                DropdownMenuItem(text = { Text(t("Duplicate", "Kopyala")) }, onClick = {
+                                    profileMenu = false; edited = profile.copy(id = id(), name = "${profile.name} $copy")
+                                })
+                                DropdownMenuItem(text = { Text(t("Test connection", "Bağlantıyı sına")) }, onClick = { profileMenu = false; vm.testProvider(profile) })
+                                DropdownMenuItem(text = { Text(t("Discover models", "Modelleri keşfet")) }, onClick = { profileMenu = false; showModels = profile; vm.models(profile) })
+                                if (CodexRuntime.compatible(profile.settings)) DropdownMenuItem(text = { Text(t("Verify tool calling", "Araç çağrısını doğrula")) },
+                                    onClick = { profileMenu = false; verifyModel = profile })
+                                DropdownMenuItem(text = { Text(t("Delete", "Sil")) }, onClick = { profileMenu = false; deleting = profile })
+                            }
+                        }
+                    }
+                }
+                HorizontalDivider(color = border)
+            }
+            Button({ edited = ProviderProfile() }) { Text("Add provider profile") }
+        }
+        if (profiles.isNotEmpty()) Block {
+            Text("Task models and fallback", style = MaterialTheme.typography.titleLarge)
+            listOf(AgentMode.PLAN, AgentMode.AGENT, AgentMode.REVIEW).forEach { mode ->
+                ProfileChoice(mode.label(),
+                    profiles.filter { CodexRuntime.compatible(it.settings) }, roleProfiles[mode].orEmpty()) {
+                    vm.useRoleProfile(mode, it)
+                }
+            }
+            ProfileChoice(t("Manual fallback", "Elle seçilen yedek sağlayıcı"), profiles, fallback, vm::setFallback)
+        }
+        Block {
+            Title("GitHub")
+            FilledTonalButton(onClick = { vm.page.value = Page.GITHUB }) { Text(t("Manage connection", "Bağlantıyı yönet")) }
+        }
+        Block {
+            Text("Language / Dil", style = MaterialTheme.typography.titleLarge)
+            Controls {
+                OutlinedButton({ AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags("en")) }) { Text("English") }
+                OutlinedButton({ AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags("tr")) }) { Text("Türkçe") }
+            }
+        }
+        Block {
+            Text("ERNEYS CODE · 1.1.0", style = MaterialTheme.typography.titleLarge)
+            Text("An independent Erneys Studio application incorporating the open-source OpenAI Codex engine.", color = muted)
+            TextButton({ notices = true }) { Text("Open-source notices") }
+        }
+    }
+    if (notices) AlertDialog(onDismissRequest = { notices = false }, title = { Text("Codex license and notices") },
+        text = {
+            val text = remember {
+                listOf("NOTICE", "LICENSE", "licenses/inter.txt", "licenses/jetbrains_mono.txt").joinToString("\n\n") { name ->
+                    context.assets.open(name).bufferedReader().use { it.readText() }
+                }
+            }
+            SelectionContainer { Text(text, Modifier.verticalScroll(rememberScrollState()), style = MaterialTheme.typography.bodySmall) }
+        }, confirmButton = { TextButton({ notices = false }) { Text("Close") } })
+    showModels?.let { profile ->
+        AlertDialog(onDismissRequest = { showModels = null }, title = { Text("Discovered models") },
+            text = {
+                if (models.isEmpty()) Text("Model listings depend on the selected endpoint and key.")
+                else LazyColumn(Modifier.heightIn(max = 340.dp)) {
+                    items(models.distinctBy { it.id }, key = { it.id }) { model ->
+                        ListItem(headlineContent = { Text(model.id, fontFamily = mono) },
+                            supportingContent = { Text(model.contextWindow?.let { t("$it context tokens", "$it bağlam tokenı") } ?: t("Context length unreported", "Bağlam uzunluğu bildirilmedi")) },
+                            modifier = Modifier.clickable {
+                                edited = profile.copy(settings = profile.settings.copy(model = model.id,
+                                    context = model.contextWindow?.coerceIn(512, 200000) ?: profile.settings.context))
+                                showModels = null
+                            })
+                    }
+                }
+            }, confirmButton = { TextButton({ showModels = null }) { Text("Close") } })
+    }
+    verifyModel?.let { model ->
+        Confirm("Run a real, billed tool-calling check on ${model.name} without providing workspace files?",
+            { verifyModel = null }) { vm.verifyAgentProfile(model) }
+    }
+    deleting?.let { profile -> Confirm("Remove ${profile.name} and its stored credentials?", { deleting = null }) { vm.deleteProfile(profile) } }
+}
+
+@Composable private fun ProfileChoice(label: String, profiles: List<ProviderProfile>, id: String,
+                                      choice: (ProviderProfile?) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        TextButton({ expanded = true }) {
+            Text("$label: ${profiles.firstOrNull { it.id == id }?.name ?: t("Use active profile", "Etkin profili kullan")} ▾")
+        }
+        DropdownMenu(expanded, { expanded = false }) {
+            DropdownMenuItem(text = { Text("Clear selection") }, onClick = { expanded = false; choice(null) })
+            profiles.forEach { profile ->
+                DropdownMenuItem(text = { Text(profile.name) }, onClick = { expanded = false; choice(profile) })
+            }
+        }
+    }
+}
+
+@Composable private fun ProfileForm(profile: ProviderProfile, dismiss: () -> Unit,
+                                    save: (ProviderProfile, String?, Map<String, String>?) -> Unit) {
+    var name by remember(profile.id) { mutableStateOf(profile.name) }
+    var configuration by remember(profile.id) { mutableStateOf(profile.settings) }
+    var key by remember { mutableStateOf("") }
+    var rawHeaders by remember { mutableStateOf("") }
+    var removeKey by remember { mutableStateOf(false) }
+    var removeHeaders by remember { mutableStateOf(false) }
+    var favorite by remember { mutableStateOf(profile.favorite) }
+    var expanded by remember { mutableStateOf(false) }
+    var protocolMenu by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+    var max by remember { mutableStateOf(configuration.maxTokens.toString()) }
+    var context by remember { mutableStateOf(configuration.context.toString()) }
+    var timeout by remember { mutableStateOf(configuration.timeout.toString()) }
+    var temp by remember { mutableStateOf(configuration.temperature?.toString().orEmpty()) }
+    var inputPrice by remember { mutableStateOf(configuration.inputPrice?.toString().orEmpty()) }
+    var outputPrice by remember { mutableStateOf(configuration.outputPrice?.toString().orEmpty()) }
+    var balance by remember { mutableStateOf(configuration.startingCredit?.toString().orEmpty()) }
+    var request by remember { mutableStateOf(configuration.requestLimit?.toString().orEmpty()) }
+    var session by remember { mutableStateOf(configuration.sessionLimit?.toString().orEmpty()) }
+    var daily by remember { mutableStateOf(configuration.dailyLimit?.toString().orEmpty()) }
+    var advanced by rememberSaveable { mutableStateOf(false) }
+    ScrollPage {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = dismiss) { Text(t("Back", "Geri")) }
+            Title(t("Provider setup", "Sağlayıcı kurulumu"))
+        }
+        Text(t("Connection", "Bağlantı"), style = MaterialTheme.typography.titleMedium)
+        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                Input(name, { name = it }, t("Profile name", "Profil adı"))
+                Row {
+                    Box {
+                        TextButton({ expanded = true }) { Text(configuration.provider.name + " ▾") }
+                        DropdownMenu(expanded, { expanded = false }) {
+                            Provider.entries.forEach { provider ->
+                                DropdownMenuItem(text = { Text(provider.name.replace('_', ' ')) }, onClick = {
+                                    configuration = configuration.copy(provider = provider, endpoint = "", model = "")
+                                    configuration = configuration.copy(protocol = configuration.protocols().first())
+                                    expanded = false
+                                })
+                            }
+                        }
+                    }
+                    Box {
+                        TextButton({ protocolMenu = true }) { Text(configuration.protocol.name + " ▾") }
+                        DropdownMenu(protocolMenu, { protocolMenu = false }) {
+                            configuration.protocols().forEach { protocol ->
+                                DropdownMenuItem(text = { Text(protocol.name) }, onClick = {
+                                    configuration = configuration.copy(protocol = protocol); protocolMenu = false
+                                })
+                            }
+                        }
+                    }
+                }
+                if (configuration.provider == Provider.BEDROCK) Input(configuration.region, { configuration = configuration.copy(region = it) }, t("AWS region", "AWS bölgesi"))
+                Input(configuration.endpoint, { configuration = configuration.copy(endpoint = it) }, t("HTTPS API base URL", "HTTPS API temel adresi"))
+                Input(configuration.model, { configuration = configuration.copy(model = it) }, t("Model ID", "Model kimliği"))
+                OutlinedTextField(key, { key = it }, Modifier.fillMaxWidth(), label = { Text("New API key") },
+                    visualTransformation = PasswordVisualTransformation(), singleLine = true)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(removeKey, { removeKey = it }); Text("Remove stored API key")
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(configuration.imageInputEnabled, { configuration = configuration.copy(imageInputEnabled = it) })
+                    Text(t("Enable images for this vision model", "Bu görsel destekli modelde fotoğrafları etkinleştir"))
+                }
+                Text(t("Vision capability is confirmed by you. Test with an image before relying on it.",
+                    "Görsel desteğini siz onaylarsınız. Kullanımdan önce bir fotoğrafla sınayın."), color = muted)
+                TextButton(onClick = { advanced = !advanced }) {
+                    Text(if (advanced) t("Hide advanced settings", "Gelişmiş ayarları gizle") else t("Advanced settings", "Gelişmiş ayarlar"))
+                }
+                if (advanced) {
+                OutlinedTextField(rawHeaders, { rawHeaders = it }, Modifier.fillMaxWidth(),
+                    label = { Text("Custom headers, one Name: value per line") }, visualTransformation = PasswordVisualTransformation())
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(removeHeaders, { removeHeaders = it }); Text("Remove stored custom headers")
+                }
+                Input(context, { context = it }, t("Context window", "Bağlam penceresi"))
+                Input(max, { max = it }, t("Maximum output tokens", "En fazla çıktı tokenı"))
+                Input(timeout, { timeout = it }, t("Timeout (seconds)", "Zaman aşımı (saniye)"))
+                Input(temp, { temp = it }, t("Temperature (optional)", "Sıcaklık (isteğe bağlı)"))
+                Input(configuration.reasoning, { configuration = configuration.copy(reasoning = it) }, t("Reasoning effort (optional)", "Akıl yürütme düzeyi (isteğe bağlı)"))
+                Input(inputPrice, { inputPrice = it }, t("Input USD per million tokens", "Milyon girdi tokenı başına USD"))
+                Input(outputPrice, { outputPrice = it }, t("Output USD per million tokens", "Milyon çıktı tokenı başına USD"))
+                Input(balance, { balance = it }, t("Manual starting credit (USD)", "Başlangıç kredisi (USD)"))
+                Input(request, { request = it }, t("Request limit (USD)", "İstek sınırı (USD)"))
+                Input(session, { session = it }, t("Session limit (USD)", "Oturum sınırı (USD)"))
+                Input(daily, { daily = it }, t("Daily limit (USD)", "Günlük sınır (USD)"))
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(favorite, { favorite = it }); Text("Favorite")
+                }
+                if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
+        }
+        Button({
+            try {
+                fun optional(value: String) = value.trim().takeIf(String::isNotEmpty)?.toDouble()
+                val config = configuration.copy(maxTokens = max.toInt(), timeout = timeout.toInt(), context = context.toInt(),
+                    temperature = optional(temp), inputPrice = optional(inputPrice), outputPrice = optional(outputPrice),
+                    startingCredit = optional(balance), requestLimit = optional(request), sessionLimit = optional(session),
+                    dailyLimit = optional(daily))
+                config.validate(requireModel = false)
+                val headers = if (removeHeaders) emptyMap() else rawHeaders.takeIf(String::isNotBlank)?.lineSequence()
+                    ?.filter(String::isNotBlank)?.map { line ->
+                        require(':' in line) { "Use Name: value for each header" }
+                        line.substringBefore(':').trim() to line.substringAfter(':').trim()
+                    }?.toMap()
+                headers?.let(::validateHeaders)
+                save(profile.copy(name = name.trim(), settings = config, favorite = favorite),
+                    if (removeKey) "" else key.takeIf(String::isNotBlank), headers)
+            } catch (invalid: IllegalArgumentException) { error = invalid.message.orEmpty().take(180) }
+        }, enabled = name.isNotBlank()) { Text("Save") }
+    }
+}

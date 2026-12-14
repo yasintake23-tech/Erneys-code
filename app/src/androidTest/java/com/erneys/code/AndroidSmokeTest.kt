@@ -32,14 +32,20 @@ class AndroidSmokeTest {
                 }
             }
             original.execSQL("INSERT INTO usage (provider,model,input,output,cached,usd,timestamp) VALUES ('BEDROCK','fixture',100,40,10,0.01,10)")
+            original.execSQL("INSERT INTO conversations (id,title,archived,created,summary) VALUES ('old','Existing conversation',0,1,'')")
+            original.execSQL("INSERT INTO messages (conversationId,role,body,created) VALUES ('old','user','Existing message',1)")
             original.version = 1
         }
-        val updated = Room.databaseBuilder(context, IdeDatabase::class.java, name).addMigrations(usageMigration).build()
+        val updated = Room.databaseBuilder(context, IdeDatabase::class.java, name).addMigrations(usageMigration, workspaceMigration).build()
         try {
             val amount = withContext(Dispatchers.IO) { updated.dao().allUsage().first().single() }
             assertEquals(100L, amount.input)
             assertNull(amount.profileId)
             assertEquals(0L, amount.reasoning)
+            val saved = updated.dao().messages("old").first().single()
+            assertEquals("Existing message", saved.body)
+            assertFalse(saved.bookmarked)
+            assertTrue(saved.attachments.isEmpty())
         } finally {
             updated.close()
             context.deleteDatabase(name)
@@ -58,13 +64,15 @@ class AndroidSmokeTest {
         val written = Room.databaseBuilder(context, IdeDatabase::class.java, name).build()
         try {
             written.dao().save(thread)
-            written.dao().append(Message(thread.id, "user", "Saved locally"))
+            written.dao().append(Message(thread.id, "user", "Saved locally", bookmarked = true))
         } finally {
             written.close()
         }
         val reopened = Room.databaseBuilder(context, IdeDatabase::class.java, name).build()
         try {
-            assertEquals("Saved locally", reopened.dao().messages(thread.id).first().single().body)
+            val message = reopened.dao().messages(thread.id).first().single()
+            assertEquals("Saved locally", message.body)
+            assertTrue(message.bookmarked)
         } finally {
             reopened.close()
         }

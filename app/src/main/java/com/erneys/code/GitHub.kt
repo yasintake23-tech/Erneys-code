@@ -25,7 +25,7 @@ class GitHub(private val http: OkHttpClient = safeHttp(), private val api: HttpU
     private fun request(url: HttpUrl, token: String, method: String, body: JsonObject?): Request =
         Request.Builder().url(url).header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28").apply {
-                if (token.isNotBlank()) header("Authorization", "Bearer $token")
+                if (token.isNotBlank()) header("Authorization", "Bearer ${normalizeGitHubToken(token)}")
                 method(method, body?.toString()?.toRequestBody(media) ?: if (method == "POST") "{}".toRequestBody(media) else null)
             }.build()
 
@@ -34,14 +34,25 @@ class GitHub(private val http: OkHttpClient = safeHttp(), private val api: HttpU
         if (page != null) url.addQueryParameter("page", page.toString()).addQueryParameter("per_page", "30")
         query.forEach { (name, value) -> url.addQueryParameter(name, value) }
         return http.newCall(request(url.build(), token, "GET", null)).execute().use {
-            checkResponse(it)
+            checkGitHub(it)
             json.parseToJsonElement(it.body!!.string())
+        }
+    }
+
+    fun account(token: String): GitHubAccount {
+        val request = request(target("user").build(), normalizeGitHubToken(token), "GET", null)
+        return http.newCall(request).execute().use { response ->
+            checkGitHub(response)
+            val account = json.parseToJsonElement(response.body!!.string()).jsonObject
+            val login = account.str("login")
+            check(login.isNotBlank()) { "GitHub account could not be identified" }
+            GitHubAccount(login, account.str("avatar_url"), response.header("GitHub-Authentication-Token-Expiration").orEmpty())
         }
     }
 
     fun post(path: String, token: String, body: JsonObject = buildJsonObject {}): JsonElement? =
         http.newCall(request(target(path).build(), token, "POST", body)).execute().use {
-            checkResponse(it)
+            checkGitHub(it)
             it.body?.string()?.takeIf(String::isNotBlank)?.let(json::parseToJsonElement)
         }
 
@@ -55,6 +66,7 @@ class GitHub(private val http: OkHttpClient = safeHttp(), private val api: HttpU
     fun archive(path: String, token: String): Response {
         val first = http.newCall(request(target(path).build(), token, "GET", null)).execute()
         val url = first.use {
+            if (it.code >= 400) checkGitHub(it)
             require(it.code in setOf(301, 302, 303, 307, 308)) { "GitHub download unavailable (HTTP ${it.code})" }
             it.header("Location")?.toHttpUrl() ?: error("GitHub returned no download location")
         }
@@ -64,7 +76,7 @@ class GitHub(private val http: OkHttpClient = safeHttp(), private val api: HttpU
             "Unexpected GitHub download host"
         }
         return http.newCall(Request.Builder().url(url).build()).execute().also {
-            if (!it.isSuccessful) it.use(::checkResponse)
+            if (!it.isSuccessful) it.use(::checkGitHub)
         }
     }
 
@@ -108,6 +120,7 @@ class GitHub(private val http: OkHttpClient = safeHttp(), private val api: HttpU
 
 class LocalGit(private val root: File) {
     private fun open() = Git.open(root)
+    fun currentBranch(): String = open().use { it.repository.branch.orEmpty() }
     fun branches() = open().use { git -> git.branchList().call().map { it.name.removePrefix("refs/heads/") } }
     fun status() = open().use { git ->
         val status = git.status().call()

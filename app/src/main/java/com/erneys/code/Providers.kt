@@ -34,6 +34,7 @@ enum class Protocol { RESPONSES, CHAT, MESSAGES, CONVERSE, GEMINI }
 @Serializable
 data class ProviderSettings(
     val provider: Provider = Provider.BEDROCK,
+    val imageInputEnabled: Boolean = false,
     val protocol: Protocol = Protocol.RESPONSES,
     val region: String = "us-east-1",
     val endpoint: String = "",
@@ -104,7 +105,18 @@ data class ProviderSettings(
 }
 
 @Serializable
-data class Turn(val role: String, val text: String)
+data class Turn(val role: String, val text: String, val images: List<PromptImage> = emptyList())
+
+internal fun ProviderSettings.canAttachImages() = imageInputEnabled
+internal fun ProviderSettings.reasoningOptions(): List<String> = when {
+    provider == Provider.GROQ && model.startsWith("openai/gpt-oss-") && protocol == Protocol.CHAT ->
+        listOf("low", "medium", "high")
+    provider == Provider.OPENAI && (model.matches(Regex("o[134](-.*)?")) || model.startsWith("gpt-5")) &&
+        protocol in setOf(Protocol.RESPONSES, Protocol.CHAT) ->
+        if (model.startsWith("gpt-5.2") || model.startsWith("gpt-5.3") || model.startsWith("gpt-5.4"))
+            listOf("low", "medium", "high", "xhigh") else listOf("low", "medium", "high")
+    else -> emptyList()
+}
 data class Tokens(val input: Long? = null, val output: Long? = null, val cached: Long? = null, val reasoning: Long? = null) {
     fun merge(other: Tokens) = Tokens(other.input ?: input, other.output ?: output, other.cached ?: cached, other.reasoning ?: reasoning)
 }
@@ -174,8 +186,28 @@ class Inference(private val http: OkHttpClient = safeHttp()) {
         }
         val system = turns.filter { it.role == "system" }.joinToString("\n\n") { it.text }
         val ordinary = turns.filter { it.role != "system" }
+        require(turns.none { it.images.isNotEmpty() && (it.role != "user" || !s.canAttachImages()) }) {
+            "Image input is not enabled for this model"
+        }
         fun plain(messages: List<Turn>) = buildJsonArray {
-            messages.forEach { turn -> addJsonObject { put("role", turn.role); put("content", turn.text) } }
+            messages.forEach { turn -> addJsonObject {
+                put("role", turn.role)
+                if (turn.images.isEmpty()) put("content", turn.text) else putJsonArray("content") {
+                    addJsonObject { put("type", if (s.protocol == Protocol.RESPONSES) "input_text" else "text"); put("text", turn.text) }
+                    turn.images.forEach { image -> addJsonObject {
+                        val url = "data:${image.mime};base64,${image.base64}"
+                        when (s.protocol) {
+                            Protocol.RESPONSES -> { put("type", "input_image"); put("image_url", url) }
+                            Protocol.CHAT -> { put("type", "image_url"); putJsonObject("image_url") { put("url", url) } }
+                            Protocol.MESSAGES -> {
+                                put("type", "image")
+                                putJsonObject("source") { put("type", "base64"); put("media_type", image.mime); put("data", image.base64) }
+                            }
+                            else -> error("Unsupported image protocol")
+                        }
+                    } }
+                }
+            } }
         }
         val body = buildJsonObject {
             when (s.protocol) {
@@ -202,7 +234,15 @@ class Inference(private val http: OkHttpClient = safeHttp()) {
                     putJsonArray("messages") {
                         ordinary.forEach { turn -> addJsonObject {
                             put("role", turn.role)
-                            putJsonArray("content") { addJsonObject { put("text", turn.text) } }
+                            putJsonArray("content") {
+                                addJsonObject { put("text", turn.text) }
+                                turn.images.forEach { image -> addJsonObject {
+                                    putJsonObject("image") {
+                                        put("format", image.mime.substringAfter('/'))
+                                        putJsonObject("source") { put("bytes", image.base64) }
+                                    }
+                                } }
+                            }
                         } }
                     }
                     if (system.isNotBlank()) putJsonArray("system") { addJsonObject { put("text", system) } }
@@ -215,7 +255,12 @@ class Inference(private val http: OkHttpClient = safeHttp()) {
                     putJsonArray("contents") {
                         ordinary.forEach { turn -> addJsonObject {
                             put("role", if (turn.role == "assistant") "model" else "user")
-                            putJsonArray("parts") { addJsonObject { put("text", turn.text) } }
+                            putJsonArray("parts") {
+                                addJsonObject { put("text", turn.text) }
+                                turn.images.forEach { image -> addJsonObject {
+                                    putJsonObject("inline_data") { put("mime_type", image.mime); put("data", image.base64) }
+                                } }
+                            }
                         } }
                     }
                     if (system.isNotBlank()) putJsonObject("systemInstruction") {

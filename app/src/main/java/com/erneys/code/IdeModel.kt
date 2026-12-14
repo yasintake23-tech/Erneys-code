@@ -13,13 +13,13 @@ import java.io.File
 import okio.source
 import java.time.LocalDate
 
-enum class Page { HOME, PROJECTS, FILES, EDITOR, CHAT, AGENT, GIT, ACTIONS, SETTINGS, USAGE }
+enum class Page { HOME, PROJECTS, FILES, EDITOR, CHAT, AGENT, GIT, ACTIONS, SETTINGS, USAGE, GITHUB }
 data class Tab(val path: String, val original: String, val text: String)
 @Serializable
 data class ConversationArchive(val conversation: Conversation, val messages: List<Message>)
 
 class IdeModel(private val app: Application) : AndroidViewModel(app) {
-    private val db = Room.databaseBuilder(app, IdeDatabase::class.java, "erneys.db").addMigrations(usageMigration).build()
+    private val db = Room.databaseBuilder(app, IdeDatabase::class.java, "erneys.db").addMigrations(usageMigration, workspaceMigration).build()
     val dao = db.dao()
     val prefs = Preferences(app)
     val vault by lazy { Vault(app) }
@@ -28,9 +28,32 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
     val github = GitHub()
     private val inference = Inference()
     val page = MutableStateFlow(Page.HOME)
+    val branch = MutableStateFlow("")
+    val changedFiles = MutableStateFlow<Int?>(null)
+    val gitAccount = MutableStateFlow<GitHubAccount?>(null)
+    val gitVerified = MutableStateFlow(false)
+    val buildSummary = MutableStateFlow<JsonObject?>(null)
+    val composer = MutableStateFlow("")
+    val composerMode = MutableStateFlow(AgentMode.ASK)
+    val pendingAttachments = MutableStateFlow(emptyList<Attachment>())
+    val attachmentStore = AttachmentStore(app)
+    val agentConversation = MutableStateFlow("")
+    val agentUsage = MutableStateFlow(Tokens())
+    val agentStart = MutableStateFlow(0L)
+    val agentState = MutableStateFlow("")
+    val lastRequestFailed = MutableStateFlow(false)
+    private var lastRequest: (() -> Unit)? = null
+    private var composerWrite: Job? = null
+    private var cameraRead: File? = null
+    private fun localized(en: String, tr: String) =
+        if (app.resources.configuration.locales[0]?.language == "tr") tr else en
     val project = MutableStateFlow("")
     val projects = MutableStateFlow(emptyList<String>())
     val files = MutableStateFlow(emptyList<Pair<String, Boolean>>())
+    val expandedFolders = MutableStateFlow(emptyMap<String, List<Pair<String, Boolean>>>())
+    val favoriteFiles = MutableStateFlow(emptyList<String>())
+    val recentFiles = MutableStateFlow(emptyList<String>())
+    val gitMarkers = MutableStateFlow(emptyMap<String, String>())
     val folder = MutableStateFlow("")
     val tabs = MutableStateFlow(emptyList<Tab>())
     val currentTab = MutableStateFlow("")
@@ -56,6 +79,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
     val checkpointList = MutableStateFlow(emptyList<Checkpoint>())
     val session = MutableStateFlow("")
     val textOutput = MutableStateFlow("")
+    val projectMemory = MutableStateFlow("")
+    fun loadProjectMemory() = operation { projectMemory.value = workspace.memory(project.value) }
     val rows = MutableStateFlow(emptyList<JsonObject>())
     val downloaded = MutableStateFlow<File?>(null)
     private var task: Job? = null
@@ -67,13 +92,16 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
     private fun recordSessionCost(profile: ProviderProfile, cost: Double?) {
         if (cost != null) sessionCosts.merge(profile.id, cost, Double::plus)
     }
-    private var rememberedProfile = ""
     private var activeAgentThread = ""
     private var activeAgentTurn = ""
 
     init {
         operation {
             projects.value = workspace.names()
+            composer.value = prefs.get("ai-draft")
+            pendingAttachments.value = attachmentList(prefs.get("ai-draft-attachments")).filter { attachmentStore.file(it).isFile }
+            gitAccount.value = prefs.get("github-account").takeIf { it.isNotBlank() && vault.get("github").isNotBlank() }
+                ?.let { runCatching { json.decodeFromString<GitHubAccount>(it) }.getOrNull() }
             allProfiles.value = profiles.list()
             roleProfiles.value = AgentMode.entries.map { it to prefs.get("role-${it.name}") }.toMap()
             fallbackProfile.value = prefs.get("fallback-profile")
@@ -86,10 +114,18 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
 
     fun notice(message: String) { status.value = message }
     private fun failure(error: Throwable): String = when (error) {
+        is GitHubFailure -> "GitHub HTTP ${error.status} · " + when (error.problem) {
+            GitHubProblem.CREDENTIAL -> localized("GitHub rejected the token. Check whether it was copied completely, expired, or revoked.", "GitHub belirteci reddetti. Tam kopyalandığını, süresini ve iptal durumunu kontrol edin.")
+            GitHubProblem.EXPIRED -> localized("The token has expired.", "Belirtecin süresi dolmuş.")
+            GitHubProblem.PERMISSION -> localized("The token lacks permission for this operation. Check repository access and organization approval.", "Belirtecin bu işlem için izni yok. Depo erişimini ve kuruluş onayını kontrol edin.")
+            GitHubProblem.NOT_FOUND -> localized("Resource unavailable. Confirm the location and the token’s repository access.", "Kaynağa erişilemiyor. Konumu ve belirtecin depo erişimini kontrol edin.")
+            GitHubProblem.RATE_LIMIT -> localized("GitHub’s request limit was reached. Try again later.", "GitHub istek sınırına ulaşıldı. Daha sonra yeniden deneyin.")
+            GitHubProblem.SERVICE -> localized("GitHub could not complete the request.", "GitHub isteği tamamlayamadı.")
+        }
         is ProviderFailure, is RpcFailure, is IllegalArgumentException, is IllegalStateException -> error.message.orEmpty().take(240)
-        is java.net.SocketTimeoutException -> "Request timed out"
-        is java.net.UnknownHostException -> "Could not resolve the service host"
-        is java.io.IOException -> "File or network operation failed"
+        is java.net.SocketTimeoutException -> localized("Request timed out", "İstek zaman aşımına uğradı")
+        is java.net.UnknownHostException -> localized("Could not reach the service host", "Sunucuya erişilemedi")
+        is java.io.IOException -> localized("File or network operation failed", "Dosya veya ağ işlemi başarısız")
         else -> "Operation failed (${error.javaClass.simpleName})"
     }
 
@@ -115,10 +151,24 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         }
         require(workspace.root(name).isDirectory)
         project.value = name
+        favoriteFiles.value = prefs.get("favorites-$name").ifBlank { "[]" }.let { json.decodeFromString(it) }
+        recentFiles.value = prefs.get("recent-files-$name").ifBlank { "[]" }.let { json.decodeFromString(it) }
         prefs.save("active-project", name)
         showFolder("")
+        refreshGit()
         if (navigate) page.value = Page.FILES
     }
+    private fun refreshGit() {
+        val git = runCatching { LocalGit(workspace.root(project.value)) }.getOrNull()
+        branch.value = runCatching { git?.currentBranch() }.getOrNull().orEmpty()
+        val status = if (branch.value.isBlank()) null else runCatching { git?.status() }.getOrNull()
+        changedFiles.value = status?.size
+        gitMarkers.value = status.orEmpty().mapNotNull { line ->
+            val path = line.substringAfter("  ", "")
+            path.takeIf(String::isNotBlank)?.let { it to line.substringBefore("  ").first().toString() }
+        }.toMap()
+    }
+
     fun openProject(name: String) = operation { openProjectInternal(name) }
     fun createProject(name: String) = operation {
         workspace.create(name); projects.value = workspace.names(); openProjectInternal(name)
@@ -142,13 +192,29 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         output.use { workspace.exportZip(project.value, it) }
         notice("Project exported")
     }
-    private fun showFolder(path: String) {
-        val children = workspace.children(project.value, path)
-        folder.value = path
-        files.value = children.map { (if (path.isBlank()) it.name else "$path/${it.name}") to it.isDirectory }
+    private fun children(name: String, path: String) =
+        workspace.children(name, path).map { (if (path.isBlank()) it.name else "$path/${it.name}") to it.isDirectory }
+
+    fun toggleFolder(path: String) = operation {
+        if (path in expandedFolders.value) expandedFolders.update { it - path }
+        else expandedFolders.update { it + (path to children(project.value, path).take(250)) }
     }
+
+    fun toggleFavorite(path: String) = operation {
+        val updated = if (path in favoriteFiles.value) favoriteFiles.value - path else (favoriteFiles.value + path).takeLast(30)
+        favoriteFiles.value = updated
+        prefs.save("favorites-${project.value}", json.encodeToString(updated))
+    }
+
+    private fun showFolder(path: String) {
+        files.value = children(project.value, path)
+        folder.value = path
+        expandedFolders.value = emptyMap()
+    }
+
     fun browse(path: String) = operation { showFolder(path) }
     fun find(query: String, content: Boolean) = operation {
+        expandedFolders.value = emptyMap()
         files.value = workspace.search(project.value, query, content).map { it to false }
     }
     fun createPath(path: String, directory: Boolean) = operation {
@@ -177,6 +243,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             tabs.update { it + Tab(path, original, text) }
         }
         currentTab.value = path
+        recentFiles.value = (listOf(path) + recentFiles.value.filterNot { it == path }).take(16)
+        prefs.save("recent-files-${project.value}", json.encodeToString(recentFiles.value))
         page.value = Page.EDITOR
     }
 
@@ -202,6 +270,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             workspace.write(name, path, tab.original, tab.text)
             tabs.update { tabs -> tabs.map { if (it.path == path) it.copy(original = tab.text) else it } }
             workspace.clearDraft(name, path)
+            refreshGit()
             notice("Saved $path")
         }
     }
@@ -380,18 +449,102 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         active.value = new
     }
 
+    fun changeComposer(value: String) {
+        composer.value = value
+        composerWrite?.cancel()
+        composerWrite = viewModelScope.launch { delay(250); prefs.save("ai-draft", value) }
+    }
+
+    fun retryLast() { lastRequest?.invoke() }
+    fun bookmark(message: Message) = operation { dao.update(message.copy(bookmarked = !message.bookmarked)) }
+
+    private suspend fun addAttachment(entry: Attachment) {
+        check(pendingAttachments.value.size < 4) { "Up to four attachments per message" }
+        pendingAttachments.update { it + entry }
+        saveAttachmentDraft()
+    }
+
+    private suspend fun saveAttachmentDraft() {
+        prefs.save("ai-draft-attachments", json.encodeToString(pendingAttachments.value))
+    }
+
+    fun attach(uri: android.net.Uri) = operation {
+        check(pendingAttachments.value.size < 4) { "Up to four attachments per message" }
+        addAttachment(attachmentStore.fromUri(uri))
+    }
+    fun captureUri(): android.net.Uri {
+        val directory = File(app.cacheDir, "ai-camera").apply { mkdirs() }
+        val file = File(directory, "photo-${id()}.jpg")
+        cameraRead = file
+        return androidx.core.content.FileProvider.getUriForFile(app, "com.erneys.code.downloads", file)
+    }
+    fun finishCamera(success: Boolean, savedUri: android.net.Uri? = null) = operation {
+        val file = cameraRead
+        cameraRead = null
+        if (file != null) {
+            try {
+                if (success) {
+                    check(pendingAttachments.value.size < 4)
+                    addAttachment(attachmentStore.photo("Camera.jpg", file.inputStream().use { bounded(it, 12 * 1024 * 1024) }))
+                }
+            } finally { file.delete() }
+        } else if (success && savedUri != null) addAttachment(attachmentStore.fromUri(savedUri))
+    }
+
+    fun attachText(name: String, text: String) = operation {
+        check(pendingAttachments.value.size < 4)
+        addAttachment(attachmentStore.text(name, text))
+    }
+    fun attachProjectFile(path: String, asFolder: Boolean) = operation {
+        check(pendingAttachments.value.size < 4)
+        val name = project.value.ifBlank { error("Open a workspace first") }
+        val content = if (asFolder) {
+            workspace.children(name, path).take(120).joinToString("\n") { entry -> entry.name + if (entry.isDirectory) "/" else "" }
+        } else workspace.read(name, path)
+        addAttachment(attachmentStore.text(if (asFolder) "${path.ifBlank { name }} · listing" else path, content.take(28_000)))
+    }
+    fun attachDiff() = operation {
+        check(pendingAttachments.value.size < 4)
+        val git = LocalGit(workspace.root(project.value))
+        val diff = git.diff("", false) + "\n" + git.diff("", true)
+        check(diff.isNotBlank()) { "No changes" }
+        addAttachment(attachmentStore.text("workspace.diff", diff.take(28_000)))
+    }
+    fun removeAttachment(entry: Attachment) = operation {
+        pendingAttachments.update { it - entry }
+        saveAttachmentDraft()
+        attachmentStore.file(entry).delete()
+    }
+    fun useBuildLog() {
+        attachText("github-actions.log", textOutput.value.take(28_000))
+        page.value = Page.CHAT
+    }
+    fun useEditorSelection(action: String, selection: String) {
+        if (selection.isBlank()) return
+        attachText("selection-${currentTab.value.substringAfterLast('/')}", selection.take(28_000))
+        changeComposer(action)
+        page.value = Page.CHAT
+    }
+
     private fun runTask(block: suspend () -> Unit) {
         if (task?.isActive == true) return
         task = viewModelScope.launch(Dispatchers.IO) {
             working.value = true
+            lastRequestFailed.value = false
+            lastRequest = null
             try { block() }
             catch (cancelled: CancellationException) { throw cancelled }
-            catch (error: Exception) { notice(failure(error)) }
+            catch (error: Exception) {
+                if (agentState.value == "running") agentState.value = "failed"
+                lastRequestFailed.value = true
+                notice(failure(error))
+            }
             finally { working.value = false; response.value = ""; activeAgentTurn = "" }
         }
     }
     private fun startOfDay() = LocalDate.now().atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
-    fun send(prompt: String, replaceFrom: Long? = null, existingUser: Boolean = false, approved: ProviderProfile? = null) = runTask {
+    fun send(prompt: String, replaceFrom: Long? = null, existingUser: Boolean = false, approved: ProviderProfile? = null,
+             attachments: List<Attachment> = emptyList()): Unit = runTask {
         val profile = approved ?: selected.value ?: error("Select a provider profile")
         val settings = profile.settings
         val secret = profiles.secret(profile)
@@ -401,8 +554,13 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         }
         require(prompt.isNotBlank() && roughTokens(prompt) <= settings.context / 2) { "Message exceeds the configured context budget" }
         val history = dao.tail(thread.id).asReversed().filter { replaceFrom == null || it.sequence < replaceFrom }
-        val context = mutableListOf(Turn("user", prompt))
-        var remaining = settings.context - roughTokens(prompt) - minOf(settings.maxTokens, settings.context / 3)
+        val textContext = attachmentStore.context(attachments, settings.context / 3)
+        val imageContext = attachmentStore.images(attachments)
+        require(imageContext.isEmpty() || settings.canAttachImages()) { localized("Enable image input only for a vision model.", "Görsel girişi yalnızca görsel destekli bir model için etkinleştirin.") }
+        val combined = prompt + textContext
+        lastRequest = { send(prompt, null, true, profile, attachments) }
+        val context = mutableListOf(Turn("user", combined, imageContext))
+        var remaining = settings.context - roughTokens(combined) - imageContext.size * 1200 - minOf(settings.maxTokens, settings.context / 3)
         val preceding = if (existingUser && history.lastOrNull()?.role == "user") history.dropLast(1) else history
         for (message in preceding.asReversed()) {
             remaining -= roughTokens(message.body) + 8
@@ -410,10 +568,14 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             context.add(0, Turn(message.role, message.body))
         }
         while (context.first().role == "assistant") context.removeAt(0)
-        val predictedInput = context.sumOf { roughTokens(it.text) + 8 }
+        val predictedInput = context.sumOf { roughTokens(it.text) + 8 + it.images.size * 1200 }
         enforceBudget(settings, predictedInput, costFor(profile), dao.spend(startOfDay(), profile.id))
         if (replaceFrom != null) dao.truncate(thread.id, replaceFrom)
-        if (!existingUser) dao.append(Message(thread.id, "user", prompt))
+        if (!existingUser) {
+            dao.append(Message(thread.id, "user", prompt, attachments = json.encodeToString(attachments)))
+            pendingAttachments.update { it - attachments.toSet() }
+            saveAttachmentDraft()
+        }
         val accumulator = StringBuilder()
         var counts = Tokens()
         val assistant = Message(thread.id, "assistant", "")
@@ -454,17 +616,37 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun saveGithub(token: String) = operation {
-        require(token.isNotBlank())
-        val account = github.get("user", token).jsonObject.str("login")
-        check(account.isNotBlank()) { "GitHub account could not be identified" }
-        vault.put("github", token)
-        notice("Connected as $account")
+        val normalized = runCatching { normalizeGitHubToken(token) }.getOrElse {
+            error(localized("Paste a GitHub personal access token without extra text.", "GitHub kişisel erişim belirtecini ek metin olmadan yapıştırın."))
+        }
+        val account = github.account(normalized)
+        vault.put("github", normalized)
+        prefs.save("github-account", json.encodeToString(account))
+        gitAccount.value = account
+        gitVerified.value = true
+        notice(localized("Connected as ${account.login}", "${account.login} hesabı bağlandı"))
     }
-    fun disconnectGithub() = operation { vault.remove("github"); notice("GitHub credential removed") }
+    fun testGithub() = operation {
+        gitVerified.value = false
+        val token = vault.get("github")
+        check(token.isNotBlank()) { localized("Connect a GitHub token first", "Önce GitHub belirtecini bağlayın") }
+        val account = github.account(token)
+        prefs.save("github-account", json.encodeToString(account))
+        gitAccount.value = account
+        gitVerified.value = true
+    }
+    fun disconnectGithub() = operation {
+        vault.remove("github")
+        prefs.save("github-account", "")
+        gitAccount.value = null
+        gitVerified.value = false
+        notice(localized("GitHub credential removed", "GitHub belirteci kaldırıldı"))
+    }
     fun ghList(path: String, field: String? = null, page: Int = 1, query: Map<String, String> = emptyMap()) = operation {
         val result = github.get(path, vault.get("github"), page, query)
         rows.value = (if (field == null) result as? JsonArray ?: JsonArray(emptyList()) else result.jsonObject.arr(field))
             .mapNotNull { it as? JsonObject }
+        if (field == "workflow_runs") buildSummary.value = rows.value.firstOrNull()
     }
     fun ghWrite(path: String, payload: JsonObject) = operation {
         val result = github.post(path, vault.get("github"), payload)
@@ -494,12 +676,30 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             "push" -> git.push(vault.get("github"), currentCoroutineContext())
             else -> error("Unsupported Git operation")
         }
+        refreshGit()
     }
 
-    fun agent(prompt: String, mode: AgentMode, resume: String? = null, approved: ProviderProfile? = null) = runTask {
+    fun agent(prompt: String, mode: AgentMode, resume: String? = null, approved: ProviderProfile? = null,
+              attachments: List<Attachment> = emptyList()): Unit = runTask {
         val profile = approved ?: profileFor(mode) ?: error("Select a Responses, Chat Completions or Messages provider")
         val settings = profile.settings
         val name = project.value.ifBlank { error("Open a workspace first") }
+        require(attachments.none(Attachment::image)) { localized("Use Ask to send photos.", "Fotoğraf göndermek için Sor modunu kullanın.") }
+        val promptContext = prompt + attachmentStore.context(attachments, settings.context / 4)
+        require(roughTokens(promptContext) <= settings.context / 3)
+        val conversation = active.value ?: Conversation(title = prompt.take(70), project = name).also {
+            dao.save(it)
+            active.value = it
+        }
+        val earlier = dao.tail(conversation.id).asReversed().takeLast(6).joinToString("\n") { "${it.role}: ${it.body.take(350)}" }.take(settings.context / 5)
+        agentConversation.value = conversation.id
+        agentStart.value = System.currentTimeMillis()
+        agentState.value = "running"
+        agentUsage.value = Tokens()
+        lastRequest = { agent(prompt, mode, null, profile, attachments) }
+        dao.append(Message(conversation.id, "user", prompt, attachments = json.encodeToString(attachments), execution = mode.name))
+        pendingAttachments.update { it - attachments.toSet() }
+        saveAttachmentDraft()
         require(prompt.isNotBlank() && roughTokens(prompt) <= settings.context / 3)
         check(changes.value.isEmpty()) { "Review outstanding changes before starting another turn" }
         val secret = profiles.secret(profile)
@@ -533,7 +733,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                     "item/completed" -> {
                         val item = data.child("item")
                         if (item.str("type") == "dynamicToolCall") toolHistory.update {
-                            it + "${item.str("tool")} · ${item.str("status")}"
+                            val file = item.child("arguments").str("path").take(100)
+                            it + listOf(item.str("tool"), file, item.str("status")).filter(String::isNotBlank).joinToString(" · ")
                         }
                     }
                     "thread/tokenUsage/updated" -> {
@@ -542,9 +743,11 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                         counts = Tokens((counts.input ?: 0) + token("inputTokens"),
                             (counts.output ?: 0) + token("outputTokens"), (counts.cached ?: 0) + token("cachedInputTokens"),
                             (counts.reasoning ?: 0) + token("reasoningOutputTokens"))
+                        agentUsage.value = counts
                     }
                     "turn/completed" -> {
                         val turn = data.child("turn")
+                        if (turn.str("status") == "interrupted") agentState.value = "cancelled"
                         if (turn.str("status") == "failed") finished.completeExceptionally(ProviderFailure(
                             redact(turn.child("error").str("message"), listOf(secret.key, vault.get("github")) + secret.headers.values)
                                 .ifBlank { "Codex turn failed" }.take(220)
@@ -556,14 +759,15 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         try {
             withTimeout(settings.timeout.toLong() * 1000 * 3) {
                 native.rpc.initialize()
-                val existing = resume ?: session.value.takeIf { rememberedProfile == "${profile.id}-${profile.destination()}" && it.isNotBlank() }
+                val sessionKey = "session-${profile.id}-${profile.destination()}-$name-${conversation.id}"
+                val existing = resume ?: prefs.get(sessionKey).ifBlank { null }
                 val thread = native.thread(existing, settings, toolHost.schema())
                 val threadId = thread.str("id")
                 check(threadId.isNotBlank()) { "Codex did not return a session ID" }
                 session.value = threadId
-                rememberedProfile = "${profile.id}-${profile.destination()}"
                 activeAgentThread = threadId
                 prefs.save("session-${profile.id}-${profile.destination()}-$name", threadId)
+                prefs.save(sessionKey, threadId)
                 fun scopedPrompt(): String {
                     val allowed = when (mode) {
                         AgentMode.ASK -> "Answer using the read-only project tools as needed."
@@ -572,7 +776,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                         AgentMode.REVIEW -> "Review the current Git changes. Report findings with file references. Do not propose changes."
                     }
                     val memory = redact(workspace.memory(name).take(2000), listOf(secret.key, vault.get("github")) + secret.headers.values)
-                    return "$allowed\nProject notes:\n$memory\n\nUser request:\n$prompt"
+                    return "$allowed\nProject notes:\n$memory\nEarlier conversation excerpt:\n$earlier\n\nUser request:\n$promptContext"
                 }
                 val turn = native.rpc.call("turn/start", buildJsonObject {
                     put("threadId", threadId)
@@ -580,11 +784,18 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 })
                 activeAgentTurn = turn.child("turn").str("id")
                 finished.await()
+                if (agentState.value == "running") agentState.value = "completed"
             }
+        } catch (cancelled: CancellationException) {
+            agentState.value = "cancelled"; throw cancelled
+        } catch (failure: Exception) {
+            agentState.value = "failed"; throw failure
         } finally {
             collector.cancel()
             changes.value = synchronized(toolHost) { toolHost.proposals.values.toList() }
             withContext(NonCancellable) {
+                if (agentText.value.isNotBlank()) dao.append(Message(conversation.id, "assistant", agentText.value,
+                    execution = mode.name))
                 val input = counts.input ?: 0
                 val output = counts.output ?: 0
                 if (input + output > 0) {
