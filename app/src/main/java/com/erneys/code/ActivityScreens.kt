@@ -49,6 +49,7 @@ import java.util.Locale
     val branch by vm.branch.collectAsStateWithLifecycle()
     val changed by vm.changedFiles.collectAsStateWithLifecycle()
     val content by vm.textOutput.collectAsStateWithLifecycle()
+    val adoption by vm.adoptionPreview.collectAsStateWithLifecycle()
     var value by rememberSaveable { mutableStateOf("") }
     var author by rememberSaveable { mutableStateOf("") }
     var email by rememberSaveable { mutableStateOf("") }
@@ -67,6 +68,7 @@ import java.util.Locale
                     OutlinedButton({ vm.git(action, value) }, enabled = value.isNotBlank()) { Text(action.replaceFirstChar(Char::uppercase)) }
                 }
             }
+            OutlinedButton(onClick = { vm.reviewExistingChange(value.trim()) }, enabled = value.isNotBlank()) { Text(t("Review existing file for agent", "Mevcut dosyayı ajana devret")) }
             Input(author, { author = it }, t("Commit author name", "Commit yazarının adı"))
             Input(email, { email = it }, t("Commit author email", "Commit yazarının e-postası"))
             Controls {
@@ -102,6 +104,14 @@ import java.util.Locale
         } }
     }
     if (confirm.isNotBlank()) Confirm("Run $confirm for $project?", { confirm = "" }) { vm.git(confirm, value, author, email) }
+    adoption?.let { preview -> AlertDialog(onDismissRequest = vm::dismissAdoption,
+        title = { Text(t("Approve exact existing change", "Mevcut değişikliği onayla")) },
+        text = { Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+            Text("${preview.project} / ${preview.branch} / ${preview.change.path}", color = mint)
+            Text(t("Review the full diff. The agent may edit and commit this exact file snapshot only.", "Farkın tamamını incele. Ajan yalnızca bu dosyanın onaylanan sürümünü devralıp düzenleyebilir ve commit edebilir."), color = muted)
+            SelectionContainer { Text(preview.diff, fontFamily = mono, style = MaterialTheme.typography.bodySmall) }
+        } }, confirmButton = { Button(onClick = { vm.approveAdoption(preview) }) { Text(t("Approve file", "Dosyayı onayla")) } },
+        dismissButton = { TextButton(vm::dismissAdoption) { Text(t("Cancel", "İptal")) } }) }
 }
 
 @Composable internal fun Actions(vm: IdeModel) {

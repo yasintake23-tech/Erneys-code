@@ -34,6 +34,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
     var allowCommit by rememberSaveable(saved) { mutableStateOf(saved.allowCommit) }
     var allowPush by rememberSaveable(saved) { mutableStateOf(saved.allowPush) }
     var allowCi by rememberSaveable(saved) { mutableStateOf(saved.allowCi) }
+    var allowDefaultPush by rememberSaveable(saved) { mutableStateOf(saved.allowDefaultPush) }
+    var advanced by rememberSaveable { mutableStateOf(false) }
     var requests by rememberSaveable(saved) { mutableStateOf(saved.inferenceRequests.toString()) }
     var minutes by rememberSaveable(saved) { mutableStateOf(saved.minutes.toString()) }
     var pushes by rememberSaveable(saved) { mutableStateOf(saved.pushes.toString()) }
@@ -64,19 +66,30 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(allowPush, { allowPush = it }, enabled = allowCommit)
-                    Text(t("Push to this non-default, unprotected branch", "Bu korumasız ve varsayılan olmayan dala push et"))
+                    Text(t("Push to this unprotected branch", "Bu korumasız dala push et"))
                 }
+                if (allowCommit && allowPush) Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(allowDefaultPush, { allowDefaultPush = it })
+                    Text(t("Also authorize the default branch (no force push)", "Varsayılan dala da izin ver (force push yok)"))
+                }
+                if (saved.approvedChange != null) Text(t("Approved existing file: ", "Onaylı mevcut dosya: ") + saved.approvedChange.path, color = mint)
+                TextButton(onClick = { vm.page.value = Page.GIT; close() }) { Text(t("Review and adopt existing edits", "Mevcut değişiklikleri incele ve devret")) }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(allowCi, { allowCi = it }, enabled = slug.isNotBlank())
-                Text(t("Allow reading this repository’s GitHub Actions logs", "Bu deponun GitHub Actions günlüklerini okumaya izin ver"))
+                Text(t("Allow GitHub repository, issues, pull requests and Actions inspection", "GitHub depo, issue, PR ve Actions incelemesine izin ver"))
             }
+            TextButton(onClick = { advanced = !advanced }) { Text(t("Task budgets / advanced", "Görev bütçeleri / gelişmiş")) }
+            if (advanced) {
             if (mode == DevelopmentPolicy.AUTONOMOUS && allowPush) Input(pushes, { pushes = it }, t("Push budget per task", "Görev başına push bütçesi"))
             Input(requests, { requests = it }, t("Maximum inference requests", "En fazla model isteği"))
             Input(minutes, { minutes = it }, t("Task time budget (minutes)", "Görev süre bütçesi (dakika)"))
+            }
             Button(onClick = {
                 vm.saveWorkspacePolicy(WorkspacePolicy(mode, slug, branch, allowDelete, mode == DevelopmentPolicy.AUTONOMOUS && allowCommit,
-                    mode == DevelopmentPolicy.AUTONOMOUS && allowCommit && allowPush, requests.toInt(), minutes.toInt(), pushes.toInt(), allowCi))
+                    mode == DevelopmentPolicy.AUTONOMOUS && allowCommit && allowPush, requests.toInt(), minutes.toInt(), pushes.toInt(), allowCi,
+                    allowDefaultPush = mode == DevelopmentPolicy.AUTONOMOUS && allowCommit && allowPush && allowDefaultPush,
+                    approvedChange = saved.approvedChange))
                 close()
             }, enabled = (requests.toIntOrNull() ?: 0) in 1..256 && (minutes.toIntOrNull() ?: 0) in 1..30 && (pushes.toIntOrNull() ?: 0) in 1..5) {
                 Text(t("Save policy for this scope", "Bu kapsam için politikayı kaydet"))

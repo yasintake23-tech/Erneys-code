@@ -36,6 +36,12 @@ private val tools = listOf(
     ToolSpec("git_stage", "Stage only an unchanged task-owned file", listOf("path")),
     ToolSpec("git_commit", "Commit only task-owned staged files", listOf("message")),
     ToolSpec("git_push", "Push a verified task commit to the authorized unprotected branch"),
+    ToolSpec("terminal", "Read-only workspace commands: pwd, ls, cat, find, git status, git diff, git log. Use command and optional path; no shell syntax.", listOf("command"), listOf("path", "cursor")),
+    ToolSpec("github_repository", "Read metadata for the connected GitHub repository"),
+    ToolSpec("github_branches", "List branches in the connected repository", optional = listOf("cursor")),
+    ToolSpec("github_commits", "List recent remote commits for the scoped branch", optional = listOf("cursor")),
+    ToolSpec("github_issues", "List open issues in the connected repository", optional = listOf("cursor")),
+    ToolSpec("github_pull_requests", "List open pull requests in the connected repository", optional = listOf("cursor")),
     ToolSpec("github_workflows", "Read workflow definitions for the associated repository", optional = listOf("cursor")),
     ToolSpec("github_workflow_runs", "Read recent workflow runs, optionally filtered by commit SHA", optional = listOf("cursor", "commit", "wait_seconds")),
     ToolSpec("github_workflow_jobs", "Read jobs for an Actions run in this repository", listOf("run"), listOf("cursor")),
@@ -73,6 +79,19 @@ class WorkspaceTools(
     private val repetition = ArrayDeque<String>()
     private val deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(policy.minutes.toLong())
     private val taskId = id()
+
+    init {
+        val approved = policy.approvedChange
+        if (approved != null && policy.mode == DevelopmentPolicy.AUTONOMOUS && policy.allowCommit && approved.head == baseline &&
+            approved.path in originalDirty && allowedPath(approved.path, true) && !hasOpenEdits(approved.path)) {
+            val current = runCatching { workspace.read(project, approved.path, editableBytes) }.getOrNull()
+            if (current != null && protect(current) == current && changeFingerprint(current) == approved.fingerprint &&
+                runCatching { git.stagedPaths().isEmpty() }.getOrDefault(false)) {
+                touched[approved.path] = current
+                originalDirty = originalDirty - approved.path
+            }
+        }
+    }
 
     fun schema() = buildJsonArray {
         tools.filter { tool ->
@@ -212,6 +231,18 @@ class WorkspaceTools(
                 if (policy.mode != DevelopmentPolicy.MANUAL) check(policy.allowDelete) { "Moving a file requires deletion permission" }
                 apply(listOf(Change(from, read(from), null), Change(destination, null, read(from))))
             }
+            "terminal" -> {
+                val cmd = argument("command").trim()
+                val target = args.str("path")
+                when (cmd) {
+                    "pwd" -> project + "/"
+                    "ls", "cat", "find" -> execute(when (cmd) { "ls" -> "list_files"; "cat" -> "read_file"; else -> "search_files" },
+                        buildJsonObject { put(if (cmd == "find") "query" else "path", target); put("cursor", args.str("cursor")) }, context)
+                    "git status", "git diff", "git log" -> execute(cmd.replace(' ', '_'),
+                        buildJsonObject { put("path", target); put("cursor", args.str("cursor")) }, context)
+                    else -> error("Unsupported terminal command. Use scoped workspace tools; arbitrary shell is not available.")
+                }
+            }
             "git_status" -> resultPage(git.status().asSequence(), cursor())
             "git_diff" -> {
                 val diff = git.diff(path(), false)
@@ -260,8 +291,8 @@ class WorkspaceTools(
                 if (controlledRemote == null) {
                     val repo = github.get("repos/${policy.repository}", token).jsonObject
                     val branch = github.branchInfo(policy.repository, policy.branch, token)
-                    check(repo.str("default_branch") != policy.branch && branch["protected"]?.jsonPrimitive?.booleanOrNull == false) {
-                        "Default or protected branches require an explicit manual Git workflow"
+                    check((repo.str("default_branch") != policy.branch || policy.allowDefaultPush) && branch["protected"]?.jsonPrimitive?.booleanOrNull == false) {
+                        "Protected branches or unapproved default branches require manual Git review"
                     }
                 }
                 val remote = git.remoteHead(token, policy.branch, context)
@@ -273,7 +304,37 @@ class WorkspaceTools(
                     pushCount++
                     lastPushed = lastCommit
                 }
-                buildJsonObject { put("commit", lastCommit); put("branch", policy.branch); put("url", "https://github.com/${policy.repository}/commit/$lastCommit") }.toString()
+                check(git.remoteHead(token, policy.branch, context) == lastCommit) { "Remote verification did not confirm the task commit" }
+                buildJsonObject { put("commit", lastCommit); put("branch", policy.branch); put("verified", true); put("url", "https://github.com/${policy.repository}/commit/$lastCommit") }.toString()
+            }
+            "github_repository", "github_branches", "github_commits", "github_issues", "github_pull_requests" -> {
+                check(policy.allowCi) { "GitHub inspection is outside the saved policy" }
+                val repo = connectedRepository()
+                val endpoint = when (name) {
+                    "github_repository" -> ""
+                    "github_branches" -> "/branches"
+                    "github_commits" -> "/commits"
+                    "github_issues" -> "/issues"
+                    else -> "/pulls"
+                }
+                val index = cursor().coerceAtLeast(1)
+                val query = when (name) {
+                    "github_commits" -> mapOf("sha" to (policy.branch.ifBlank { git.currentBranch() }))
+                    "github_issues", "github_pull_requests" -> mapOf("state" to "open")
+                    else -> emptyMap()
+                }
+                val value = github.get("repos/$repo$endpoint", token, if (endpoint.isEmpty()) null else index, query)
+                val keys = listOf("id", "name", "full_name", "default_branch", "description", "private", "archived",
+                    "number", "title", "state", "sha", "html_url", "protected", "updated_at", "draft")
+                fun summary(item: JsonObject) = buildJsonObject {
+                    keys.forEach { key -> item[key]?.let { put(key, it) } }
+                    if (name == "github_commits") put("message", item.child("commit").str("message").take(500))
+                    if (name == "github_branches") put("sha", item.child("commit").str("sha"))
+                }
+                if (value is JsonArray) buildJsonObject {
+                    putJsonArray("items") { value.forEach { add(summary(it.jsonObject)) } }
+                    if (value.size == 30) put("next_cursor", index + 1)
+                }.toString() else summary(value.jsonObject).toString()
             }
             "github_workflows", "github_workflow_runs", "github_workflow_jobs", "github_artifacts" -> {
                 check(policy.allowCi) { "CI context is outside the saved policy" }
@@ -341,7 +402,7 @@ class WorkspaceTools(
     }
 
     private fun validateTouched(path: String) {
-        check(path in touched && path !in originalDirty && !hasOpenEdits(path)) { "File is not owned by this task: $path" }
+        check(path in touched && path !in originalDirty && !hasOpenEdits(path)) { "File is not owned by this task: $path. Ask the user to review and adopt it in Source Control; do not make a fake edit." }
         val value = workspace.resolve(project, path).takeIf(File::isFile)?.let { workspace.read(project, path, editableBytes) }
         check(value == touched[path]) { "File changed outside the task: $path" }
     }
@@ -364,7 +425,7 @@ class WorkspaceTools(
             return "Proposed ${changes.joinToString { it.path }}; later reads see the proposal. Disk is unchanged."
         }
         assertScope()
-        check(changes.none { it.path in originalDirty }) { "A file contains user changes that predate this task" }
+        check(changes.none { it.path in originalDirty }) { "Existing changes require user adoption in Source Control. A comment or whitespace edit cannot acquire ownership." }
         check(changes.all { it.path !in touched || touched[it.path] == it.before }) { "A file changed outside this task" }
         check(workspace.recoveryBytes(project) <= 64L * 1024 * 1024) { "Checkpoint storage budget reached; review or clear older records" }
         val checkpoint = workspace.apply(project, changes, editableBytes)
@@ -379,7 +440,7 @@ class WorkspaceTools(
     }
 }
 
-private fun allowedPath(path: String, write: Boolean): Boolean = path.split('/').none { segment ->
+internal fun allowedPath(path: String, write: Boolean): Boolean = path.split('/').none { segment ->
     val name = segment.lowercase()
     if (name.any(Char::isISOControl)) return@none true
     name.startsWith(".env") || name in setOf(".ssh", ".aws", ".git", ".netrc", ".npmrc", "credentials", "secrets",

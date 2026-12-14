@@ -182,7 +182,7 @@ internal fun ProviderSettings.requestLimits(): ProviderSettings {
     // Keep room for instructions and output; the user can opt out for a higher quota.
     return effective.copy(context = minOf(effective.context, 8000),
         maxTokens = minOf(effective.maxTokens, 1536),
-        reasoning = effective.reasoning.ifBlank { "low" })
+        reasoning = effective.reasoning)
 }
 
 internal fun isRateLimited(error: Throwable): Boolean =

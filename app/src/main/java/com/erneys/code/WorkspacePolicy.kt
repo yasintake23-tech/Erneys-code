@@ -19,7 +19,9 @@ data class WorkspacePolicy(
     val minutes: Int = 6,
     val pushes: Int = 2,
     val allowCi: Boolean = false,
-    val account: String = ""
+    val account: String = "",
+    val allowDefaultPush: Boolean = false,
+    val approvedChange: ApprovedChange? = null
 ) {
     fun validate() {
         require(inferenceRequests in 1..256 && minutes in 1..30 && pushes in 1..5)
@@ -27,8 +29,16 @@ data class WorkspacePolicy(
             "Select an explicit repository and branch for autonomous development"
         }
         require(!allowPush || mode == DevelopmentPolicy.AUTONOMOUS && allowCommit)
+        require(!allowDefaultPush || allowPush)
     }
 }
+
+@Serializable
+data class ApprovedChange(val path: String, val head: String, val fingerprint: String)
+data class AdoptionPreview(val project: String, val branch: String, val change: ApprovedChange, val diff: String)
+
+internal fun changeFingerprint(text: String): String = java.security.MessageDigest.getInstance("SHA-256")
+    .digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
 
 @Serializable
 data class SharingGrant(val destination: String, val data: SharingData, val project: String?, val conversation: String?) {

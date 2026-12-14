@@ -558,6 +558,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
 @Composable private fun AgentTimeline(vm: IdeModel, onChanges: () -> Unit) {
     val state by vm.agentState.collectAsStateWithLifecycle()
     val steps by vm.toolHistory.collectAsStateWithLifecycle()
+    val receipts by vm.verifiedGit.collectAsStateWithLifecycle()
     val reasoning by vm.reasoning.collectAsStateWithLifecycle()
     val proposals by vm.changes.collectAsStateWithLifecycle()
     val usage by vm.agentUsage.collectAsStateWithLifecycle()
@@ -574,7 +575,8 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
     if (state.isNotBlank()) Block {
         val title = when (state) {
             "running" -> t("Codex task running", "Codex görevi sürüyor")
-            "completed" -> t("Codex task completed", "Codex görevi tamamlandı")
+            "completed" -> t("Codex response completed", "Codex yanıtı tamamlandı")
+            "unverified" -> t("Push not verified", "Push doğrulanmadı")
             "cancelled" -> t("Codex task cancelled", "Codex görevi iptal edildi")
             else -> t("Codex task failed", "Codex görevi başarısız")
         }
@@ -587,6 +589,8 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
             TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) t("Hide timeline", "Zaman çizelgesini gizle") else t("Show timeline", "Zaman çizelgesini göster")) }
             if (state != "running") TextButton(onClick = onChanges) { Text(t("Changes", "Değişiklikler")) }
         }
+        receipts.forEach { Text(it, color = mint, fontFamily = mono, style = MaterialTheme.typography.labelSmall) }
+        if (steps.any { " · failed:" in it } && !expanded) Text(t("Some tools failed. Open timeline for details.", "Bazı araçlar başarısız. Nedenleri zaman çizelgesinden gör."), color = muted)
         AnimatedVisibility(expanded) { Column {
             steps.forEach { Text(it, fontFamily = mono, style = MaterialTheme.typography.labelSmall) }
             if (reasoning.isNotBlank()) {

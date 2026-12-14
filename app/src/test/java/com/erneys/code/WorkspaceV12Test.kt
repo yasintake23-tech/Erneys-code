@@ -84,6 +84,15 @@ class WorkspaceV12Test {
         org.eclipse.jgit.api.Git.open(remote).use { assertEquals(commit, it.repository.resolve("refs/heads/work").name()) }
         assertEquals("do not touch", workspace.read("other", "a.txt"))
         assertEquals("unrelated edits\n", workspace.read("fixture", "user.txt"))
+        val approved = ApprovedChange("user.txt", LocalGit(work).head(), changeFingerprint("unrelated edits\n"))
+        val recovery = WorkspaceTools(workspace, "fixture", emptyList(),
+            WorkspacePolicy(DevelopmentPolicy.AUTONOMOUS, "fixture/local", "work", allowCommit = true,
+                allowPush = true, approvedChange = approved), identity = GitHubAccount("fixture", ""), controlledRemote = remote)
+        recovery.mode = AgentMode.AGENT
+        assertTrue(success(call(recovery, "terminal", "command" to "cat", "path" to "user.txt")).contains("unrelated edits"))
+        success(call(recovery, "git_stage", "path" to "user.txt"))
+        val resumed = json.parseToJsonElement(success(call(recovery, "git_commit", "message" to "Adopt reviewed change"))).jsonObject.str("commit")
+        assertEquals(resumed, json.parseToJsonElement(success(call(recovery, "git_push"))).jsonObject.str("commit"))
         assertTrue(host.steps > 12)
         val checkpoint = workspace.checkpoints("fixture").first { it.changes.single().path == "drop.txt" }
         workspace.restore("fixture", checkpoint)
