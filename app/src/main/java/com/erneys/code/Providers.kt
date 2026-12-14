@@ -90,9 +90,9 @@ data class ProviderSettings(
         return url
     }
 
-    fun validate() {
+    fun validate(requireModel: Boolean = true) {
         base()
-        require(model.isNotBlank() && model.length <= 512 && model.none(Char::isISOControl)) { "Enter a documented model ID" }
+        require((!requireModel || model.isNotBlank()) && model.length <= 512 && model.none(Char::isISOControl)) { "Enter a documented model ID" }
         require(maxTokens in 1..65536 && timeout in 5..600 && context in 512..200000)
         require(temperature == null || temperature.isFinite() && temperature in 0.0..2.0 &&
             (protocol !in listOf(Protocol.MESSAGES, Protocol.CONVERSE) || temperature <= 1.0))
@@ -140,6 +140,8 @@ private fun JsonElement?.objectOrEmpty() = this as? JsonObject ?: JsonObject(emp
 internal val media = "application/json".toMediaType()
 internal fun safeHttp() = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
     .retryOnConnectionFailure(false).build()
+
+data class DiscoveredModel(val id: String, val contextWindow: Int?)
 
 class Inference(private val http: OkHttpClient = safeHttp()) {
     private fun auth(s: ProviderSettings, key: String, headers: Map<String, String>): Request.Builder {
@@ -229,7 +231,7 @@ class Inference(private val http: OkHttpClient = safeHttp()) {
         return auth(s, key, headers).url(endpoint.build()).post(body.toString().toRequestBody(media)).build()
     }
 
-    fun discover(s: ProviderSettings, key: String, headers: Map<String, String> = emptyMap()): List<String> {
+    fun discover(s: ProviderSettings, key: String, headers: Map<String, String> = emptyMap()): List<DiscoveredModel> {
         require(s.protocol != Protocol.CONVERSE) { "Converse bearer keys do not list control-plane models. Enter a model ID." }
         val endpoint = s.base().newBuilder().addPathSegment("models").build()
         val request = auth(s, key, headers).url(endpoint).build()
@@ -238,7 +240,10 @@ class Inference(private val http: OkHttpClient = safeHttp()) {
             val body = json.parseToJsonElement(response.body!!.string()).jsonObject
             (body.arr("data") + body.arr("models")).mapNotNull {
                 val model = it.objectOrEmpty()
-                model.str("id").ifBlank { model.str("name").removePrefix("models/") }.ifBlank { null }
+                val name = model.str("id").ifBlank { model.str("name").removePrefix("models/") }
+                val context = listOf("context_length", "context_window", "inputTokenLimit", "max_context_length")
+                    .firstNotNullOfOrNull { key -> model.num(key)?.takeIf { it in 1..Int.MAX_VALUE }?.toInt() }
+                name.takeIf(String::isNotBlank)?.let { DiscoveredModel(it, context) }
             }
         }
     }

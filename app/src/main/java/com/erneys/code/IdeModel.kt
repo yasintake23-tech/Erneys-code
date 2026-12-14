@@ -41,6 +41,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val usage = dao.allUsage().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val allProfiles = MutableStateFlow(emptyList<ProviderProfile>())
+    val discoveredModels = MutableStateFlow(emptyList<DiscoveredModel>())
     val selected = MutableStateFlow<ProviderProfile?>(null)
     val roleProfiles = MutableStateFlow(emptyMap<AgentMode, String>())
     val fallbackProfile = MutableStateFlow("")
@@ -328,8 +329,9 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
     }
     fun models(profile: ProviderProfile) = operation {
         val secret = profiles.secret(profile)
-        textOutput.value = inference.discover(profile.settings, secret.key, secret.headers).take(500).joinToString("\n")
-        if (textOutput.value.isBlank()) notice("No models were returned")
+        discoveredModels.value = emptyList()
+        discoveredModels.value = inference.discover(profile.settings, secret.key, secret.headers).take(500)
+        if (discoveredModels.value.isEmpty()) notice("No models were returned")
     }
 
     fun conversation(title: String = "New conversation") = operation {

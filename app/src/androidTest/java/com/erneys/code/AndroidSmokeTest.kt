@@ -58,7 +58,8 @@ class AndroidSmokeTest {
         }
         runtime.use {
             val init = it.rpc.initialize()
-            assertTrue(init.str("userAgent").contains("codex", ignoreCase = true))
+            assertEquals("android", init.str("platformOs"))
+            assertTrue(init.str("userAgent").contains("/0.115.0"))
             assertTrue(it.thread(null, settings, kotlinx.serialization.json.buildJsonArray {}).str("id").isNotBlank())
         }
     }

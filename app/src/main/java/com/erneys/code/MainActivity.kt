@@ -222,6 +222,7 @@ private fun Ide(vm: IdeModel) {
     var name by rememberSaveable { mutableStateOf("") }
     var repo by rememberSaveable { mutableStateOf("") }
     var view by rememberSaveable { mutableStateOf(false) }
+    var searchMode by rememberSaveable { mutableStateOf(false) }
     var page by rememberSaveable { mutableIntStateOf(1) }
     val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let { uri -> vm.importProject(name, uri) } }
     val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { it?.let(vm::exportProject) }
@@ -245,11 +246,20 @@ private fun Ide(vm: IdeModel) {
             Input(repo, { repo = it }, "GitHub owner/repository")
             Controls {
                 Button({ vm.clone(name.ifBlank { repo.substringAfterLast('/').removeSuffix(".git") }, repo) }, enabled = repo.isNotBlank()) { Text("Clone shallow") }
-                OutlinedButton({ view = true; vm.ghList("user/repos", page = page) }) { Text("My repositories") }
+                OutlinedButton({ view = true; searchMode = false; page = 1; vm.ghList("user/repos", page = page) }) { Text("My repositories") }
+                OutlinedButton({
+                    view = true; searchMode = true; page = 1
+                    vm.ghList("search/repositories", "items", query = mapOf("q" to repo))
+                }, enabled = repo.isNotBlank()) { Text("Search GitHub") }
             }
             if (view) Controls {
-                TextButton({ if (page > 1) vm.ghList("user/repos", page = --page) }) { Text("Previous") }
-                TextButton({ vm.ghList("user/repos", page = ++page) }) { Text("Next") }
+                fun load(number: Int) {
+                    page = number
+                    if (searchMode) vm.ghList("search/repositories", "items", page, mapOf("q" to repo))
+                    else vm.ghList("user/repos", page = page)
+                }
+                TextButton({ if (page > 1) load(page - 1) }) { Text("Previous") }
+                TextButton({ load(page + 1) }) { Text("Next") }
                 Text("Page $page", color = muted)
             }
         }
@@ -623,11 +633,11 @@ private fun Ide(vm: IdeModel) {
     val selected by vm.selected.collectAsStateWithLifecycle()
     val roleProfiles by vm.roleProfiles.collectAsStateWithLifecycle()
     val fallback by vm.fallbackProfile.collectAsStateWithLifecycle()
-    val output by vm.textOutput.collectAsStateWithLifecycle()
+    val models by vm.discoveredModels.collectAsStateWithLifecycle()
     var edited by remember { mutableStateOf<ProviderProfile?>(null) }
     var deleting by remember { mutableStateOf<ProviderProfile?>(null) }
     var token by remember { mutableStateOf("") }
-    var showModels by remember { mutableStateOf(false) }
+    var showModels by remember { mutableStateOf<ProviderProfile?>(null) }
     var verifyModel by remember { mutableStateOf<ProviderProfile?>(null) }
     var notices by remember { mutableStateOf(false) }
     val context = LocalContext.current
@@ -653,14 +663,13 @@ private fun Ide(vm: IdeModel) {
                         if (CodexRuntime.compatible(profile.settings)) {
                             TextButton({ verifyModel = profile }) { Text("Verify tool calling") }
                         }
-                        TextButton({ showModels = true; vm.models(profile) }) { Text("Discover models") }
+                        TextButton({ showModels = profile; vm.models(profile) }) { Text("Discover models") }
                         TextButton({ deleting = profile }) { Text("Delete") }
                     }
                 }
                 HorizontalDivider(color = border)
             }
             Button({ edited = ProviderProfile() }) { Text("Add provider profile") }
-            if (showModels && output.isNotBlank()) SelectionContainer { Text(output, fontFamily = FontFamily.Monospace) }
         }
         if (profiles.isNotEmpty()) Block {
             Text("Task models and fallback", style = MaterialTheme.typography.titleLarge)
@@ -704,6 +713,23 @@ private fun Ide(vm: IdeModel) {
             }
             SelectionContainer { Text(text, Modifier.verticalScroll(rememberScrollState()), style = MaterialTheme.typography.bodySmall) }
         }, confirmButton = { TextButton({ notices = false }) { Text("Close") } })
+    showModels?.let { profile ->
+        AlertDialog(onDismissRequest = { showModels = null }, title = { Text("Discovered models") },
+            text = {
+                if (models.isEmpty()) Text("Model listings depend on the selected endpoint and key.")
+                else LazyColumn(Modifier.heightIn(max = 340.dp)) {
+                    items(models.distinctBy { it.id }, key = { it.id }) { model ->
+                        ListItem(headlineContent = { Text(model.id, fontFamily = FontFamily.Monospace) },
+                            supportingContent = { Text(model.contextWindow?.let { "$it context tokens" } ?: "Context length unreported") },
+                            modifier = Modifier.clickable {
+                                edited = profile.copy(settings = profile.settings.copy(model = model.id,
+                                    context = model.contextWindow?.coerceIn(512, 200000) ?: profile.settings.context))
+                                showModels = null
+                            })
+                    }
+                }
+            }, confirmButton = { TextButton({ showModels = null }) { Text("Close") } })
+    }
     verifyModel?.let { model ->
         Confirm("Run a real, billed tool-calling check on ${model.name} without providing workspace files?",
             { verifyModel = null }) { vm.verifyAgentProfile(model) }
@@ -817,7 +843,7 @@ private fun Ide(vm: IdeModel) {
                     temperature = optional(temp), inputPrice = optional(inputPrice), outputPrice = optional(outputPrice),
                     startingCredit = optional(balance), requestLimit = optional(request), sessionLimit = optional(session),
                     dailyLimit = optional(daily))
-                config.validate()
+                config.validate(requireModel = false)
                 val headers = if (removeHeaders) emptyMap() else rawHeaders.takeIf(String::isNotBlank)?.lineSequence()
                     ?.filter(String::isNotBlank)?.map { line ->
                         require(':' in line) { "Use Name: value for each header" }
@@ -956,9 +982,7 @@ private fun Ide(vm: IdeModel) {
                     "artifacts" -> TextButton({ itemId.toLongOrNull()?.let { vm.download(repo, it) } }) { Text("Download APK") }
                     "workflows" -> TextButton({ workflow = itemId }) { Text("Select workflow") }
                     "contents" -> if (item.str("type") == "dir") TextButton({
-                        open("contents/" + item.str("path").split('/').joinToString("/") {
-                            java.net.URLEncoder.encode(it, "UTF-8").replace("+", "%20")
-                        }, null, "contents")
+                        open("contents/" + item.str("path"), null, "contents")
                     }) { Text("Open directory") }
                 }
             }

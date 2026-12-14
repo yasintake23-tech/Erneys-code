@@ -42,7 +42,7 @@ class Profiles(private val prefs: Preferences, private val vault: Vault) {
 
     suspend fun save(profile: ProviderProfile, key: String?, headers: Map<String, String>?) = mutex.withLock {
         require(profile.name.isNotBlank() && profile.name.length <= 100)
-        profile.settings.validate()
+        profile.settings.validate(requireModel = false)
         val list = list()
         val previous = list.firstOrNull { it.id == profile.id }
         val sameDestination = previous?.settings?.let {

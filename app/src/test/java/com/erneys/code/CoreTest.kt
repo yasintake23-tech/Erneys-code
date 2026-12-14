@@ -131,6 +131,24 @@ class CoreTest {
         assertEquals(1, host.proposals.size)
     }
 
+    @Test fun localGitStagesCommitsAndReadsDiff() {
+        val root = temporary.newFolder()
+        org.eclipse.jgit.api.Git.init().setDirectory(root).call().use { git ->
+            java.io.File(root, "sample.txt").writeText("before\n")
+            git.add().addFilepattern("sample.txt").call()
+            git.commit().setMessage("Initial").setAuthor("Test", "test@example.invalid").call()
+        }
+        val file = java.io.File(root, "sample.txt")
+        file.writeText("after\n")
+        val local = LocalGit(root)
+        assertTrue(local.status().any { it.contains("Modified") })
+        assertTrue(local.diff("sample.txt", false).contains("+after"))
+        local.stage("sample.txt")
+        assertTrue(local.diff("sample.txt", true).contains("-before"))
+        local.commit("Edited", "Test", "test@example.invalid")
+        assertTrue(local.log().first().endsWith("Edited"))
+    }
+
     @Test fun rpcHandshakeAndInterruptFrames() = runBlocking {
         val androidReads = java.io.PipedReader(8192)
         val serverWrites = java.io.PipedWriter(androidReads)
