@@ -8,7 +8,6 @@ import androidx.appcompat.app.AppCompatDelegate
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.core.os.LocaleListCompat
-import androidx.lifecycle.ViewModelProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.After
@@ -39,10 +38,21 @@ class V11UiTest {
         capture("06-ai-attachments-tr")
     }
 
+    @Test fun applicationOwnerSurvivesActivityRecreation() {
+        lateinit var original: IdeModel
+        compose.activityRule.scenario.onActivity { activity ->
+            original = (activity.application as ErneysApplication).ide
+        }
+        compose.activityRule.scenario.recreate()
+        compose.activityRule.scenario.onActivity { activity ->
+            org.junit.Assert.assertSame(original, (activity.application as ErneysApplication).ide)
+        }
+    }
+
     @Test fun captureCoreScreens() {
         fun navigate(page: Page) {
             compose.activityRule.scenario.onActivity { activity ->
-                ViewModelProvider(activity)[IdeModel::class.java].page.value = page
+                (activity.application as ErneysApplication).ide.page.value = page
             }
             compose.waitForIdle()
         }
@@ -50,11 +60,11 @@ class V11UiTest {
         navigate(Page.PROJECTS)
         capture("02-projects")
         compose.activityRule.scenario.onActivity { activity ->
-            ViewModelProvider(activity)[IdeModel::class.java].createProject("Screenshot Workspace " + id().take(6))
+            (activity.application as ErneysApplication).ide.createProject("Screenshot Workspace " + id().take(6))
         }
         compose.waitUntil(12_000) { compose.onAllNodesWithText("New file").fetchSemanticsNodes().isNotEmpty() }
         compose.activityRule.scenario.onActivity { activity ->
-            val vm = ViewModelProvider(activity)[IdeModel::class.java]
+            val vm = (activity.application as ErneysApplication).ide
             vm.createPath("Workspace.kt", false)
         }
         compose.waitUntil(12_000) { compose.onAllNodesWithText("Workspace.kt").fetchSemanticsNodes().isNotEmpty() }

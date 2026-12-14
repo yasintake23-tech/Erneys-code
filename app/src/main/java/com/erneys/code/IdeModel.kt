@@ -943,18 +943,15 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 when (event) {
                     is InferenceEvent.Text -> {
                         requestPhase.value = "responding"
-                        for (piece in streamSlices(event.value)) {
-                            accumulator.append(piece)
-                            val body = accumulator.toString()
-                            val now = System.currentTimeMillis()
-                            if (saved == 0L) {
-                                saved = dao.append(assistant.copy(body = body))
-                                streamingSequence.value = saved
-                            } else if (now - lastSave > 180) dao.update(assistant.copy(sequence = saved, body = body))
-                            response.value = body
-                            if (lastSave == 0L || now - lastSave > 180) lastSave = now
-                            if (event.value.length > 48) delay(24)
-                        }
+                        accumulator.append(event.value)
+                        val body = accumulator.toString()
+                        val now = System.currentTimeMillis()
+                        if (saved == 0L) {
+                            saved = dao.append(assistant.copy(body = body))
+                            streamingSequence.value = saved
+                        } else if (now - lastSave > 180) dao.update(assistant.copy(sequence = saved, body = body))
+                        response.value = body
+                        if (lastSave == 0L || now - lastSave > 180) lastSave = now
                     }
                     is InferenceEvent.Count -> counts = counts.merge(event.value)
                 }
@@ -1324,7 +1321,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         reasoning.value = ""
         toolHistory.value = emptyList()
         var counts = Tokens()
-        var usageKey = ""
+        val usageCounter = NativeUsageCounter()
         val finished = CompletableDeferred<Unit>()
         val collector = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
             native.rpc.notifications.collect { event ->
@@ -1334,21 +1331,12 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                     "item/agentMessage/delta" -> {
                         requestPhase.value = "responding"
                         val delta = data.str("delta")
-                        for (piece in streamSlices(delta)) {
-                            agentText.update { it + piece }
-                            if (delta.length > 48) delay(24)
-                        }
+                        agentText.update { it + delta }
                     }
                     "item/reasoning/summaryTextDelta" -> reasoning.update { (it + data.str("delta")).takeLast(24_000) }
                     "thread/tokenUsage/updated" -> {
-                        val total = data.child("tokenUsage").child("total").toString()
-                        if (total == usageKey) return@collect
-                        usageKey = total
-                        val usage = data.child("tokenUsage").child("last")
-                        fun token(field: String) = (usage[field] as? JsonPrimitive)?.longOrNull ?: 0
-                        counts = Tokens((counts.input ?: 0) + token("inputTokens"),
-                            (counts.output ?: 0) + token("outputTokens"), (counts.cached ?: 0) + token("cachedInputTokens"),
-                            (counts.reasoning ?: 0) + token("reasoningOutputTokens"))
+                        val usage = data.child("tokenUsage")
+                        counts = usageCounter.record(usage.child("total"), usage.child("last"))
                         agentUsage.value = counts
                     }
                     "turn/completed" -> {
@@ -1371,6 +1359,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                     .joinToString("") { "%02x".format(it) }.take(16)
                 val sessionKey = "workspace-v3-${profile.id}-${profile.destination()}-${settings.model}-$name-${conversation.id}-${mode.name}-$schemaHash-$compact"
                 val existing = resume ?: if (reuseHistory) prefs.get(sessionKey).ifBlank { null } else null
+                usageCounter.resumed = existing != null
                 val thread = native.thread(existing, settings, schema, compact = compact)
                 val threadId = thread.str("id")
                 check(threadId.isNotBlank()) { "Codex did not return a session ID" }

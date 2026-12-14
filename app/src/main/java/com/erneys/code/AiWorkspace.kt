@@ -238,7 +238,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
                 }
                 if (showingAgent) item("live-timeline") {
                     AgentTimeline(vm) { sheet = AiSheet.ARTIFACTS }
-                    if (agentText.isNotBlank()) ResponseBody(agentText)
+                    if (agentText.isNotBlank()) StreamingResponseBody(agentText, live = true) { ResponseBody(it) }
                 }
                 else if (busy && !moments && streamed.isBlank()) item("thinking") {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
@@ -511,7 +511,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
         }
         if (user) Surface(color = raised, shape = RoundedCornerShape(15.dp)) {
             SelectionContainer { Text(item.body, Modifier.padding(11.dp), style = MaterialTheme.typography.bodyMedium) }
-        } else ResponseBody(liveText ?: item.body)
+        } else StreamingResponseBody(liveText ?: item.body, live = liveText != null) { ResponseBody(it) }
         val files = remember(item.attachments) { attachmentList(item.attachments) }
         files.forEach { entry ->
             TextButton(onClick = { onPreview(entry) }, enabled = entry.image) {
