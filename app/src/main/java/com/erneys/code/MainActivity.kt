@@ -71,6 +71,8 @@ private fun Ide(vm: IdeModel) {
     val holder = rememberSaveableStateHolder()
     val toolApproval by vm.toolApproval.collectAsStateWithLifecycle()
     toolApproval?.let { AgentApprovalDialog(it) { accepted -> vm.resolveToolApproval(it.id, accepted) } }
+    val writePermission by vm.writePermission.collectAsStateWithLifecycle()
+    writePermission?.let { WritePermissionDialog(it, vm::resolveWritePermission) }
 
     LaunchedEffect(status) {
         if (status.isNotBlank()) {

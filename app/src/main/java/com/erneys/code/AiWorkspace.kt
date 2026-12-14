@@ -434,7 +434,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
                 Column {
                     Text(t("Allow sharing $scopes with this provider?", "$scopes bu sağlayıcıyla paylaşılsın mı?"))
                     TextButton(onClick = { vm.resolveSharing(SharingScope.EACH_REQUEST) }) { Text(t("Allow this request", "Yalnızca bu isteğe izin ver")) }
-                    if (project.isNotBlank()) TextButton(onClick = { vm.resolveSharing(SharingScope.PROJECT) }) { Text(t("Trust for this project", "Bu proje için güven")) }
+                    if (project.isNotBlank()) TextButton(onClick = { vm.resolveSharing(SharingScope.PROJECT) }) { Text(t("Always allow for this project/provider", "Bu proje ve sağlayıcı için sürekli izin ver")) }
                 }
             },
             confirmButton = { Button(onClick = { vm.resolveSharing(SharingScope.CONVERSATION) }) { Text(t("Trust conversation", "Bu sohbete güven")) } },

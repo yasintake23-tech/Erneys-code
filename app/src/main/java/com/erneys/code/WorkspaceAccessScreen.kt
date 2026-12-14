@@ -45,6 +45,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
         if (project.isBlank()) Text(t("Open a project to change its execution policy.", "Yürütme politikasını değiştirmek için proje açın."))
         else {
             Text(listOf(project, slug, branch).filter(String::isNotBlank).joinToString(" · "), color = muted)
+            Text(t("Saved policy applies to future Auto and Agent tasks on this scope.", "Kaydedilen izinler bu kapsamdaki sonraki Otomatik ve Ajan görevlerinde geçerlidir."), color = muted)
+            TextButton(onClick = { mode = DevelopmentPolicy.TRUSTED; allowCommit = false; allowPush = false; allowDefaultPush = false }) {
+                Text(t("Always allow local code edits", "Kod düzenlemeye sürekli izin ver"))
+            }
+            if (slug.isNotBlank() && branch.isNotBlank()) TextButton(onClick = {
+                mode = DevelopmentPolicy.AUTONOMOUS; allowCommit = true; allowPush = true; allowCi = true
+            }) { Text(t("Always allow scoped edits, commit and push", "Bu kapsamda düzenleme, commit ve push'a sürekli izin ver")) }
             DevelopmentPolicy.entries.forEach { value ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     RadioButton(selected = value == mode, onClick = { mode = value },
@@ -97,7 +104,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
                     approvedChange = saved.approvedChange, allowWeb = allowWeb))
                 close()
             }, enabled = (requests.toIntOrNull() ?: 0) in 1..256 && (minutes.toIntOrNull() ?: 0) in 1..120 && (pushes.toIntOrNull() ?: 0) in 1..5) {
-                Text(t("Save policy for this scope", "Bu kapsam için politikayı kaydet"))
+                Text(t("Save persistent permission for this scope", "Bu kapsam için sürekli izni kaydet"))
             }
         }
         TextButton(onClick = { vm.revokeSharing(); close() }) { Text(t("Revoke remembered provider sharing", "Kayıtlı sağlayıcı paylaşım izinlerini kaldır")) }

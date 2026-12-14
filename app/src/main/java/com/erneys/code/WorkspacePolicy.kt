@@ -6,6 +6,30 @@ enum class DevelopmentPolicy { MANUAL, TRUSTED, AUTONOMOUS }
 enum class SharingScope { EACH_REQUEST, CONVERSATION, PROJECT }
 enum class SharingData { CHAT, WORKSPACE, ATTACHMENTS, CI }
 enum class AutoAction { ASK, INSPECT, PLAN, AGENT, REVIEW, IMPORT }
+enum class WriteDecision { DENY, ONCE, ALWAYS }
+data class WritePermissionRequest(val project: String, val repository: String, val branch: String,
+    val policy: WorkspacePolicy, val remoteNote: String = "")
+
+/** A saved grant may never migrate to a different branch, origin or authenticated account. */
+internal fun scopedExecutionPolicy(saved: WorkspacePolicy, repository: String, branch: String, account: String): WorkspacePolicy {
+    val matches = saved.repository == repository && saved.branch == branch &&
+        (saved.mode != DevelopmentPolicy.AUTONOMOUS || account.isNotBlank() && saved.account == account)
+    if (matches) return saved
+    return saved.copy(mode = DevelopmentPolicy.MANUAL, repository = repository, branch = branch,
+        account = account, allowDelete = false, allowCommit = false, allowPush = false,
+        allowDefaultPush = false, allowCi = false, allowWeb = false, approvedChange = null)
+}
+
+internal fun explicitGitWrite(prompt: String): Boolean =
+    Regex("""\b(push|commit|git push|git commit)\b|github.a (gönder|yükle)|depoya (gönder|yükle)""", RegexOption.IGNORE_CASE)
+        .containsMatchIn(prompt)
+
+internal fun explicitImplementation(prompt: String): Boolean {
+    val text = prompt.trim().lowercase(java.util.Locale.forLanguageTag("tr"))
+    // A capability question is inspection, not authorization to mutate.
+    if (Regex("""(yazma (yetki[^ ]*|izni[^ ]*)|write (access|permission)).*(var mı|var mi|yok mu|kontrol|neden|\?)""").containsMatchIn(text)) return false
+    return Regex("""\b(düzelt|geliştir|uygula|uygula[myı]|ekle|oluştur|değiştir|düzenle|kodla|tamamla|başla|sil|fix|implement|update|modify|edit|create|refactor|push|commit)\b|kaldığın yerden devam|geliştirmeye devam|kod yaz|github.a gönder|depoya gönder""").containsMatchIn(text)
+}
 
 @Serializable
 data class WorkspacePolicy(
@@ -71,8 +95,9 @@ internal fun routeObvious(prompt: String, hasProject: Boolean, previousMode: Age
         return AutoAction.IMPORT
     }
     if (Regex("(plan hazırla|geliştirme planı|implementation plan|make a plan)").containsMatchIn(text)) return AutoAction.PLAN
+    if (hasProject && Regex("(yazma (yetki[^ ]*|izni[^ ]*)|write (access|permission)).*(var mı|var mi|yok mu|kontrol|neden|[?])").containsMatchIn(text)) return AutoAction.INSPECT
+    if (hasProject && explicitImplementation(prompt)) return AutoAction.AGENT
     if (Regex("(derleme|build|workflow).*(başarısız|fail|neden)|(neden|why).*(derleme|build|workflow)").containsMatchIn(text)) return AutoAction.REVIEW
-    if (hasProject && Regex("(push|github.a gönder|düzelt|oluştur|dosya.*sil|(^| )fix |(^| )create )").containsMatchIn(text)) return AutoAction.AGENT
     if (hasProject && Regex("(hangi (branch|dal|repo|depo|commit)|branch.e bakt|dala bakt|hangi dosya|which (branch|commit|repository)|git status|git log|git diff|branchleri|dalları|github.*(bak|incele)|kaynak kod|source code)").containsMatchIn(text)) return AutoAction.INSPECT
     if (hasProject && Regex("(bu kod|this code|which file|hangi dosya|nerede tanımlı|repo.*(ne hakkında|ne işe|analiz et|incele)|depo.*(ne hakkında|analiz et|incele)|projeyi (analiz et|incele)|proje ne hakkında|analyze (the )?(repo|project)|what is (this|the) (repo|project))").containsMatchIn(text)) return AutoAction.INSPECT
     return null

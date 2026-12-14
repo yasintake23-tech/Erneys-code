@@ -13,6 +13,27 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
+@Composable internal fun WritePermissionDialog(request: WritePermissionRequest, answer: (WriteDecision) -> Unit) {
+    AlertDialog(onDismissRequest = { answer(WriteDecision.DENY) },
+        title = { Text(t("Workspace write permission", "Çalışma alanı yazma izni")) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(listOf(request.project, request.repository, request.branch).filter(String::isNotBlank).joinToString(" / "), color = mint)
+                Text(t("Allow direct file edits with checkpoints.", "Kontrol noktalarıyla doğrudan dosya düzenlemeye izin ver."))
+                if (request.policy.allowCommit) Text(t("Commit task-owned changes.", "Göreve ait değişiklikleri commit et."))
+                if (request.policy.allowPush) Text(t("Push only to this authorized branch.", "Yalnızca bu yetkili dala push et."))
+                if (request.remoteNote.isNotBlank()) Text(request.remoteNote, color = muted)
+                Text(t("Always applies only to this project, repository, branch and account. Protected operations still need review. Revoke in workspace permissions.",
+                    "Sürekli izin yalnızca bu proje, depo, dal ve hesap için geçerlidir. Hassas işlemler yine inceleme ister. Çalışma alanı izinlerinden kaldırılabilir."), color = muted)
+            }
+        }, confirmButton = {
+            Column {
+                Button(onClick = { answer(WriteDecision.ALWAYS) }) { Text(t("Always allow for this scope", "Bu kapsam için sürekli izin ver")) }
+                TextButton(onClick = { answer(WriteDecision.ONCE) }) { Text(t("Allow this task", "Bu görev için izin ver")) }
+            }
+        }, dismissButton = { TextButton(onClick = { answer(WriteDecision.DENY) }) { Text(t("Deny", "Reddet")) } })
+}
+
 @Composable internal fun AgentApprovalDialog(request: AgentApproval, answer: (Boolean) -> Unit) {
     AlertDialog(onDismissRequest = { answer(false) }, title = { Text(t("Agent requests permission", "Ajan izin istiyor")) },
         text = {

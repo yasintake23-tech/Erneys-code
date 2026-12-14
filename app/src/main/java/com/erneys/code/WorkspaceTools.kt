@@ -30,6 +30,7 @@ private val tools = listOf(
     ToolSpec("git_diff", "Read a diff page for a workspace path or the whole repository", listOf("path"), listOf("cursor")),
     ToolSpec("git_log", "Read recent Git commits"),
     ToolSpec("git_branch", "Show the current branch and local branches"),
+    ToolSpec("workspace_permissions", "Check actual broker policy, local workspace write capability, branch, and (when authorized) live GitHub push metadata. Native sandbox is separate. No mutation."),
     ToolSpec("git_checkout", "Switch to an existing branch after user approval, only with a clean worktree. Different branch is read-only for the rest of this task.", listOf("branch")),
     ToolSpec("git_fetch", "Fetch the authorized Git origin"),
     ToolSpec("git_pull", "Fast-forward the authorized branch before changing files"),
@@ -277,6 +278,7 @@ class WorkspaceTools(
             }
             "git_log" -> git.log().joinToString("\n")
             "git_branch" -> "${git.currentBranch()}\n" + git.branches().joinToString("\n")
+            "workspace_permissions" -> permissionStatus(context).toString()
             "git_checkout" -> {
                 val requested = argument("branch")
                 require(org.eclipse.jgit.lib.Repository.isValidRefName("refs/heads/$requested"))
@@ -332,6 +334,8 @@ class WorkspaceTools(
                 if (controlledRemote == null) {
                     val repo = github.get("repos/${policy.repository}", token).jsonObject
                     val branch = github.branchInfo(policy.repository, policy.branch, token)
+                    check(repo.child("permissions")["push"]?.jsonPrimitive?.booleanOrNull != false) { "GitHub reports no push permission for this account/token" }
+                    check(github.account(token).login == policy.account) { "Authenticated GitHub account differs from the saved permission" }
                     check((repo.str("default_branch") != policy.branch || policy.allowDefaultPush) && branch["protected"]?.jsonPrimitive?.booleanOrNull == false) {
                         "Protected branches or unapproved default branches require manual Git review"
                     }
@@ -537,6 +541,49 @@ class WorkspaceTools(
         val slug = association?.slug ?: error("Associate this project with a GitHub repository")
         check(git.origin() == "https://github.com/$slug.git") { "Workspace origin differs from the associated repository" }
         return slug
+    }
+
+    private fun permissionStatus(context: CoroutineContext): JsonObject {
+        val actualBranch = runCatching(git::currentBranch).getOrDefault("")
+        val actualOrigin = runCatching(git::origin).getOrDefault("")
+        val scopeOk = policy.branch == actualBranch &&
+            (policy.repository.isBlank() || controlledRemote != null || actualOrigin == "https://github.com/${policy.repository}.git")
+        val localWritable = workspace.root(project).canWrite()
+        val localEdit = mode == AgentMode.AGENT && scopeOk && localWritable && policy.mode != DevelopmentPolicy.MANUAL
+        val gitScoped = scopeOk && policy.mode == DevelopmentPolicy.AUTONOMOUS && token.isNotBlank() &&
+            policy.account.isNotBlank() && identity?.login == policy.account
+        var advertised: Boolean? = null
+        var protected: Boolean? = null
+        var defaultBranch = ""
+        var remoteCheck = "not_authorized_or_not_connected"
+        if ((policy.allowCi || gitScoped) && association != null && token.isNotBlank() && actualBranch.isNotBlank()) {
+            try {
+                context.ensureActive()
+                val repo = connectedRepository()
+                val actualAccount = github.account(token).login
+                val meta = github.get("repos/$repo", token).jsonObject
+                val remoteBranch = github.branchInfo(repo, actualBranch, token)
+                advertised = meta.child("permissions")["push"]?.jsonPrimitive?.booleanOrNull
+                protected = remoteBranch["protected"]?.jsonPrimitive?.booleanOrNull
+                defaultBranch = meta.str("default_branch")
+                remoteCheck = if (actualAccount == identity?.login) "checked" else "account_mismatch"
+            } catch (e: Exception) {
+                context.ensureActive()
+                remoteCheck = "unavailable"
+            }
+        }
+        return buildJsonObject {
+            put("mode", mode.name); put("policy", policy.mode.name); put("project", project); put("branch", actualBranch)
+            put("scope_matches", scopeOk); put("filesystem_writable", localWritable); put("direct_file_edits", localEdit)
+            put("proposals_available", mode == AgentMode.AGENT && policy.mode == DevelopmentPolicy.MANUAL)
+            put("commit_policy", localEdit && gitScoped && policy.allowCommit)
+            put("push_policy", localEdit && gitScoped && policy.allowPush)
+            put("remote_check", remoteCheck)
+            put("github_advertises_push", advertised?.let { JsonPrimitive(it) } ?: JsonNull)
+            put("branch_protected", protected?.let { JsonPrimitive(it) } ?: JsonNull)
+            put("default_branch_allowed", defaultBranch.isNotBlank() && (defaultBranch != actualBranch || policy.allowDefaultPush))
+            put("note", "Native read-only sandbox does not disable brokered writes. GitHub metadata is not a push guarantee; actual push must be verified.")
+        }
     }
 
     private fun assertScope(remote: Boolean = false) {
