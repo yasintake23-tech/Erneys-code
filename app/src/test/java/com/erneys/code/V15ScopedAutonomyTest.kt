@@ -73,5 +73,16 @@ class V15ScopedAutonomyTest {
         assertTrue(ok(call(host, "terminal", "command" to "git commit -m 'Update fixture'")))
         assertTrue(ok(call(host, "terminal", "command" to "git push")))
         Git.open(remote).use { assertEquals(LocalGit(root).head(), it.repository.resolve("refs/heads/work").name()) }
+
+        // A later task may explicitly adopt multiple saved files without per-file approval.
+        ws.write("demo", "a.txt", "new", "saved edit")
+        ws.write("demo", "b.txt", null, "new saved file")
+        val next = WorkspaceTools(ws, "demo", emptyList(), policy, identity = GitHubAccount("fixture", ""), controlledRemote = remote)
+        next.mode = AgentMode.AGENT
+        assertTrue(ok(call(next, "git_stage", "path" to "a.txt")))
+        assertTrue(ok(call(next, "git_stage", "path" to "b.txt")))
+        assertTrue(ok(call(next, "terminal", "command" to "git commit -m 'Adopt saved files'")))
+        assertTrue(ok(call(next, "terminal", "command" to "git push")))
+        Git.open(remote).use { assertEquals(LocalGit(root).head(), it.repository.resolve("refs/heads/work").name()) }
     }
 }

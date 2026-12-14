@@ -496,7 +496,8 @@ class WorkspaceTools(
             "git_stage_all" -> {
                 assertScope(true)
                 check(policy.allowCommit) { "Commit permission is disabled" }
-                val paths = touched.keys.filter { it in git.dirtyPaths() }.sorted()
+                val dirty = git.dirtyPaths()
+                val paths = touched.keys.filter { it in dirty }.sorted()
                 check(paths.isNotEmpty()) { "No task-owned changed files. For saved existing edits use git_stage with explicit paths." }
                 paths.forEach { validateTouched(it) }
                 chargeBatch(paths.size)
@@ -849,18 +850,30 @@ class WorkspaceTools(
     }
 
     private fun adopt(path: String, context: CoroutineContext) {
-        check((approve != null || policy.allowExistingChanges) && policy.allowCommit && path in originalDirty && !hasOpenEdits(path)) { "File is not owned by this task" }
+        check(policy.allowCommit && path in originalDirty && !hasOpenEdits(path)) { "File is not available for adoption" }
+        val persistent = policy.allowExistingChanges && !isWorkflowPath(path)
+        check(persistent || approve != null) { "Enable existing-edit adoption or review the exact change" }
         check(allowedPath(path, true) || isWorkflowPath(path))
-        check(git.head() == lastCommit.ifBlank { baseline } && git.stagedPaths().isEmpty()) { "Review existing staged changes first" }
-        val current = workspace.read(project, path, editableBytes)
-        val diff = git.diff(path, false)
-        check(diff.isNotBlank() && diff.length < 15000 && protect(diff) == diff && protect(current) == current) { "Review this change manually in Source Control" }
-        if (!policy.allowExistingChanges) confirmAction("Adopt existing file", "$project / ${policy.branch} / $path", diff, context)
+        fun current(): String? {
+            val file = workspace.resolve(project, path)
+            if (!file.exists()) return null
+            check(file.isFile) { "Only regular text files may be adopted" }
+            return workspace.read(project, path, editableBytes)
+        }
+        fun snapshot() = git.diff(path, false) + "\n--- staged ---\n" + git.diff(path, true)
+        val staged = git.stagedPaths()
+        check(git.head() == lastCommit.ifBlank { baseline } && (persistent || staged.all { it in touched })) { "Review unrelated staged changes first" }
+        val content = current()
+        val diff = snapshot()
+        check(path in git.dirtyPaths() && content?.startsWith("version https://git-lfs.github.com/spec/v1") != true &&
+            protect(content.orEmpty()) == content.orEmpty() && protect(diff) == diff && diff.length < 15000) { "Review this sensitive or large change manually in Source Control" }
+        if (!persistent) confirmAction("Adopt existing file", "$project / ${policy.branch} / $path", diff + "\nFile content:\n" + content.orEmpty().take(8000), context)
         else workspace.audit(project, "$taskId adopted saved change under scoped policy: ${protect(path)}")
         assertScope(true)
-        check(git.head() == lastCommit.ifBlank { baseline } && git.stagedPaths().isEmpty() &&
-            !hasOpenEdits(path) && workspace.read(project, path, editableBytes) == current && git.diff(path, false) == diff) { "File changed during approval" }
-        touched[path] = current
+        context.ensureActive()
+        check(git.head() == lastCommit.ifBlank { baseline } && git.stagedPaths() == staged &&
+            !hasOpenEdits(path) && current() == content && snapshot() == diff && path in git.dirtyPaths()) { "File changed during adoption" }
+        touched[path] = content
         originalDirty = originalDirty - path
     }
 

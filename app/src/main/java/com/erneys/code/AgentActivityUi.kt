@@ -22,6 +22,9 @@ import androidx.compose.ui.unit.dp
                 Text(t("Allow direct file edits with checkpoints.", "Kontrol noktalarıyla doğrudan dosya düzenlemeye izin ver."))
                 if (request.policy.allowCommit) Text(t("Commit task-owned changes.", "Göreve ait değişiklikleri commit et."))
                 if (request.policy.allowPush) Text(t("Push only to this authorized branch.", "Yalnızca bu yetkili dala push et."))
+                if (request.policy.allowDefaultPush) Text(t("Includes the default branch; no force push or protection bypass.", "Varsayılan dal dahil; force push veya koruma aşma yok."))
+                if (request.policy.allowDelete) Text(t("Delete regular files with recovery checkpoints.", "Normal dosyaları kurtarma noktasıyla sil."))
+                if (request.policy.allowExistingChanges) Text(t("Adopt task-related saved changes.", "Görevle ilgili kaydedilmiş değişiklikleri devral."))
                 if (request.remoteNote.isNotBlank()) Text(request.remoteNote, color = muted)
                 Text(t("Always applies only to this project, repository, branch and account. Protected operations still need review. Revoke in workspace permissions.",
                     "Sürekli izin yalnızca bu proje, depo, dal ve hesap için geçerlidir. Hassas işlemler yine inceleme ister. Çalışma alanı izinlerinden kaldırılabilir."), color = muted)

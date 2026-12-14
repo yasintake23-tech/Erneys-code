@@ -1651,10 +1651,13 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                             elapsed = System.currentTimeMillis() - entry.started, summary = summary, detail = detail.take(6000)) else it } }
                         val line = listOf(tool, target, status + ": " + summary).filter(String::isNotBlank).joinToString(" · ")
                         toolHistory.update { (it + line).takeLast(500) }
-                        val receipt = if (ok && tool in setOf("git_commit", "git_push", "github_dispatch", "github_terminal_run", "github_download_apk")) detail else null
-                        if (receipt != null) verifiedGit.update { it + "$tool · $receipt" }
+                        val receiptTool = if (tool == "terminal") runCatching {
+                            parseProjectCommand(args.str("command"), args.str("path"), args.str("cursor")).tool
+                        }.getOrDefault(tool) else tool
+                        val receipt = if (ok && receiptTool in setOf("git_commit", "git_push", "github_dispatch", "github_terminal_run", "github_download_apk")) detail else null
+                        if (receipt != null) verifiedGit.update { it + "$receiptTool · $receipt" }
                         if (journalMutation(tool)) backgroundTasks?.let { manager ->
-                            if (!manager.checkpoint { it.after(tool, ok, receipt).copy(input = agentUsage.value.input, output = agentUsage.value.output) }) {
+                            if (!manager.checkpoint { it.after(receiptTool, ok, receipt).copy(input = agentUsage.value.input, output = agentUsage.value.output) }) {
                                 manager.retainInterruption()
                                 error("Mutation result could not be persisted; review actual repository state")
                             }
