@@ -91,3 +91,45 @@ internal fun applyExactPatch(original: String, patch: String, expectedPath: Stri
     }
     return source.joinToString(eol)
 }
+
+/** Advertise native arrays; normalization still accepts older providers' JSON strings. */
+internal fun workspaceArgumentSchema(field: String): JsonObject = buildJsonObject {
+    if (field !in setOf("requests", "edits", "paths")) {
+        put("type", "string")
+    } else {
+        put("type", "array")
+        put("minItems", 1)
+        put("maxItems", when (field) { "requests" -> 8; "edits" -> 12; else -> 20 })
+        putJsonObject("items") {
+            if (field == "paths") put("type", "string")
+            else {
+                put("type", "object")
+                put("additionalProperties", false)
+                val properties = if (field == "requests") listOf("path", "offset", "bytes", "known_receipt")
+                    else listOf("path", "op", "old", "text", "patch")
+                putJsonObject("properties") {
+                    properties.forEach { key -> putJsonObject(key) {
+                        put("type", if (key in setOf("offset", "bytes")) "integer" else "string")
+                        if (key == "op") putJsonArray("enum") { listOf("create", "replace", "patch").forEach { add(it) } }
+                    } }
+                }
+                putJsonArray("required") { add("path"); if (field == "edits") add("op") }
+            }
+        }
+    }
+}
+
+/** Never repair a mutating payload. Only a single missing closing delimiter on a valid
+ * read-only list can be recovered. */
+internal fun parseWorkspaceBatch(raw: String, field: String, allowReadClosure: Boolean = false): JsonArray {
+    val value = raw.trim()
+    val parsed = runCatching { json.parseToJsonElement(value) as? JsonArray }.getOrNull()
+        ?: if (allowReadClosure && field == "requests" && value.startsWith("[") && value.endsWith("}"))
+            runCatching { json.parseToJsonElement(value + "]") as? JsonArray }.getOrNull() else null
+    return requireNotNull(parsed) { "Invalid structured JSON array for '$field'. Send an array, not nested quoted JSON. No content was applied." }
+}
+
+/** Decoder exception messages may contain source excerpts; do not return them to UI/model. */
+internal fun safeWorkspaceToolError(error: Throwable): String =
+    if (error is kotlinx.serialization.SerializationException) "Invalid JSON arguments; regenerate a valid structured payload"
+    else error.message.orEmpty().substringBefore("JSON input:").take(320)

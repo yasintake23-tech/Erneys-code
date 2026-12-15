@@ -125,7 +125,13 @@ internal fun ProviderSettings.effectiveLimits(): ProviderSettings {
 }
 
 internal fun ProviderSettings.canAttachImages() = imageInputEnabled
+internal fun ProviderSettings.isJarvisResponses(): Boolean = provider == Provider.CUSTOM &&
+    protocol == Protocol.RESPONSES && runCatching { base().host == "jarvisai.to" && base().encodedPath.trimEnd('/') == "/v1" }.getOrDefault(false)
+
 internal fun ProviderSettings.reasoningOptions(): List<String> = when {
+    isJarvisResponses() && model == "gpt-6.3-astra" -> listOf("low", "medium", "high", "xhigh")
+    // Sol/older Astra and other custom deployments: experimental user choice, not a verified capability.
+    provider == Provider.CUSTOM && protocol in setOf(Protocol.RESPONSES, Protocol.CHAT) -> listOf("low", "medium", "high", "xhigh")
     provider == Provider.GROQ && model.startsWith("openai/gpt-oss-") && protocol == Protocol.CHAT ->
         listOf("low", "medium", "high")
     provider == Provider.OPENAI && (model.matches(Regex("o[134](-.*)?")) || model.startsWith("gpt-5")) &&

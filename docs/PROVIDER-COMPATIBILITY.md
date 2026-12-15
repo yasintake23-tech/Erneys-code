@@ -19,3 +19,6 @@ Bedrock, Anthropic, Gemini, Hugging Face, DeepSeek, Mistral, Cerebras, Together,
 ## Tests
 
 Added synthetic request/body and limit fixtures to ProviderV13Test.kt; CI pending. Real provider test requires an authorized API key and explicit paid test.
+
+### Jarvis custom Responses (checked 2026-12-15)
+- https://jarvisai.to/guide/ documents streaming Responses at https://jarvisai.to/v1, model gpt-6.1-sol, and low through persistent for gpt-6.3-astra (requires a newer Codex for persistent). Sol effort levels not explicitly documented; expose low/medium/high/xhigh only as user-selected experimental choices, keep default unchanged. No persistent level advertised by this client. Jarvis reports long histories increase latency; no live benchmark or key used. https://jarvisai.to/legal/data describes data processing and commercial licensing; do not send confidential code.

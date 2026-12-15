@@ -46,3 +46,10 @@ internal fun streamSlices(text: String): List<String> {
     }
     return result
 }
+
+/** Separate provider-reported summary parts, never invent content between streaming deltas. */
+internal fun appendReasoningSummary(current: String, delta: String, newPart: Boolean): String {
+    if (delta.isEmpty()) return current
+    val separator = if (newPart && current.isNotBlank()) "\n\n" else ""
+    return (current + separator + delta).takeLast(24_000)
+}

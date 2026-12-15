@@ -101,4 +101,14 @@ class ProviderV13Test {
         assertEquals(CloneProblem.NETWORK, cloneProblem(java.io.IOException("Connection reset")))
         assertEquals(CloneProblem.TLS, cloneProblem(java.io.IOException("certificate error")))
     }
+
+    @Test fun customReasoningChoicesAreExplicitAndJarvisPresetIsEndpointScoped() {
+        val settings = ProviderSettings(provider = Provider.CUSTOM, protocol = Protocol.RESPONSES,
+            endpoint = "https://jarvisai.to/v1", model = "gpt-6.1-sol")
+        assertTrue(settings.isJarvisResponses())
+        assertTrue("low" in settings.reasoningOptions())
+        assertEquals("", settings.safeWireSettings().reasoning)
+        assertFalse(settings.copy(endpoint = "https://example.invalid/v1").isJarvisResponses())
+        assertFalse(settings.copy(protocol = Protocol.CHAT).isJarvisResponses())
+    }
 }

@@ -73,4 +73,25 @@ class V15BatchToolsTest {
         assertFalse(refreshed["unchanged"]!!.jsonPrimitive.boolean)
         assertTrue(refreshed.str("page").contains("new final"))
     }
+
+    @Test fun structuredBatchesKeepHtmlQuotesAndRejectAmbiguousMutations() {
+        val code = """<button class="genre-button">Click</button>"""
+        val payload = buildJsonArray { addJsonObject { put("path", "index.html"); put("op", "create"); put("text", code) } }
+        val normalized = normalizeWorkspaceArguments("edit_files_batch", buildJsonObject { put("edits", payload) })
+        val parsed = parseWorkspaceBatch(normalized.str("edits"), "edits")
+        assertEquals(code, parsed[0].jsonObject.str("text"))
+        assertEquals("array", workspaceArgumentSchema("edits").str("type"))
+        assertEquals("object", workspaceArgumentSchema("requests").child("items").str("type"))
+        val incompleteRead = """[{"path":"README.md","offset":0,"bytes":2000}"""
+        assertEquals("README.md", parseWorkspaceBatch(incompleteRead, "requests", true)[0].jsonObject.str("path"))
+        assertTrue(runCatching { parseWorkspaceBatch(payload.toString().dropLast(1), "edits") }.isFailure)
+        assertTrue(runCatching { parseWorkspaceBatch("""[{"path":"a","text":"<button class="broken">"}]""", "edits") }.isFailure)
+        assertEquals("Invalid JSON arguments; regenerate a valid structured payload",
+            safeWorkspaceToolError(kotlinx.serialization.SerializationException("JSON input: confidential")))
+    }
+
+    @Test fun providerSummaryPartsAreSeparatedButStreamingChunksStayIntact() {
+        assertEquals("Checking files", appendReasoningSummary("Checking ", "files", false))
+        assertEquals("Checking files\n\nWriting code", appendReasoningSummary("Checking files", "Writing code", true))
+    }
 }

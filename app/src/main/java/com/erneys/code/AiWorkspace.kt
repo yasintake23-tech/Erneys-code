@@ -366,6 +366,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
                 TextButton(onClick = { sheet = null; vm.page.value = Page.SETTINGS }) { Text(t("Manage providers", "Sağlayıcıları yönet")) }
             }
             AiSheet.THINK -> SheetColumn(t("Reasoning effort", "Akıl yürütme düzeyi")) {
+                if (profile?.settings?.provider == Provider.CUSTOM) Text(t("Custom endpoint: levels are experimental unless documented by the provider. Default uses the profile setting.", "Özel adres: sağlayıcı belgelememişse seviyeler deneyseldir. Varsayılan, profil ayarını kullanır."), color = muted)
                 SheetChoice(t("Use profile setting", "Profil ayarını kullan"), null, think == null) { think = null; sheet = null }
                 (listOf("") + levels).forEach { level ->
                     val caption = when (level) {
@@ -373,7 +374,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
                         "medium" -> t("Medium", "Orta")
                         "high" -> t("High", "Yüksek")
                         "xhigh" -> t("Extra high", "Çok yüksek")
-                        else -> t("Off (omit parameter)", "Kapalı (parametre gönderme)")
+                        else -> t("Automatic (omit parameter)", "Otomatik (parametre gönderme)")
                     }
                     SheetChoice(caption, null, think == level) { think = level; sheet = null }
                 }
@@ -499,7 +500,13 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
                         Text(modelName.substringAfterLast('/').ifBlank { t("Model", "Model") }.take(24) + " ▾", maxLines = 1)
                     }
                     if (canThink) TextButton(onClick = onThink, enabled = !busy, contentPadding = PaddingValues(horizontal = 5.dp)) {
-                        Text(if (!think.isNullOrBlank()) t("Think · on", "Düşün · açık") else t("Think", "Düşün"), maxLines = 1)
+                        Text(when (think) {
+                            "low" -> t("Low", "Düşük")
+                            "medium" -> t("Medium", "Orta")
+                            "high" -> t("High", "Yüksek")
+                            "xhigh" -> t("Extra high", "Çok yüksek")
+                            else -> t("Think", "Düşün")
+                        } + " ▾", maxLines = 1)
                     }
                 }
                 FilledIconButton(onClick = if (busy) onStop else onSend, enabled = busy || ready, modifier = Modifier.size(40.dp)) {
@@ -693,7 +700,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
                 TextButton(onClick = { steerDialog = true }, enabled = !steering && approval == null) { Text(t("Add instruction", "Talimat ekle")) }
             }
         }
-        if (usage.input != null) Text(t("${usage.input} input / ${usage.output} output tokens · ${usage.cached ?: 0} cached", "${usage.input} girdi / ${usage.output} çıktı tokenı · ${usage.cached ?: 0} önbellek"),
+        if (usage.input != null) Text(t("${usage.input} input / ${usage.output} output tokens · ${usage.cached ?: 0} cached · reasoning ${usage.reasoning?.toString() ?: "—"}", "${usage.input} girdi / ${usage.output} çıktı tokenı · ${usage.cached ?: 0} önbellek · düşünme ${usage.reasoning?.toString() ?: "—"}"),
             color = muted, style = MaterialTheme.typography.labelSmall)
         Row {
             TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) t("Hide timeline", "Zaman çizelgesini gizle") else t("Show timeline", "Zaman çizelgesini göster")) }

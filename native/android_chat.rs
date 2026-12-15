@@ -68,10 +68,11 @@ fn compact_workspace_request(body: &mut Value, budget: usize) {
     let core = ["tool_catalog", "workspace_permissions", "list_files", "list_tree", "read_file",
         "read_file_cached", "read_files_batch", "read_lines", "search_matches", "git_status",
         "git_branch", "terminal", "create_file", "write_file", "replace_text", "apply_patch",
-        "edit_files_batch", "git_stage", "git_stage_all", "git_commit", "git_push", "git_deliver"];
+        "edit_files_batch", "delete_file", "delete_files_batch", "create_directory", "git_diff",
+        "git_stage", "git_stage_all", "git_commit", "git_push", "git_deliver"];
     let mut selected: HashSet<String> = core.iter().map(|name| (*name).to_owned()).collect();
     if budget <= 12000 {
-        for alias in ["list_files", "git_branch", "git_stage", "git_stage_all", "apply_patch"] {
+        for alias in ["git_branch", "apply_patch"] {
             selected.remove(alias);
         }
     }
@@ -540,6 +541,21 @@ mod tests {
             "prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":60
         }}).to_string()).unwrap();
         assert_eq!(state.usage.unwrap().cached_input_tokens, 0);
+    }
+
+    #[test]
+    fn adaptive_registry_keeps_essential_authorized_mutations_and_diff() {
+        let names = ["tool_catalog", "list_files", "delete_file", "git_diff", "git_stage", "git_stage_all", "git_commit", "git_push", "web_open"];
+        let tools: Vec<Value> = names.iter().map(|name| json!({"type":"function","name":name})).collect();
+        for budget in [8000, 16000, 32000] {
+            let mut body = json!({"tools":tools,"input":[]});
+            compact_workspace_request(&mut body, budget);
+            let visible = body["tools"].as_array().unwrap();
+            for name in &names[..8] {
+                assert!(visible.iter().any(|tool| tool["name"].as_str() == Some(*name)), "missing {name}");
+            }
+            assert!(!visible.iter().any(|tool| tool["name"] == "web_open"));
+        }
     }
 
     #[test]

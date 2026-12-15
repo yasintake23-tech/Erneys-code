@@ -15,7 +15,7 @@ private val tools = listOf(
     ToolSpec("list_tree", "List descendant paths with a continuation cursor", listOf("path"), listOf("cursor")),
     ToolSpec("read_file", "Read a UTF-8 file page; large files report next byte offset", listOf("path"), listOf("bytes")),
     ToolSpec("read_file_range", "Read a UTF-8 file from a byte offset; use the returned next offset", listOf("path", "offset"), listOf("bytes")),
-    ToolSpec("read_files_batch", "Read up to 8 related file pages in ONE call. requests is a JSON array encoded as a string: [{\"path\":\"src/a.kt\",\"offset\":0,\"bytes\":2048}]. Combined output bounded; pass known_receipt for a page already in current context; read more only where needed.", listOf("requests")),
+    ToolSpec("read_files_batch", "Read up to 8 related file pages in ONE call. requests is a structured JSON array (not a quoted string): [{\"path\":\"src/a.kt\",\"offset\":0,\"bytes\":2048}]. Combined output bounded; pass known_receipt for a page already in current context; read more only where needed.", listOf("requests")),
     ToolSpec("read_file_cached", "Read a page with a content receipt. Supply known_receipt only if this exact page is already available in your current context; omit it to get full content.", listOf("path"), listOf("offset", "bytes", "known_receipt")),
     ToolSpec("read_lines", "Read numbered UTF-8 source lines from a 1-based start; bounded result", listOf("path", "start"), listOf("count")),
     ToolSpec("search_matches", "Find literal text/symbol matches with file paths and line numbers; optional path scope and pagination", listOf("query"), listOf("path", "cursor")),
@@ -27,10 +27,10 @@ private val tools = listOf(
     ToolSpec("write_file", "Replace an existing UTF-8 file", listOf("path", "text")),
     ToolSpec("apply_patch", "Apply exact single-file unified diff or Codex-style @@ context patch; unique exact context may relocate stale line numbers; preserves CRLF. If invalid, use exact replace_text or full write_file after reading the file.", listOf("path", "patch")),
     ToolSpec("replace_text", "Replace an exact string that occurs once in the file", listOf("path", "old", "text")),
-    ToolSpec("edit_files_batch", "Apply related edits to up to 12 regular files in ONE atomic checkpoint. edits is a JSON array encoded as a string: [{\"path\":\"a.kt\",\"op\":\"replace\",\"old\":\"exact\",\"text\":\"new\"},{\"path\":\"b.kt\",\"op\":\"create\",\"text\":\"content\"}]. Also supports op patch with patch field. Repeated paths are sequential. All edits validated before writing. No deletes, workflows, or sensitive paths.", listOf("edits")),
+    ToolSpec("edit_files_batch", "Apply related edits to up to 12 regular files in ONE atomic checkpoint. edits is a structured JSON array (not a quoted string): [{\"path\":\"a.kt\",\"op\":\"replace\",\"old\":\"exact\",\"text\":\"new\"},{\"path\":\"b.kt\",\"op\":\"create\",\"text\":\"content\"}]. Also supports op patch with patch field. Repeated paths are sequential. All edits validated before writing. No deletes, workflows, or sensitive paths.", listOf("edits")),
     ToolSpec("create_directory", "Create a workspace directory", listOf("path")),
     ToolSpec("delete_file", "Delete an authorized regular file with recovery", listOf("path")),
-    ToolSpec("delete_files_batch", "Delete 1–20 explicitly selected regular files in one recoverable checkpoint. paths is a JSON array string of project-relative paths. No root, glob, recursive directory or protected paths.", listOf("paths")),
+    ToolSpec("delete_files_batch", "Delete 1–20 explicitly selected regular files in one recoverable checkpoint. paths is a JSON array of project-relative strings. No root, glob, recursive directory or protected paths.", listOf("paths")),
     ToolSpec("rename_file", "Rename a scoped regular file", listOf("path", "destination")),
     ToolSpec("move_file", "Move a scoped regular file", listOf("path", "destination")),
     ToolSpec("git_status", "List working tree changes", optional = listOf("cursor")),
@@ -147,7 +147,7 @@ class WorkspaceTools(
                 put("type", "object")
                 put("additionalProperties", false)
                 putJsonObject("properties") { (tool.required + tool.optional).forEach { field ->
-                    putJsonObject(field) { put("type", "string") }
+                    put(field, workspaceArgumentSchema(field))
                 } }
                 putJsonArray("required") { tool.required.forEach { add(it) } }
             }
@@ -177,13 +177,18 @@ class WorkspaceTools(
             if (editing) failedEdits.remove(target)
             outcome.getOrThrow()
         } else {
-            val reason = outcome.exceptionOrNull()?.message?.take(320).orEmpty().ifBlank { "Invalid tool argument" }
+            val reason = outcome.exceptionOrNull()?.let { safeWorkspaceToolError(it) }.orEmpty().ifBlank { "Invalid tool argument" }
             val failures = if (editing) (failedEdits[target] ?: 0) + 1 else 0
             if (editing) {
                 if (failedEdits.size >= 128 && target !in failedEdits) failedEdits.remove(failedEdits.keys.first())
                 failedEdits[target] = failures
             }
-            val next = if (editing) " Read the affected source, then use a unique exact replace_text or corrected patch. For full replacement read the complete file first and use write_file(path,text). Do not repeat an unchanged failed call." else ""
+            val next = when {
+                name == "read_files_batch" -> " If the array is invalid, use individual read_file/read_lines calls for the requested files. Do not repeat an unchanged malformed batch."
+                name == "edit_files_batch" -> " Invalid arrays apply no changes. Use a structured array, or separate create_file/write_file/replace_text calls with valid arguments; never guess missing code. Do not repeat an unchanged failed batch."
+                editing -> " Read the affected source, then use a unique exact replace_text or corrected patch. For full replacement read the complete file first and use write_file(path,text). Do not repeat an unchanged failed call."
+                else -> ""
+            }
             "Tool failed [$name]: $reason.$next" + if (failures >= 3) " Repeated edit failure ($failures); switch editing method or report the precise blocker and continue independent files." else ""
         })
         if (name in writeTools) workspace.audit(project, "$taskId ${if (outcome.isSuccess) "ok" else "denied"} $name " +
@@ -324,7 +329,7 @@ class WorkspaceTools(
             "read_files_batch" -> {
                 val raw = argument("requests")
                 require(raw.length <= 12_000)
-                val items = json.parseToJsonElement(raw).jsonArray
+                val items = parseWorkspaceBatch(raw, "requests", allowReadClosure = true)
                 require(items.size in 1..8)
                 chargeBatch(items.size)
                 val perFile = minOf(4096, 12_288 / items.size)
@@ -374,7 +379,7 @@ class WorkspaceTools(
             "edit_files_batch" -> {
                 val raw = argument("edits")
                 require(raw.toByteArray().size <= 96_000) { "Batch exceeds 96 KB; split into logical groups" }
-                val items = json.parseToJsonElement(raw).jsonArray
+                val items = parseWorkspaceBatch(raw, "edits")
                 require(items.size in 1..12) { "Batch must contain 1–12 edits" }
                 chargeBatch(items.size)
                 val changes = linkedMapOf<String, Change>()
@@ -425,7 +430,7 @@ class WorkspaceTools(
             }
             "delete_files_batch" -> {
                 if (policy.mode != DevelopmentPolicy.MANUAL) check(policy.allowDelete) { "Deletion is outside the saved policy" }
-                val entries = json.parseToJsonElement(argument("paths")).jsonArray
+                val entries = parseWorkspaceBatch(argument("paths"), "paths")
                 require(entries.size in 1..20) { "Select 1–20 explicit regular files" }
                 chargeBatch(entries.size)
                 val paths = entries.map { entry ->

@@ -62,7 +62,8 @@ import androidx.compose.ui.unit.dp
 @Composable internal fun activityLabel(tool: String): String = when (tool) {
     "read_files_batch" -> t("Reading related files", "Dosyalar toplu okunuyor")
     "edit_files_batch" -> t("Applying grouped edits", "Dosyalar toplu düzenleniyor")
-    "read_file", "read_file_range" -> t("Reading file", "Dosya okunuyor")
+    "tool_catalog" -> t("Selecting additional tools", "Ek araçlar seçiliyor")
+    "read_file_cached", "read_lines", "read_file", "read_file_range" -> t("Reading file", "Dosya okunuyor")
     "list_files", "list_tree" -> t("Exploring project", "Proje taranıyor")
     "search_code", "search_files" -> t("Searching workspace", "Projede arama")
     "create_file", "write_file", "replace_text", "apply_patch" -> t("Editing code", "Kod düzenleme")
@@ -124,7 +125,8 @@ import androidx.compose.ui.unit.dp
         }
         if (opened) {
             if (activity.target.isNotBlank()) Text(activity.target, color = muted, style = MaterialTheme.typography.labelSmall)
-            if (activity.summary.isNotBlank()) Text(activity.summary, style = MaterialTheme.typography.bodySmall)
+            if (activity.elapsed > 0) Text(t("${activity.elapsed} ms · local tool duration", "${activity.elapsed} ms · yerel araç süresi"), color = muted, style = MaterialTheme.typography.labelSmall)
+            if (activity.summary.isNotBlank() && !activity.detail.startsWith(activity.summary)) Text(activity.summary, style = MaterialTheme.typography.bodySmall)
             if (activity.detail.isNotBlank()) SelectionContainer { Text(activity.detail, fontFamily = mono, style = MaterialTheme.typography.bodySmall) }
         }
     }
