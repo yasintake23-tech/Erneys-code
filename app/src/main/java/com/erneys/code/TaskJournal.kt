@@ -2,6 +2,9 @@ package com.erneys.code
 
 import kotlinx.serialization.Serializable
 
+@Serializable
+internal data class ContinuationOwnership(val head: String = "", val files: Map<String, String> = emptyMap())
+
 /** Private recovery metadata only. No keys, raw prompts, source text, or approval replay. */
 @Serializable
 internal data class TaskJournal(
@@ -21,7 +24,12 @@ internal data class TaskJournal(
     val output: Long? = null,
     val pendingOperation: String = "",
     val receipts: List<String> = emptyList(),
-    val phase: String = "starting"
+    val phase: String = "starting",
+    val destination: String = "",
+    val model: String = "",
+    val account: String = "",
+    val goalSequence: Long = 0,
+    val ownership: ContinuationOwnership = ContinuationOwnership()
 ) {
     fun before(tool: String): TaskJournal = copy(pendingOperation = tool, phase = "executing")
     fun after(tool: String, ok: Boolean, receipt: String?): TaskJournal = copy(
@@ -29,6 +37,11 @@ internal data class TaskJournal(
         receipts = if (ok && receipt != null) (receipts + ("$tool · " + receipt.take(700))).takeLast(12) else receipts
     )
     fun timeLeft(now: Long): Long = if (expiresAt > now) expiresAt - now else 0L
+    fun matchesContinuation(project: String, conversation: String, repository: String, branch: String,
+                            profileId: String, destination: String, model: String, account: String): Boolean =
+        this.project == project && this.conversation == conversation && this.repository == repository && this.branch == branch &&
+            this.profileId == profileId && this.destination.isNotBlank() && this.destination == destination &&
+            this.model == model && this.account == account && phase in setOf("resumable", "interrupted")
 }
 
 /** Bounded thread reuse; policy and scope are part of the stored key. */

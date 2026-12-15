@@ -11,10 +11,16 @@
  
  pub struct ResponsesClient<T: HttpTransport, A: AuthProvider> {
      session: EndpointSession<T, A>,
-@@ -139,6 +143,32 @@
+@@ -139,6 +143,38 @@
          compression: Compression,
          turn_state: Option<Arc<OnceLock<String>>>,
      ) -> Result<ResponseStream, ApiError> {
++        #[cfg(target_os = "android")]
++        let body = {
++            let mut body = body;
++            android_chat::compact_request(&mut body);
++            body
++        };
 +        #[cfg(target_os = "android")]
 +        if std::env::var_os("ERNEYS_CHAT_COMPLETIONS").is_some() ||
 +            std::env::var_os("ERNEYS_ANTHROPIC_MESSAGES").is_some() {

@@ -75,6 +75,7 @@ interface IdeDao {
     @Query("SELECT * FROM conversations ORDER BY pinned DESC, created DESC") fun conversations(): Flow<List<Conversation>>
     @Query("SELECT * FROM messages WHERE conversationId = :id ORDER BY sequence") fun messages(id: String): Flow<List<Message>>
     @Query("SELECT * FROM messages WHERE conversationId = :id ORDER BY sequence DESC LIMIT 80") suspend fun tail(id: String): List<Message>
+    @Query("SELECT * FROM messages WHERE conversationId = :id AND sequence = :sequence LIMIT 1") suspend fun messageAt(id: String, sequence: Long): Message?
     @Query("SELECT * FROM usage ORDER BY timestamp DESC") fun allUsage(): Flow<List<Usage>>
     @Query("SELECT COALESCE(SUM(usd), 0) FROM usage WHERE timestamp >= :since AND profileId = :profile") suspend fun spend(since: Long, profile: String): Double
     @Upsert suspend fun save(conversation: Conversation)

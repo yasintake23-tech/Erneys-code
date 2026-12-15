@@ -1548,10 +1548,22 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         check(conversation.project == name) { "Conversation belongs to a different workspace" }
         val history = dao.tail(conversation.id).asReversed()
         val earlier = selectContext(history, minOf(3200L, settings.context.toLong() / 5), prompt)
-        // A short continuation must carry the previous real user goal, not just the assistant's last failure.
-        val previousGoal = if (isAgentContinuation(prompt)) history.asReversed()
-            .firstOrNull { it.role == "user" && !isAgentContinuation(it.body) }
-            ?.let { boundedContextPart(it, minOf(1200L, settings.context.toLong() / 8)) }.orEmpty() else ""
+        val actualBranch = runCatching { LocalGit(workspace.root(name)).currentBranch() }.getOrDefault(branch.value)
+        val continuing = isAgentContinuation(prompt) || existingUser
+        val candidateResume = if (continuing) backgroundTasks?.resumeFor(name, conversation.id,
+            association.value?.slug.orEmpty(), actualBranch, profile.id, profile.destination(), settings.model,
+            gitAccount.value?.login.orEmpty()) else null
+        val savedGoal = candidateResume?.goalSequence?.takeIf { it > 0L }
+            ?.let { dao.messageAt(conversation.id, it) }?.takeIf { it.role == "user" }
+        val resumeRecord = candidateResume?.takeIf { savedGoal != null &&
+            (isAgentContinuation(prompt) || existingUser && savedGoal.body == prompt) }
+        val previousGoalMessage = if (isAgentContinuation(prompt)) {
+            savedGoal?.takeIf { resumeRecord != null }
+                ?: history.asReversed().firstOrNull { it.role == "user" && !isAgentContinuation(it.body) }
+        } else null
+        // Only a scoped, explicit continuation of the recorded goal can carry prior delivery intent.
+        val deliveryGoal = if (resumeRecord != null && isAgentContinuation(prompt)) savedGoal?.body ?: prompt else prompt
+        val previousGoal = previousGoalMessage?.let { boundedContextPart(it, minOf(2400L, settings.context.toLong() / 5)) }.orEmpty()
         val priorReport = history.asReversed().asSequence().filter { it.role == "assistant" }
             .take(8).mapNotNull { runCatching { reportStore.read(it) }.getOrNull() }.firstOrNull()
         val priorReceipts = priorReport?.let { report ->
@@ -1574,11 +1586,12 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         agentState.value = "running"
         agentLive.value = true
         agentUsage.value = Tokens()
-        if (!existingUser) {
-            dao.append(Message(conversation.id, "user", prompt, attachments = json.encodeToString(attachments), execution = mode.name))
+        val userSequence = if (!existingUser) {
+            val sequence = dao.append(Message(conversation.id, "user", prompt, attachments = json.encodeToString(attachments), execution = mode.name))
             pendingAttachments.update { it - attachments.toSet() }
             saveAttachmentDraft()
-        }
+            sequence
+        } else history.lastOrNull { it.role == "user" && it.body == prompt }?.sequence ?: 0L
         lastRequest = {
             if (active.value?.id == conversation.id && project.value == name &&
                 allProfiles.value.any { it.id == profile.id && it.destination() == profile.destination() && it.settings.model == profile.settings.model })
@@ -1602,9 +1615,10 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 downloaded.value = file
                 file.length()
             }, publicWeb = publicWeb, showWebPage = { browserPage.value = it },
-            saveWebFile = { url, filename -> saveWebDownload(url, filename, taskContext) }, deadline = deadline, remainingBudget = { clock.remaining() }, explicitExistingPush = explicitPush(prompt), explicitExistingCommit = explicitGitWrite(prompt),
-            leanSchema = settings.usesQuotaGuard())
+            saveWebFile = { url, filename -> saveWebDownload(url, filename, taskContext) }, deadline = deadline, remainingBudget = { clock.remaining() }, explicitExistingPush = explicitPush(deliveryGoal), explicitExistingCommit = explicitGitWrite(deliveryGoal),
+            leanSchema = false) // Native adaptive selection starts from the complete policy-filtered registry.
         toolHost.mode = mode
+        val adopted = resumeRecord?.takeIf { it.pendingOperation.isBlank() }?.let { toolHost.adoptContinuation(it.ownership) } ?: 0
         val daily = dao.spend(startOfDay(), profile.id)
         val estimatePerCall = enforceBudget(settings, settings.context.toLong(), costFor(profile), daily)
         val spendingRoom = listOfNotNull(settings.sessionLimit?.minus(costFor(profile)), settings.dailyLimit?.minus(daily)).minOrNull()
@@ -1616,7 +1630,10 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             check(manager.checkpoint { it.copy(conversation = conversation.id, repository = association.value?.slug.orEmpty(),
                 branch = runCatching { LocalGit(workspace.root(name)).currentBranch() }.getOrDefault(""),
                 profileId = profile.id, mode = mode.name, baseline = runCatching { LocalGit(workspace.root(name)).head() }.getOrDefault(""),
-                expiresAt = System.currentTimeMillis() + clock.remaining(), requestsLimit = safeRequests, phase = "running") }) {
+                expiresAt = System.currentTimeMillis() + clock.remaining(), requestsLimit = safeRequests, phase = "running",
+                destination = profile.destination(), model = settings.model, account = gitAccount.value?.login.orEmpty(),
+                goalSequence = savedGoal?.sequence?.takeIf { resumeRecord != null } ?: previousGoalMessage?.sequence ?: userSequence,
+                ownership = toolHost.continuationOwnership()) }) {
                 "Unable to persist task checkpoint"
             }
         }
@@ -1668,7 +1685,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                         executionNarrative.value = if (ok) localized("Completed $tool", "$tool tamamlandı") + " · " + summary.take(180)
                             else localized("Tool needs correction", "Araç düzeltme gerektiriyor") + " · " + summary.take(180)
                         if (journalMutation(tool)) backgroundTasks?.let { manager ->
-                            if (!manager.checkpoint { it.after(receiptTool, ok, receipt).copy(input = agentUsage.value.input, output = agentUsage.value.output) }) {
+                            if (!manager.checkpoint { it.after(receiptTool, ok, receipt).copy(input = agentUsage.value.input, output = agentUsage.value.output,
+                                ownership = toolHost.continuationOwnership()) }) {
                                 manager.retainInterruption()
                                 error("Mutation result could not be persisted; review actual repository state")
                             }
@@ -1760,9 +1778,15 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                     val currentBranch = runCatching { LocalGit(workspace.root(name)).currentBranch() }.getOrDefault(branch.value)
                     val location = "Current workspace: $name; repository: ${association.value?.slug ?: "local"}; checked-out branch: $currentBranch. Verify using git_branch when asked."
                     val continuation = if (existingUser || reuseHistory || prompt.contains("devam", true)) "Continue using conversation context and previous verified receipts as historical evidence only. Check current branch, HEAD and dirty diff before any side effect. Do not replay commits, pushes or CI dispatches automatically. " else ""
-                    val receiptContext = redact(priorReceipts, listOf(secret.key, vault.get("github")) + secret.headers.values)
+                    val durableContext = resumeRecord?.let { record -> buildString {
+                        append("Previous interrupted task metadata; historical only, never replay: " + record.phase + "\n")
+                        append("Previously owned unchanged files recovered: $adopted\n")
+                        if (record.pendingOperation.isNotBlank()) append("Unconfirmed operation: " + record.pendingOperation + "; verify actual state.\n")
+                        record.receipts.takeLast(8).forEach { append(it).append('\n') }
+                    }.take(4500) }.orEmpty()
+                    val receiptContext = redact(priorReceipts + "\n" + durableContext, listOf(secret.key, vault.get("github")) + secret.headers.values)
                     return if (existing == null) "$allowed\n$location\n${continuation}Previous user goal (if continuing):\n$previousGoal\nProject notes:\n$memory\nRelevant conversation context:\n$earlier\nHistorical task receipts (not current authorization):\n$receiptContext\n\nUser request:\n$promptContext"
-                    else "$location\n${continuation}Previous user goal (if continuing):\n$previousGoal\nUser request:\n$promptContext"
+                    else "$location\n${continuation}Previous user goal (if continuing):\n$previousGoal\nHistorical receipts:\n$receiptContext\nUser request:\n$promptContext"
                 }
                 val turn = native.rpc.call("turn/start", buildJsonObject {
                     put("threadId", threadId)
@@ -1803,7 +1827,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                     }
                 }
                 if (agentState.value == "running") {
-                    val askedPush = mode == AgentMode.AGENT && explicitPush(prompt)
+                    val askedPush = mode == AgentMode.AGENT && explicitPush(deliveryGoal)
                     agentState.value = if (askedPush && verifiedGit.value.none { it.startsWith("git_push ·") }) "unverified" else "completed"
                 }
                 true
@@ -1823,6 +1847,10 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             if (runtime === native) runtime = null
             changes.value = synchronized(toolHost) { toolHost.proposals.values.toList() }
             withContext(NonCancellable) {
+                backgroundTasks?.let { manager ->
+                    if (!manager.checkpoint { record -> record.copy(phase = if (agentState.value == "completed") "completed" else "resumable",
+                        ownership = toolHost.continuationOwnership()) }) manager.retainInterruption()
+                }
                 val receiptNote = if (agentState.value == "unverified") "\n\n" + localized("ERNEYS verification: no successful push receipt was received.", "ERNEYS doğrulaması: başarılı push kaydı alınmadı.") else ""
                 val terminalNote = when (agentState.value) {
                     "timed_out", "cancelled", "failed" -> {

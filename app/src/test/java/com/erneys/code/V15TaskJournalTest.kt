@@ -35,4 +35,12 @@ class V15TaskJournalTest {
         assertTrue(journalMutation("git_push"))
         assertFalse(journalMutation("read_lines"))
     }
+    @Test fun continuationIsBoundToOriginalDestinationAndScope() {
+        val record = TaskJournal("id", "project", "work", "chat", 1L, repository = "owner/repo",
+            profileId = "profile", phase = "resumable", destination = "destination", model = "model", account = "owner")
+        assertTrue(record.matchesContinuation("project", "chat", "owner/repo", "work", "profile", "destination", "model", "owner"))
+        assertFalse(record.matchesContinuation("project", "chat", "owner/repo", "main", "profile", "destination", "model", "owner"))
+        assertFalse(record.matchesContinuation("project", "chat", "owner/repo", "work", "profile", "different", "model", "owner"))
+        assertFalse(record.copy(phase = "completed").matchesContinuation("project", "chat", "owner/repo", "work", "profile", "destination", "model", "owner"))
+    }
 }

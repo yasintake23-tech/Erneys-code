@@ -54,6 +54,95 @@ fn text_parts(parts: &Value) -> Result<String, ApiError> {
         .map(|parts| parts.join("\n"))
 }
 
+// The full policy-filtered registry stays in the native thread. Only the wire copy is changed.
+// No user/system message, mutation result, Git receipt or stored rollout is modified.
+pub(super) fn compact_request(body: &mut Value) {
+    let budget = std::env::var("ERNEYS_CONTEXT_BUDGET").ok()
+        .and_then(|s| s.parse::<usize>().ok()).unwrap_or(16000);
+    compact_workspace_request(body, budget);
+}
+
+fn compact_workspace_request(body: &mut Value, budget: usize) {
+    let Some(tools) = body["tools"].as_array() else { return; };
+    if !tools.iter().any(|tool| tool["name"] == "tool_catalog") { return; }
+    let core = ["tool_catalog", "workspace_permissions", "list_files", "list_tree", "read_file",
+        "read_file_cached", "read_files_batch", "read_lines", "search_matches", "git_status",
+        "git_branch", "terminal", "create_file", "write_file", "replace_text", "apply_patch",
+        "edit_files_batch", "git_stage", "git_stage_all", "git_commit", "git_push", "git_deliver"];
+    let mut selected: HashSet<String> = core.iter().map(|name| (*name).to_owned()).collect();
+    if budget <= 12000 {
+        for alias in ["list_files", "git_branch", "git_stage", "git_stage_all", "apply_patch"] {
+            selected.remove(alias);
+        }
+    }
+    if budget >= 24000 {
+        selected.extend(["file_info", "git_diff", "git_log", "search_files", "github_workflow_runs",
+            "github_workflow_jobs", "github_job_logs"].iter().map(|name| (*name).to_owned()));
+    }
+    let Some(items) = body["input"].as_array() else { return; };
+    for item in items {
+        if item["type"] == "function_call" && item["name"] == "tool_catalog" {
+            if let Ok(args) = serde_json::from_str::<Value>(value_str(&item["arguments"])) {
+                selected.extend(value_str(&args["names"]).split(',').map(str::trim)
+                    .filter(|name| !name.is_empty()).take(8).map(str::to_owned));
+            }
+        }
+    }
+    // Preserve definitions for recently used tools. Catalog expansion is scoped to actual registered tools.
+    for item in items.iter().rev().filter(|item| item["type"] == "function_call").take(6) {
+        selected.insert(value_str(&item["name"]).to_owned());
+    }
+    let filtered: Vec<Value> = tools.iter().filter(|tool| tool["type"] != "function" ||
+        selected.contains(value_str(&tool["name"]))).cloned().collect();
+    body["tools"] = json!(filtered);
+
+    let Some(items) = body["input"].as_array_mut() else { return; };
+    let read_names = ["read_file", "read_file_range", "read_lines", "list_files", "list_tree",
+        "search_matches", "search_code", "search_files", "read_file_cached", "read_files_batch"];
+    let mut reads: HashMap<String, (String, String)> = HashMap::new();
+    for item in items.iter() {
+        if item["type"] != "function_call" || !read_names.contains(&value_str(&item["name"])) { continue; }
+        let arguments = value_str(&item["arguments"]);
+        let lower = arguments.to_ascii_lowercase();
+        // Keep project instructions and receipt-bearing reads intact.
+        if lower.contains("agents.md") || lower.contains("readme") || lower.contains("instructions") ||
+            lower.contains("known_receipt") { continue; }
+        reads.insert(value_str(&item["call_id"]).to_owned(), (value_str(&item["name"]).to_owned(), arguments.to_owned()));
+    }
+    let mut retained = HashSet::new();
+    let mut kept_bytes = 0usize;
+    let mut kept_pages = 0usize;
+    let source_budget = budget.saturating_mul(2).clamp(4096, 64000);
+    // Work backwards: the latest exact source copy is always retained.
+    for item in items.iter_mut().rev() {
+        if item["type"] != "function_call_output" { continue; }
+        let id = value_str(&item["call_id"]);
+        let Some((name, args)) = reads.get(id) else { continue; };
+        let Ok(content) = text_parts(&item["output"]) else { continue; };
+        if content.len() < 256 || content.contains("Tool failed") ||
+            content.contains("\"success\":false") { continue; }
+        let key = (name.clone(), args.clone(), content.clone());
+        let duplicate = retained.contains(&key);
+        // A conditional receipt may refer to a unique full page. Only deduplicate exact receipt pages.
+        let receipt_page = name == "read_file_cached" || name == "read_files_batch" || content.contains("receipt");
+        let omit = duplicate || !receipt_page && kept_pages >= 2 && kept_bytes.saturating_add(content.len()) > source_budget;
+        if !omit {
+            kept_bytes = kept_bytes.saturating_add(content.len());
+            kept_pages += 1;
+            retained.insert(key);
+            continue;
+        }
+        let note = if duplicate {
+            "[Repeated read result: an identical full result occurs later in this request. Use that copy.]"
+        } else {
+            "[Older read result omitted from wire context. Re-read the original path/range if needed; this is not a mutation receipt.]"
+        };
+        item["output"] = if item["output"].is_string() { json!(note) } else {
+            json!([{"type":"input_text","text":note}])
+        };
+    }
+}
+
 pub(super) fn request(body: &Value, token_parameter: &str, report_usage: bool) -> Result<Value, ApiError> {
     let mut messages = Vec::new();
     if let Some(instructions) = body["instructions"].as_str().filter(|text| !text.is_empty()) {
@@ -451,6 +540,54 @@ mod tests {
             "prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":60
         }}).to_string()).unwrap();
         assert_eq!(state.usage.unwrap().cached_input_tokens, 0);
+    }
+
+    #[test]
+    fn adaptive_context_keeps_unique_receipts_and_does_not_touch_other_requests() {
+        let call = |id: &str, name: &str| json!({"type":"function_call","call_id":id,"name":name,"arguments":"{}"});
+        let result = |id: &str, text: &str| json!({"type":"function_call_output","call_id":id,"output":text});
+        let source = "source ".repeat(3000);
+        let receipt = format!("receipt: unique page {}", "source ".repeat(3000));
+        let mut body = json!({"tools":[{"type":"function","name":"tool_catalog"},{"type":"function","name":"git_log"}],
+            "input":[call("r","read_file_cached"),result("r",&receipt),call("a","read_file"),result("a",&source),
+                call("b","read_lines"),result("b",&source),call("c","list_tree"),result("c",&source)]});
+        let original = body.clone();
+        compact_workspace_request(&mut body, 8000);
+        assert_eq!(body["input"][1], original["input"][1]);
+        assert!(value_str(&body["input"][3]["output"]).contains("Older read result"));
+        let mut wide = original.clone();
+        compact_workspace_request(&mut wide, 32000);
+        assert!(wide["tools"].as_array().unwrap().iter().any(|t| t["name"] == "git_log"));
+        let mut no_catalog = original;
+        no_catalog["tools"] = json!([{"type":"function","name":"git_log"}]);
+        let before = no_catalog.clone();
+        compact_workspace_request(&mut no_catalog, 8000);
+        assert_eq!(no_catalog, before);
+    }
+
+    #[test]
+    fn adaptive_wire_context_preserves_user_and_mutation_receipts() {
+        let tool = |name: &str| json!({"type":"function","name":name,"parameters":{"type":"object"}});
+        let call = |id: &str, name: &str, args: &str| json!({"type":"function_call","call_id":id,"name":name,"arguments":args});
+        let result = |id: &str, text: &str| json!({"type":"function_call_output","call_id":id,"output":text});
+        let source = "source line ".repeat(500);
+        let mut body = json!({"tools":[tool("tool_catalog"),tool("read_file"),tool("git_commit"),tool("github_job_logs"),tool("web_open")],
+            "input":[{"type":"message","role":"user","content":[{"text":"Keep every requirement"}]},
+                call("a","read_file","{\"path\":\"a.kt\"}"),result("a",&source),
+                call("b","read_file","{\"path\":\"a.kt\"}"),result("b",&source),
+                call("c","git_commit","{}"),result("c","verified commit SHA"),
+                call("d","tool_catalog","{\"names\":\"github_job_logs,not_registered\"}"),result("d","catalog")]});
+        let before = body.clone();
+        compact_workspace_request(&mut body, 8000);
+        assert_eq!(body["input"][0], before["input"][0]);
+        assert_eq!(body["input"][4], before["input"][4]);
+        assert_eq!(body["input"][6], before["input"][6]);
+        assert!(value_str(&body["input"][2]["output"]).contains("Repeated read"));
+        assert!(body["tools"].as_array().unwrap().iter().any(|t| t["name"] == "github_job_logs"));
+        assert!(!body["tools"].as_array().unwrap().iter().any(|t| t["name"] == "web_open" || t["name"] == "not_registered"));
+        let chat = request(&body, "max_tokens", false).unwrap();
+        assert!(chat["messages"].as_array().unwrap().iter().any(|m| m["content"] == "verified commit SHA"));
+        assert!(messages_request(&body).is_ok());
     }
 
     #[test]

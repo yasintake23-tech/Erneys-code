@@ -112,6 +112,32 @@ class V15ScopedAutonomyTest {
         assertTrue(ok(call(reviewed, "git_commit", "message" to "Reviewed staged files")))
         assertEquals(2, reviews)
         assertTrue(ok(call(reviewed, "git_push")))
+
+        val interrupted = WorkspaceTools(ws, "demo", emptyList(), policy, identity = GitHubAccount("fixture", ""), controlledRemote = remote)
+        interrupted.mode = AgentMode.AGENT
+        assertTrue(ok(call(interrupted, "write_file", "path" to "a.txt", "text" to "recover this")))
+        val snapshot = interrupted.continuationOwnership()
+        assertTrue("a.txt" in snapshot.files)
+        val recovered = WorkspaceTools(ws, "demo", emptyList(), policy, identity = GitHubAccount("fixture", ""), controlledRemote = remote)
+        recovered.mode = AgentMode.AGENT
+        assertEquals(1, recovered.adoptContinuation(snapshot))
+        assertTrue(ok(call(recovered, "git_stage_all")))
+        assertTrue(ok(call(recovered, "git_commit", "message" to "Resume")))
+        assertTrue(ok(call(recovered, "git_push")))
+        val stale = WorkspaceTools(ws, "demo", emptyList(), policy, identity = GitHubAccount("fixture", ""), controlledRemote = remote)
+        stale.mode = AgentMode.AGENT
+        assertEquals(0, stale.adoptContinuation(snapshot))
         Git.open(remote).use { assertEquals(LocalGit(root).head(), it.repository.resolve("refs/heads/work").name()) }
+    }
+    @Test fun catalogDoesNotExpandAuthorization() {
+        val ws = Workspace(temp.newFolder(), temp.newFolder())
+        ws.create("catalog")
+        val readOnly = WorkspaceTools(ws, "catalog", emptyList())
+        val result = call(readOnly, "tool_catalog", "names" to "read_file,git_push,write_file")
+        assertTrue(ok(result))
+        val catalog = json.parseToJsonElement(result.arr("contentItems").single().jsonObject.str("text")).jsonObject
+        assertEquals(listOf("read_file"), catalog.arr("requested").map { it.jsonPrimitive.content })
+        assertTrue(catalog.arr("unavailable").any { it.jsonPrimitive.content == "git_push" })
+        assertFalse(ok(call(readOnly, "write_file", "path" to "a.txt", "text" to "denied")))
     }
 }

@@ -20,6 +20,7 @@ internal data class BackgroundLease(
 /** Single task lease and durable interruption marker. No prompts, tokens or credentials are stored. */
 internal class BackgroundTaskController(private val context: Context) {
     private val store = context.getSharedPreferences("background-task-v1", Context.MODE_PRIVATE)
+    private val continuationStore = context.getSharedPreferences("agent-continuation-v1", Context.MODE_PRIVATE)
     private val gate = Any()
     val active = MutableStateFlow<BackgroundLease?>(null)
     private fun readJournal(): TaskJournal? {
@@ -72,6 +73,18 @@ internal class BackgroundTaskController(private val context: Context) {
         saved
     }
 
+    private fun continuation(): TaskJournal? = runCatching {
+        continuationStore.getString("last", null)?.let { json.decodeFromString<TaskJournal>(it) }
+    }.getOrNull()
+
+    private fun saveContinuation(record: TaskJournal): Boolean =
+        continuationStore.edit().putString("last", json.encodeToString(record)).commit()
+
+    fun resumeFor(project: String, conversation: String, repository: String, branch: String,
+                  profileId: String, destination: String, model: String, account: String): TaskJournal? = synchronized(gate) {
+        continuation()?.takeIf { it.matchesContinuation(project, conversation, repository, branch, profileId, destination, model, account) }
+    }
+
     fun retainInterruption() = synchronized(gate) {
         currentJournal?.let { recovery.value = it.copy(phase = "interrupted") }
     }
@@ -79,6 +92,13 @@ internal class BackgroundTaskController(private val context: Context) {
     fun release(lease: BackgroundLease) = synchronized(gate) {
         if (active.value?.id != lease.id) return@synchronized
         currentJournal?.takeIf { it.pendingOperation.isNotBlank() }?.let { recovery.value = it.copy(phase = "interrupted") }
+        currentJournal?.let { record ->
+            if (record.phase == "resumable" && recovery.value == null) {
+                if (!saveContinuation(record)) recovery.value = record.copy(phase = "interrupted")
+            } else if (record.phase == "completed" && continuation()?.conversation == record.conversation) {
+                continuationStore.edit().remove("last").commit()
+            }
+        }
         if (store.getString("active_id", null) == lease.id && recovery.value == null) {
             if (!store.edit().clear().commit()) recovery.value = currentJournal ?: readJournal()
         }
@@ -88,6 +108,8 @@ internal class BackgroundTaskController(private val context: Context) {
 
     fun acknowledgeRecovery(): Boolean = synchronized(gate) {
         if (active.value != null) return@synchronized false
+        val reviewed = recovery.value
+        if (reviewed != null && !saveContinuation(reviewed.copy(phase = "interrupted"))) return@synchronized false
         if (!store.edit().clear().commit()) return@synchronized false
         recovery.value = null
         true

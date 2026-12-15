@@ -10,6 +10,7 @@ import kotlin.coroutines.EmptyCoroutineContext
 
 private data class ToolSpec(val name: String, val summary: String, val required: List<String> = emptyList(), val optional: List<String> = emptyList())
 private val tools = listOf(
+    ToolSpec("tool_catalog", "List permitted tools, or request additional tool definitions for the next model request. names is a comma-separated list of up to 8 exact tool names.", optional = listOf("names")),
     ToolSpec("list_files", "List a workspace directory (relative path, empty for root) with a continuation cursor", listOf("path"), listOf("cursor")),
     ToolSpec("list_tree", "List descendant paths with a continuation cursor", listOf("path"), listOf("cursor")),
     ToolSpec("read_file", "Read a UTF-8 file page; large files report next byte offset", listOf("path"), listOf("bytes")),
@@ -122,8 +123,7 @@ class WorkspaceTools(
         }
     }
 
-    fun schema() = buildJsonArray {
-        tools.filter { tool ->
+    private fun permittedTools() = tools.filter { tool ->
             (mode == AgentMode.AGENT || tool.name !in writeTools) &&
             (policy.allowCi || !tool.name.startsWith("github_")) &&
             (!tool.name.startsWith("web_") || policy.allowWeb && publicWeb != null && approve != null) &&
@@ -137,7 +137,10 @@ class WorkspaceTools(
             (policy.allowDelete || policy.mode == DevelopmentPolicy.MANUAL || tool.name !in setOf("delete_file", "delete_files_batch", "rename_file", "move_file")) &&
             (!compact || tool.name !in setOf("rename_file", "propose_file")) &&
             (!leanSchema || tool.name !in setOf("search_code", "read_file_range"))
-        }.forEach { tool -> addJsonObject {
+        }
+
+    fun schema() = buildJsonArray {
+        permittedTools().forEach { tool -> addJsonObject {
             put("name", tool.name)
             put("description", tool.summary)
             putJsonObject("inputSchema") {
@@ -229,6 +232,17 @@ class WorkspaceTools(
         fun write(relative: String, after: String?): String = apply(listOf(Change(relative, before(relative), after)), context)
         val root = workspace.root(project)
         return when (name) {
+            "tool_catalog" -> {
+                val requested = args.str("names").split(",").map(String::trim).filter(String::isNotBlank).distinct()
+                require(requested.size <= 8) { "Request at most eight tools at once" }
+                val permitted = permittedTools().map { it.name }
+                buildJsonObject {
+                    putJsonArray("available") { permitted.forEach { add(it) } }
+                    putJsonArray("requested") { requested.filter { it in permitted }.forEach { add(it) } }
+                    putJsonArray("unavailable") { requested.filter { it !in permitted }.forEach { add(it) } }
+                    put("note", "Requested permitted definitions are eligible on the next native model request. Existing scope and approvals still apply.")
+                }.toString()
+            }
             "list_files", "list_tree", "terminal_find_files" -> {
                 val dir = path()
                 val entries = if (name == "list_files") workspace.children(project, dir).asSequence() else
@@ -872,6 +886,36 @@ class WorkspaceTools(
             (controlledRemote != null || token.isNotBlank() && !policy.account.isBlank() && identity?.login == policy.account)) {
             "Git mutation requires autonomous access scoped to the authenticated origin"
         }
+    }
+
+    /** Save hashes, not source or approval tokens; verify all content again on continuation. */
+    @Synchronized internal fun continuationOwnership(): ContinuationOwnership {
+        val head = runCatching(git::head).getOrDefault("")
+        if (head.isBlank() || head != lastCommit.ifBlank { baseline }) return ContinuationOwnership()
+        val dirty = runCatching(git::dirtyPaths).getOrDefault(emptySet())
+        val hashes = touched.entries.asSequence().filter { (path, value) ->
+            value != null && path in dirty && allowedPath(path, true) && !isWorkflowPath(path) && protect(path) == path
+        }.take(128).associate { (path, value) -> path to changeFingerprint(value!!) }
+        return ContinuationOwnership(head, hashes)
+    }
+
+    @Synchronized internal fun adoptContinuation(saved: ContinuationOwnership): Int {
+        if (mode != AgentMode.AGENT || !policy.allowExistingChanges || !policy.allowCommit ||
+            policy.mode != DevelopmentPolicy.AUTONOMOUS || saved.head.isBlank() || saved.head != baseline) return 0
+        assertScope(true)
+        val staged = git.stagedPaths()
+        var count = 0
+        saved.files.forEach { (path, fingerprint) ->
+            if (path !in originalDirty || !allowedPath(path, true) || isWorkflowPath(path) || hasOpenEdits(path)) return@forEach
+            if (path in staged && git.diff(path, false).isNotBlank()) return@forEach
+            val value = runCatching { workspace.read(project, path, editableBytes) }.getOrNull() ?: return@forEach
+            if (protect(value) != value || value.startsWith("version https://git-lfs.github.com/spec/v1") ||
+                changeFingerprint(value) != fingerprint || git.head() != saved.head) return@forEach
+            touched[path] = value
+            originalDirty = originalDirty - path
+            count++
+        }
+        return count
     }
 
     private fun validateTouched(path: String) {
