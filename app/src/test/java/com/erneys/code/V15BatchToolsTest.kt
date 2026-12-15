@@ -144,4 +144,56 @@ class V15BatchToolsTest {
         assertTrue(fastDemoInstructions(WorkspacePolicy(), false).contains("Manual mode queues proposals"))
         assertTrue(fastDemoInstructions(WorkspacePolicy(), true).contains("git_deliver"))
     }
+
+    @Test fun startupContextPreloadsExactFilesWithoutRemoteOrMutationAndPreservesBudget() {
+        val ws = Workspace(temp.newFolder(), temp.newFolder())
+        ws.create("demo")
+        ws.write("demo", "index.html", null, "<main>original</main>")
+        ws.write("demo", "app.js", null, "console.log('demo')")
+        ws.write("demo", ".env", null, "PRIVATE_SECRET=never_send")
+        ws.write("demo", "style.css", null, "body{color:white}")
+        val host = WorkspaceTools(ws, "demo", emptyList(), WorkspacePolicy(DevelopmentPolicy.TRUSTED))
+        host.mode = AgentMode.AGENT
+        val snap = requireNotNull(host.startupContext("film demo", 4000, kotlin.coroutines.EmptyCoroutineContext))
+        assertTrue(roughTokens(snap.toString()) <= 4000)
+        assertEquals("not_checked_local_snapshot", snap.child("permissions").str("remote_check"))
+        assertEquals(0, host.steps)
+        val files = snap.arr("complete_files").map { it.jsonObject }
+        assertEquals("<main>original</main>", files.single { it.str("path") == "index.html" }.str("text"))
+        assertFalse(snap.toString().contains("PRIVATE_SECRET"))
+        assertFalse(snap.toString().contains(".env"))
+        assertTrue(ws.checkpoints("demo").isEmpty())
+        assertNull(host.startupContext("demo", 100, kotlin.coroutines.EmptyCoroutineContext))
+    }
+
+    @Test fun stalePreloadedFullReplacementRequiresFreshRead() {
+        val ws = Workspace(temp.newFolder(), temp.newFolder())
+        ws.create("demo")
+        ws.write("demo", "index.html", null, "original")
+        val host = WorkspaceTools(ws, "demo", emptyList())
+        host.mode = AgentMode.AGENT
+        assertNotNull(host.startupContext("demo", 4000, kotlin.coroutines.EmptyCoroutineContext))
+        ws.write("demo", "index.html", "original", "external change")
+        fun invoke(tool: String, text: String? = null) = host.handle("item/tool/call", buildJsonObject {
+            put("tool", tool)
+            putJsonObject("arguments") { put("path", "index.html"); if (text != null) put("text", text) }
+        })
+        assertFalse(ok(invoke("write_file", "replacement")))
+        assertEquals("external change", ws.read("demo", "index.html"))
+        assertTrue(ok(invoke("read_file")))
+        assertTrue(ok(invoke("write_file", "replacement")))
+        assertEquals("external change", ws.read("demo", "index.html"))
+        assertEquals("replacement", host.proposals.getValue("index.html").after)
+    }
+
+    @Test fun startupBudgetReservesCapacityAndLargeProjectsAvoidUnrelatedSources() {
+        assertEquals(0L, startupContextBudget(8000, 4096, 2000))
+        assertTrue(startupContextBudget(32768, 4096, 3000) <= 6000)
+        val paths = startupSourcePaths(listOf("src/Other.kt", "src/Player.kt", "README.md", ".env", "dirty.js"),
+            setOf("dirty.js"), "Player fix", false)
+        assertEquals("dirty.js", paths.first())
+        assertTrue("src/Player.kt" in paths)
+        assertFalse("src/Other.kt" in paths)
+        assertFalse(".env" in paths)
+    }
 }

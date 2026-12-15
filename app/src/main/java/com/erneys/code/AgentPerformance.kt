@@ -135,3 +135,32 @@ internal fun fastDemoInstructions(policy: WorkspacePolicy, delivery: Boolean): S
     else append("Do not commit, push or start CI unless requested or genuinely required. ")
     append("Finish with a brief factual summary and verification limitations after implementation. Do not skip requested features to save tokens.")
 }
+
+
+/** Reserve most of the request window for instructions, conversation, tools and generation.
+ * Budget measured against the actual serialized snapshot, using the app's conservative estimator. */
+internal fun startupContextBudget(context: Int, output: Int, existingPromptTokens: Long): Long =
+    minOf(6000L, ((context - output).toLong() - existingPromptTokens - 3500L).coerceAtLeast(0L) / 2,
+        (context - output).coerceAtLeast(0).toLong() / 3)
+
+/** Dirty files first, then task matches and common project entry points. On small projects
+ * consider all ordinary source files; on large projects never preload unrelated bodies. */
+internal fun startupSourcePaths(paths: List<String>, dirty: Set<String>, goal: String, small: Boolean): List<String> {
+    val terms = Regex("[\\p{L}\\p{N}_]{4,}").findAll(goal.lowercase(java.util.Locale.ROOT))
+        .map { it.value }.distinct().take(24).toList()
+    val entry = setOf("agents.md", "readme.md", "package.json", "index.html", "style.css", "app.js",
+        "main.js", "build.gradle.kts", "cargo.toml", "pyproject.toml", "androidmanifest.xml")
+    val extensions = setOf("html", "css", "js", "mjs", "cjs", "ts", "tsx", "jsx", "json", "md", "kt", "kts",
+        "java", "cs", "rs", "py", "toml", "xml", "yaml", "yml", "go", "c", "cpp", "h", "vue", "svelte")
+    return paths.asSequence().filter { path ->
+        allowedPath(path, false) && allowedPath(path, true) &&
+            path.split('/').none { it.startsWith('.') } && path.substringAfterLast('.').lowercase() in extensions &&
+            !path.substringAfterLast('/').lowercase().let { it.endsWith(".lock") || it in setOf("package-lock.json", "credentials.json", "secrets.json") }
+    }.map { path ->
+        val lower = path.lowercase(java.util.Locale.ROOT)
+        val score = (if (path in dirty) 100 else 0) + terms.count { lower.contains(it) } * 10 +
+            (if (lower.substringAfterLast('/') in entry) 5 else 0)
+        path to score
+    }.filter { small || it.second > 0 }.sortedWith(compareByDescending<Pair<String, Int>> { it.second }
+        .thenBy { it.first.count { c -> c == '/' } }.thenBy { it.first }).take(12).map { it.first }.toList()
+}
