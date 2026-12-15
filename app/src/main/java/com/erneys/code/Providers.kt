@@ -612,7 +612,7 @@ internal fun events(protocol: Protocol, chunk: JsonObject, name: String, stream:
         Protocol.CHAT -> {
             chunk.arr("choices").firstOrNull()?.objectOrEmpty()?.let { text(it.obj(if (stream) "delta" else "message").str("content")) }
             val usage = chunk.obj("usage")
-            tokens(Tokens(usage.num("prompt_tokens"), usage.num("completion_tokens"), usage.obj("prompt_tokens_details").num("cached_tokens"),
+            tokens(Tokens(usage.num("prompt_tokens"), usage.num("completion_tokens"), usage.obj("prompt_tokens_details").num("cached_tokens") ?: usage.num("prompt_cache_hit_tokens"),
                 usage.obj("completion_tokens_details").num("reasoning_tokens")))
         }
         Protocol.MESSAGES -> {

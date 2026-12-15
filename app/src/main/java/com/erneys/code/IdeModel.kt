@@ -1548,6 +1548,10 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         check(conversation.project == name) { "Conversation belongs to a different workspace" }
         val history = dao.tail(conversation.id).asReversed()
         val earlier = selectContext(history, minOf(3200L, settings.context.toLong() / 5), prompt)
+        // A short continuation must carry the previous real user goal, not just the assistant's last failure.
+        val previousGoal = if (isAgentContinuation(prompt)) history.asReversed()
+            .firstOrNull { it.role == "user" && !isAgentContinuation(it.body) }
+            ?.let { boundedContextPart(it, minOf(1200L, settings.context.toLong() / 8)) }.orEmpty() else ""
         val priorReport = history.asReversed().asSequence().filter { it.role == "assistant" }
             .take(8).mapNotNull { runCatching { reportStore.read(it) }.getOrNull() }.firstOrNull()
         val priorReceipts = priorReport?.let { report ->
@@ -1598,7 +1602,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 downloaded.value = file
                 file.length()
             }, publicWeb = publicWeb, showWebPage = { browserPage.value = it },
-            saveWebFile = { url, filename -> saveWebDownload(url, filename, taskContext) }, deadline = deadline, remainingBudget = { clock.remaining() }, explicitExistingPush = explicitPush(prompt))
+            saveWebFile = { url, filename -> saveWebDownload(url, filename, taskContext) }, deadline = deadline, remainingBudget = { clock.remaining() }, explicitExistingPush = explicitPush(prompt), explicitExistingCommit = explicitGitWrite(prompt),
+            leanSchema = settings.usesQuotaGuard())
         toolHost.mode = mode
         val daily = dao.spend(startOfDay(), profile.id)
         val estimatePerCall = enforceBudget(settings, settings.context.toLong(), costFor(profile), daily)
@@ -1756,37 +1761,46 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                     val location = "Current workspace: $name; repository: ${association.value?.slug ?: "local"}; checked-out branch: $currentBranch. Verify using git_branch when asked."
                     val continuation = if (existingUser || reuseHistory || prompt.contains("devam", true)) "Continue using conversation context and previous verified receipts as historical evidence only. Check current branch, HEAD and dirty diff before any side effect. Do not replay commits, pushes or CI dispatches automatically. " else ""
                     val receiptContext = redact(priorReceipts, listOf(secret.key, vault.get("github")) + secret.headers.values)
-                    return if (existing == null) "$allowed\n$location\n${continuation}Project notes:\n$memory\nRelevant conversation context:\n$earlier\nHistorical task receipts (not current authorization):\n$receiptContext\n\nUser request:\n$promptContext"
-                    else "$allowed\n$location\n\n${continuation}User request:\n$promptContext"
+                    return if (existing == null) "$allowed\n$location\n${continuation}Previous user goal (if continuing):\n$previousGoal\nProject notes:\n$memory\nRelevant conversation context:\n$earlier\nHistorical task receipts (not current authorization):\n$receiptContext\n\nUser request:\n$promptContext"
+                    else "$location\n${continuation}Previous user goal (if continuing):\n$previousGoal\nUser request:\n$promptContext"
                 }
                 val turn = native.rpc.call("turn/start", buildJsonObject {
                     put("threadId", threadId)
                     putJsonArray("input") { addJsonObject { put("type", "text"); put("text", scopedPrompt()) } }
                 })
                 activeAgentTurn = turn.child("turn").str("id")
-                try {
-                    finished.await()
-                } catch (failure: ProviderFailure) {
-                    // Retry only an explicit provider tool-generation rejection, on the same native process
-                    // and clock/request budget. Preserve broker state and never replay an ambiguous mutation.
-                    val canRecover = failure.message.orEmpty().contains("Provider rejected tool generation", ignoreCase = true) &&
-                        clock.remaining() > 15_000L && safeRequests > 1 &&
-                        agentActivities.value.none { it.status == "running" } &&
-                        agentActivities.value.none { it.status == "failed" && journalMutation(it.tool) }
-                    if (!canRecover) throw failure
-                    executionNarrative.value = localized("Provider rejected tool generation; recovering once with simpler calls.", "Sağlayıcı araç üretimini reddetti; daha basit çağrılarla bir kez toparlanıyor.")
-                    agentActivities.update { (it + AgentActivity(id(), "agent_update", "", System.currentTimeMillis(), "completed",
-                        detail = executionNarrative.value)).takeLast(300) }
-                    finished = CompletableDeferred()
-                    val recovery = native.rpc.call("turn/start", buildJsonObject {
-                        put("threadId", threadId)
-                        putJsonArray("input") { addJsonObject {
-                            put("type", "text")
-                            put("text", "Continue the same user task from real current workspace state. Provider rejected tool generation. Use simple valid single tool calls or a small exact batch; check git_status before writes. Do not replay any completed mutation, commit, push, or dispatch. If explicit push remains pending, use git_deliver when available. Keep progress concise.")
-                        } }
-                    })
-                    activeAgentTurn = recovery.child("turn").str("id")
-                    finished.await()
+                var recoveryAttempts = 0
+                while (true) {
+                    try {
+                        finished.await()
+                        break
+                    } catch (failure: ProviderFailure) {
+                        val wait = agentRecoveryDelay(failure, recoveryAttempts)
+                        // Keep the same process, request budget, broker, task clock and completed receipts.
+                        // Ambiguous mutations are never replayed automatically.
+                        val safe = wait != null && recoveryAttempts < safeRequests - 1 &&
+                            clock.remaining() > wait + 5_000L &&
+                            agentActivities.value.none { it.status == "running" } &&
+                            agentActivities.value.none { it.status == "failed" && journalMutation(it.tool) }
+                        if (!safe || wait == null) throw failure
+                        recoveryAttempts++
+                        requestPhase.value = "model_wait"
+                        executionNarrative.value = localized("Provider temporarily unavailable. Retrying in ${wait / 1000}s; completed work is retained.",
+                            "Sağlayıcı geçici olarak yanıt vermiyor. ${wait / 1000} sn sonra devam edilecek; tamamlanan işler korunuyor.")
+                        agentActivities.update { (it + AgentActivity(id(), "agent_update", "", System.currentTimeMillis(), "completed",
+                            detail = executionNarrative.value)).takeLast(300) }
+                        delay(wait)
+                        taskContext.ensureActive()
+                        finished = CompletableDeferred()
+                        val recovery = native.rpc.call("turn/start", buildJsonObject {
+                            put("threadId", threadId)
+                            putJsonArray("input") { addJsonObject {
+                                put("type", "text")
+                                put("text", "Resume the original task using the current workspace and recorded results. Use simple valid single tool calls or a small exact batch. Inspect git_status before writes. Do not replay completed mutations, commits, pushes or dispatches. Correct invalid arguments instead of repeating them. Continue unfinished work; report actual receipts.")
+                            } }
+                        })
+                        activeAgentTurn = recovery.child("turn").str("id")
+                    }
                 }
                 if (agentState.value == "running") {
                     val askedPush = mode == AgentMode.AGENT && explicitPush(prompt)

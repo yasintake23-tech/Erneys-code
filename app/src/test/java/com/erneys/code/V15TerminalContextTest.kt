@@ -12,6 +12,8 @@ class V15TerminalContextTest {
         assertEquals("git_diff", parseProjectCommand("git diff -- src/a.kt").tool)
         assertTrue(runCatching { parseProjectCommand("cat a; rm b") }.isFailure)
         assertTrue(runCatching { parseProjectCommand("bash") }.isFailure)
+        assertEquals("terminal_find_files", parseProjectCommand("find . -type f -not -path './.git/*'").tool)
+        assertTrue(runCatching { parseProjectCommand("find . -type f -delete") }.isFailure)
     }
 
     @Test fun receiptMustMatchContentAndScope() {

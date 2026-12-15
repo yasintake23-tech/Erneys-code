@@ -49,7 +49,15 @@ internal fun parseProjectCommand(command: String, fallback: String = "", cursor:
         cmd == "tree" || cmd.startsWith("tree ") -> request("list_tree", "path" to pathAfter("tree"))
         cmd == "cat" || cmd.startsWith("cat ") -> request("read_file", "path" to pathAfter("cat"))
         cmd.startsWith("stat ") -> request("file_info", "path" to pathAfter("stat"))
-        cmd == "find" || cmd.startsWith("find ") -> request("search_files", "query" to pathAfter("find"))
+        cmd in setOf("find . -type f", "find . -type f -not -path './.git/*'", "find . -type f -not -path \"./.git/*\"") ->
+            request("terminal_find_files", "path" to "")
+        cmd == "find" || cmd.startsWith("find ") -> {
+            val query = pathAfter("find")
+            require(query.isNotBlank() && !query.startsWith("-") && !query.contains(" -")) {
+                "Use find NAME, find . -type f, or tree; arbitrary find expressions are not supported."
+            }
+            request("search_files", "query" to query)
+        }
         cmd.startsWith("grep ") || cmd.startsWith("rg ") -> request("search_matches", "query" to arg(cmd.substringAfter(' ')))
         cmd.startsWith("lines ") -> {
             val parts = cmd.removePrefix("lines ").split(' ', limit = 3)

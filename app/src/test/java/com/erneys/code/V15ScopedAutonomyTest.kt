@@ -95,6 +95,23 @@ class V15ScopedAutonomyTest {
         delivery.mode = AgentMode.AGENT
         assertTrue(ok(call(delivery, "git_deliver", "message" to "Deliver saved edit")))
         assertEquals(setOf("unrelated.txt"), LocalGit(root).dirtyPaths())
+        // Without a saved adoption grant, a direct explicit commit can review each staged file.
+        ws.write("demo", "a.txt", "delivery", "review me")
+        LocalGit(root).stagePaths(listOf("a.txt", "unrelated.txt"))
+        val noGrant = policy.copy(allowExistingChanges = false)
+        val denied = WorkspaceTools(ws, "demo", emptyList(), noGrant, identity = GitHubAccount("fixture", ""),
+            controlledRemote = remote, explicitExistingCommit = true, approve = { false })
+        denied.mode = AgentMode.AGENT
+        val beforeReview = LocalGit(root).head()
+        assertFalse(ok(call(denied, "git_commit", "message" to "Denied")))
+        assertEquals(beforeReview, LocalGit(root).head())
+        var reviews = 0
+        val reviewed = WorkspaceTools(ws, "demo", emptyList(), noGrant, identity = GitHubAccount("fixture", ""),
+            controlledRemote = remote, explicitExistingCommit = true, approve = { reviews++; true })
+        reviewed.mode = AgentMode.AGENT
+        assertTrue(ok(call(reviewed, "git_commit", "message" to "Reviewed staged files")))
+        assertEquals(2, reviews)
+        assertTrue(ok(call(reviewed, "git_push")))
         Git.open(remote).use { assertEquals(LocalGit(root).head(), it.repository.resolve("refs/heads/work").name()) }
     }
 }

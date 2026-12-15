@@ -60,5 +60,17 @@ class V15BatchToolsTest {
         val result = call(host, "read_files_batch", "requests", """[{"path":"a.txt","bytes":1024}]""")
         assertTrue(ok(result))
         assertTrue(result.toString().contains("final"))
+        fun entry(value: JsonObject) = json.parseToJsonElement(value.arr("contentItems").single().jsonObject.str("text"))
+            .jsonObject.arr("files").single().jsonObject
+        val receipt = entry(result).str("receipt")
+        val conditional = """[{"path":"a.txt","bytes":1024,"known_receipt":"$receipt"}]"""
+        val cached = entry(call(host, "read_files_batch", "requests", conditional))
+        assertTrue(cached["unchanged"]!!.jsonPrimitive.boolean)
+        assertFalse("page" in cached)
+        val changed = """[{"path":"a.txt","op":"replace","old":"final","text":"new final"}]"""
+        assertTrue(ok(call(host, "edit_files_batch", "edits", changed)))
+        val refreshed = entry(call(host, "read_files_batch", "requests", conditional))
+        assertFalse(refreshed["unchanged"]!!.jsonPrimitive.boolean)
+        assertTrue(refreshed.str("page").contains("new final"))
     }
 }

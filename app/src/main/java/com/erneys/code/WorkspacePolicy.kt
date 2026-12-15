@@ -95,7 +95,7 @@ internal fun routeObvious(prompt: String, hasProject: Boolean, previousMode: Age
     val text = prompt.trim().lowercase(java.util.Locale.forLanguageTag("tr"))
     if (text.isBlank()) return AutoAction.ASK
     if (Regex("^(hi|hello|hey|selam|merhaba|naber|nasılsın)[!?. ]*$").matches(text)) return AutoAction.ASK
-    if (Regex("^(başla|devam et|continue|go ahead|start|proceed)[!?. ]*$").matches(text)) {
+    if (isAgentContinuation(prompt) || Regex("^(başla|go ahead|start)[!?. ]*$").matches(text)) {
         return when (previousMode) {
             AgentMode.PLAN, AgentMode.AGENT -> AutoAction.AGENT
             AgentMode.REVIEW -> AutoAction.REVIEW

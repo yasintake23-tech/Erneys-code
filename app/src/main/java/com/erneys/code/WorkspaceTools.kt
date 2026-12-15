@@ -14,7 +14,7 @@ private val tools = listOf(
     ToolSpec("list_tree", "List descendant paths with a continuation cursor", listOf("path"), listOf("cursor")),
     ToolSpec("read_file", "Read a UTF-8 file page; large files report next byte offset", listOf("path"), listOf("bytes")),
     ToolSpec("read_file_range", "Read a UTF-8 file from a byte offset; use the returned next offset", listOf("path", "offset"), listOf("bytes")),
-    ToolSpec("read_files_batch", "Read up to 8 related file pages in ONE call. requests is a JSON array encoded as a string: [{\"path\":\"src/a.kt\",\"offset\":0,\"bytes\":2048}]. Combined output bounded; read more only where needed.", listOf("requests")),
+    ToolSpec("read_files_batch", "Read up to 8 related file pages in ONE call. requests is a JSON array encoded as a string: [{\"path\":\"src/a.kt\",\"offset\":0,\"bytes\":2048}]. Combined output bounded; pass known_receipt for a page already in current context; read more only where needed.", listOf("requests")),
     ToolSpec("read_file_cached", "Read a page with a content receipt. Supply known_receipt only if this exact page is already available in your current context; omit it to get full content.", listOf("path"), listOf("offset", "bytes", "known_receipt")),
     ToolSpec("read_lines", "Read numbered UTF-8 source lines from a 1-based start; bounded result", listOf("path", "start"), listOf("count")),
     ToolSpec("search_matches", "Find literal text/symbol matches with file paths and line numbers; optional path scope and pagination", listOf("query"), listOf("path", "cursor")),
@@ -89,7 +89,9 @@ class WorkspaceTools(
     private val saveWebFile: ((String, String) -> WebDownload)? = null,
     private val deadline: Long = taskDeadline(policy.minutes),
     private val remainingBudget: () -> Long = { remainingTaskMillis(deadline) },
-    private val explicitExistingPush: Boolean = false
+    private val explicitExistingPush: Boolean = false,
+    private val explicitExistingCommit: Boolean = explicitExistingPush,
+    private val leanSchema: Boolean = false
 ) {
     var mode: AgentMode = AgentMode.ASK
     var steps = 0
@@ -133,7 +135,8 @@ class WorkspaceTools(
             (policy.allowPush || tool.name !in setOf("git_push", "git_deliver")) &&
             (explicitExistingPush || tool.name != "git_deliver") &&
             (policy.allowDelete || policy.mode == DevelopmentPolicy.MANUAL || tool.name !in setOf("delete_file", "delete_files_batch", "rename_file", "move_file")) &&
-            (!compact || tool.name !in setOf("rename_file", "propose_file"))
+            (!compact || tool.name !in setOf("rename_file", "propose_file")) &&
+            (!leanSchema || tool.name !in setOf("search_code", "read_file_range"))
         }.forEach { tool -> addJsonObject {
             put("name", tool.name)
             put("description", tool.summary)
@@ -226,13 +229,13 @@ class WorkspaceTools(
         fun write(relative: String, after: String?): String = apply(listOf(Change(relative, before(relative), after)), context)
         val root = workspace.root(project)
         return when (name) {
-            "list_files", "list_tree" -> {
+            "list_files", "list_tree", "terminal_find_files" -> {
                 val dir = path()
                 val entries = if (name == "list_files") workspace.children(project, dir).asSequence() else
                     workspace.scan(project, Int.MAX_VALUE).filter { it.relativeTo(root).invariantSeparatorsPath.let {
                         relative -> dir.isEmpty() || relative.startsWith("$dir/")
                     } }
-                resultPage(entries.filter { allowedPath(it.relativeTo(root).invariantSeparatorsPath, false) }
+                resultPage(entries.filter { (name != "terminal_find_files" || it.isFile) && allowedPath(it.relativeTo(root).invariantSeparatorsPath, false) }
                     .map { it.relativeTo(root).invariantSeparatorsPath + if (it.isDirectory) "/" else "" }, cursor())
             }
             "search_files", "search_code" -> {
@@ -322,7 +325,13 @@ class WorkspaceTools(
                             val bytes = spec.str("bytes").ifBlank { "$perFile" }.toInt().coerceIn(256, perFile)
                             val result = if (relative in proposals) sliceText(read(relative), offset, bytes)
                                 else readRange(workspace.resolve(project, relative), offset, bytes)
-                            addJsonObject { put("path", relative); put("page", protect(result)) }
+                            val safePage = protect(result)
+                            val scope = "$project:${runCatching(git::currentBranch).getOrDefault("")}:${runCatching(git::head).getOrDefault("")}:$relative:$offset:$bytes"
+                            val (receipt, hit) = readReceipts.unchanged(scope, safePage, spec.str("known_receipt").ifBlank { null })
+                            addJsonObject {
+                                put("path", relative); put("receipt", receipt); put("unchanged", hit)
+                                if (!hit) put("page", safePage)
+                            }
                         }
                     }
                 }.toString()
@@ -518,8 +527,14 @@ class WorkspaceTools(
                 staged.forEach { relative ->
                     context.ensureActive()
                     check(git.diff(relative, false).isBlank()) { "Index and task file differ: $relative" }
-                    if (relative !in touched && relative in originalDirty && policy.allowExistingChanges && !isWorkflowPath(relative))
-                        adopt(relative, context)
+                    if (relative !in touched && relative in originalDirty && !isWorkflowPath(relative) &&
+                        (policy.allowExistingChanges || explicitExistingCommit && approve != null))
+                        adopt(relative, context, stagedReview = true)
+                    validateTouched(relative)
+                }
+                check(git.head() == lastCommit.ifBlank { baseline } && git.stagedPaths() == staged) { "Git state changed during review" }
+                staged.forEach { relative ->
+                    check(git.diff(relative, false).isBlank()) { "Index and task file differ: $relative" }
                     validateTouched(relative)
                 }
                 lastCommit = git.commit(argument("message").take(500), identity.login, "${identity.login}@users.noreply.github.com")
@@ -876,7 +891,7 @@ class WorkspaceTools(
         workspace.audit(project, "$taskId approved " + title + " " + protect(scope).replace(Regex("[\\r\\n]"), " ").take(250))
     }
 
-    private fun adopt(path: String, context: CoroutineContext) {
+    private fun adopt(path: String, context: CoroutineContext, stagedReview: Boolean = false) {
         check(policy.allowCommit && path in originalDirty && !hasOpenEdits(path)) { "File is not available for adoption" }
         val persistent = policy.allowExistingChanges && !isWorkflowPath(path)
         check(persistent || approve != null) { "Enable existing-edit adoption or review the exact change" }
@@ -889,7 +904,7 @@ class WorkspaceTools(
         }
         fun snapshot() = git.diff(path, false) + "\n--- staged ---\n" + git.diff(path, true)
         val staged = git.stagedPaths()
-        check(git.head() == lastCommit.ifBlank { baseline } && (persistent || staged.all { it in touched })) { "Review unrelated staged changes first" }
+        check(git.head() == lastCommit.ifBlank { baseline } && (persistent || staged.all { it in touched } || stagedReview && explicitExistingCommit && path in staged && git.diff(path, false).isBlank())) { "Review unrelated staged changes first" }
         val content = current()
         val diff = snapshot()
         check(path in git.dirtyPaths() && content?.startsWith("version https://git-lfs.github.com/spec/v1") != true &&

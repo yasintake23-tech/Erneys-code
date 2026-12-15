@@ -258,7 +258,8 @@ impl Accumulator {
             self.usage = Some(TokenUsage {
                 input_tokens: number(&counts["prompt_tokens"]),
                 output_tokens: number(&counts["completion_tokens"]),
-                cached_input_tokens: number(&counts["prompt_tokens_details"]["cached_tokens"]),
+                cached_input_tokens: counts["prompt_tokens_details"]["cached_tokens"].as_i64()
+                    .or_else(|| counts["prompt_cache_hit_tokens"].as_i64()).unwrap_or_default().max(0),
                 reasoning_output_tokens: number(&counts["completion_tokens_details"]["reasoning_tokens"]),
                 total_tokens: number(&counts["total_tokens"]),
             });
@@ -433,6 +434,24 @@ pub(super) fn stream(response: StreamResponse, idle: Duration, messages: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_usage_preserves_total_input_with_alternate_cache_field() {
+        let mut state = Accumulator::default();
+        state.push(&json!({"id":"fixture","choices":[],"usage":{
+            "prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"prompt_cache_hit_tokens":60
+        }}).to_string()).unwrap();
+        let usage = state.usage.unwrap();
+        assert_eq!(usage.input_tokens, 100);
+        assert_eq!(usage.cached_input_tokens, 60);
+        assert_eq!(usage.total_tokens, 120);
+        let mut state = Accumulator::default();
+        state.push(&json!({"id":"fixture","choices":[],"usage":{
+            "prompt_tokens":100,"completion_tokens":20,"total_tokens":120,
+            "prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":60
+        }}).to_string()).unwrap();
+        assert_eq!(state.usage.unwrap().cached_input_tokens, 0);
+    }
 
     #[test]
     fn stream_error_categories_do_not_echo_provider_payloads() {
