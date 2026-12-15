@@ -640,6 +640,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
     val reasoning by vm.reasoning.collectAsStateWithLifecycle()
     val proposals by vm.changes.collectAsStateWithLifecycle()
     val usage by vm.agentUsage.collectAsStateWithLifecycle()
+    val timing by vm.agentTiming.collectAsStateWithLifecycle()
     val started by vm.agentStart.collectAsStateWithLifecycle()
     val phase by vm.requestPhase.collectAsStateWithLifecycle()
     val lastToolEnd by vm.lastToolFinishedAt.collectAsStateWithLifecycle()
@@ -677,6 +678,9 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
             Text(t("Waiting for the next model decision · ${waitSeconds}s", "Modelin sonraki kararını bekliyor · ${waitSeconds} sn"),
                 color = muted, style = MaterialTheme.typography.labelSmall)
         }
+        if (state == "running" && phase == "retry_wait") Text(t("API retry backoff", "API hata beklemesi"), color = muted)
+        timing?.let { times -> Text(t("Model/transport: ${times.modelMillis / 1000}s · tools: ${times.toolMillis / 1000}s · retry: ${times.retryMillis / 1000}s",
+            "Model/ağ: ${times.modelMillis / 1000} sn · araçlar: ${times.toolMillis / 1000} sn · hata beklemesi: ${times.retryMillis / 1000} sn"), color = muted, style = MaterialTheme.typography.labelSmall) }
         if (state == "running" && narrative.isNotBlank()) {
             Text(narrative, color = mint, style = MaterialTheme.typography.bodySmall, maxLines = 3)
         }

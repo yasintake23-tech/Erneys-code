@@ -647,3 +647,18 @@ internal fun events(protocol: Protocol, chunk: JsonObject, name: String, stream:
         }
     }
 }
+
+/** Verified first-party endpoints and documented families only; unknown gateways opt out.
+ * The caller must also enforce a read-only broker mode. */
+internal fun ProviderSettings.supportsParallelReadCalls(): Boolean {
+    val host = runCatching { base().host }.getOrNull()
+    return when {
+        provider == Provider.OPENAI && host == "api.openai.com" &&
+            protocol in setOf(Protocol.RESPONSES, Protocol.CHAT) ->
+            model.startsWith("gpt-4o") || model.startsWith("gpt-4.1") || model.startsWith("gpt-5")
+        provider == Provider.GROQ && host == "api.groq.com" && protocol == Protocol.CHAT ->
+            model in setOf("qwen/qwen3.8-27b", "minimaxai/minimax-m2.7", "meta-models/muse-spark-open",
+                "llama-3.3-70b-versatile", "llama-3.1-8b-instant")
+        else -> false
+    }
+}

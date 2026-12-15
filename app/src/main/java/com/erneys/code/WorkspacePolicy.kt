@@ -110,7 +110,7 @@ internal fun routeObvious(prompt: String, hasProject: Boolean, previousMode: Age
     if (Regex("(plan hazırla|geliştirme planı|implementation plan|make a plan)").containsMatchIn(text)) return AutoAction.PLAN
     if (hasProject && Regex("(yazma (yetki[^ ]*|izni[^ ]*)|write (access|permission)).*(var mı|var mi|yok mu|kontrol|neden|[?])").containsMatchIn(text)) return AutoAction.INSPECT
     if (hasProject && permissionQuestion(prompt)) return AutoAction.INSPECT
-    if (hasProject && (explicitImplementation(prompt) || explicitGitWrite(prompt))) return AutoAction.AGENT
+    if (hasProject && (explicitImplementation(prompt) || explicitGitWrite(prompt) || standaloneDemoRequest(prompt))) return AutoAction.AGENT
     if (Regex("(derleme|build|workflow).*(başarısız|fail|neden)|(neden|why).*(derleme|build|workflow)").containsMatchIn(text)) return AutoAction.REVIEW
     if (hasProject && Regex("(hangi (branch|dal|repo|depo|commit)|branch.e bakt|dala bakt|hangi dosya|which (branch|commit|repository)|git status|git log|git diff|branchleri|dalları|github.*(bak|incele)|kaynak kod|source code)").containsMatchIn(text)) return AutoAction.INSPECT
     if (hasProject && Regex("(bu kod|this code|which file|hangi dosya|nerede tanımlı|repo.*(ne hakkında|ne işe|analiz et|incele)|depo.*(ne hakkında|analiz et|incele)|projeyi (analiz et|incele)|proje ne hakkında|analyze (the )?(repo|project)|what is (this|the) (repo|project))").containsMatchIn(text)) return AutoAction.INSPECT

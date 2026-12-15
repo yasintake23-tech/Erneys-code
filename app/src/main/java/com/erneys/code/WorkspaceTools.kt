@@ -92,7 +92,8 @@ class WorkspaceTools(
     private val remainingBudget: () -> Long = { remainingTaskMillis(deadline) },
     private val explicitExistingPush: Boolean = false,
     private val explicitExistingCommit: Boolean = explicitExistingPush,
-    private val leanSchema: Boolean = false
+    private val leanSchema: Boolean = false,
+    private val readBudget: SourceReadBudget? = null
 ) {
     var mode: AgentMode = AgentMode.ASK
     var steps = 0
@@ -209,7 +210,7 @@ class WorkspaceTools(
         fun argument(key: String) = (args[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
             ?: error("Missing or invalid string parameter '$key' for $name. Required: ${tools.firstOrNull { it.name == name }?.required?.joinToString().orEmpty()}")
         fun cursor() = args.str("cursor").ifBlank { "0" }.toInt().also { require(it >= 0) }
-        fun resultPage(entries: Sequence<String>, cursor: Int) = page(entries, cursor, if (compact) 24 else 80)
+        fun resultPage(entries: Sequence<String>, cursor: Int) = page(entries, cursor, readBudget?.listing ?: if (compact) 24 else 80)
         fun chargeBatch(count: Int) {
             require(count > 0)
             check(steps + count - 1 <= policy.inferenceRequests * 8) { "Task resource budget reached" }
@@ -314,7 +315,8 @@ class WorkspaceTools(
             "read_file_cached" -> {
                 val relative = path()
                 val offset = args.str("offset").ifBlank { "0" }.toLong()
-                val bytes = args.str("bytes").ifBlank { "4096" }.toInt().also { require(it in 1024..8192) }
+                val bytes = args.str("bytes").ifBlank { (readBudget?.defaultBytes ?: 4096).toString() }.toInt()
+                    .also { require(it >= 256) }.coerceAtMost(readBudget?.maxBytes ?: 8192)
                 val page = if (relative in proposals) sliceText(read(relative), offset, bytes)
                     else readRange(workspace.resolve(project, relative), offset, bytes)
                 val scope = "$project:${runCatching(git::currentBranch).getOrDefault("")}:${runCatching(git::head).getOrDefault("")}:$relative:$offset:$bytes"
@@ -332,23 +334,35 @@ class WorkspaceTools(
                 val items = parseWorkspaceBatch(raw, "requests", allowReadClosure = true)
                 require(items.size in 1..8)
                 chargeBatch(items.size)
-                val perFile = minOf(4096, 12_288 / items.size)
+                val perFile = readBudget?.perFile(items.size) ?: minOf(4096, 12_288 / items.size)
+                val branchSnapshot = runCatching(git::currentBranch).getOrDefault("")
+                val headSnapshot = runCatching(git::head).getOrDefault("")
+                data class PageRequest(val relative: String, val offset: Long, val bytes: Int, val known: String?, val proposal: String?)
+                val requests = items.map { item ->
+                    context.ensureActive()
+                    val spec = item.jsonObject
+                    val relative = regularPath(spec.str("path"), false)
+                    val offset = spec.str("offset").ifBlank { "0" }.toLong()
+                    val bytes = spec.str("bytes").ifBlank { "$perFile" }.toInt().coerceIn(256, perFile)
+                    PageRequest(relative, offset, bytes, spec.str("known_receipt").ifBlank { null },
+                        if (relative in proposals) read(relative) else null)
+                }
+                // Worker threads read immutable proposal snapshots or independent file handles only.
+                // Receipt cache and task budgets remain on the broker thread.
+                val pages = parallelReadPages(requests, context) { spec ->
+                    check(remainingBudget() > 0L)
+                    if (spec.proposal != null) sliceText(spec.proposal, spec.offset, spec.bytes)
+                    else readRange(workspace.resolve(project, spec.relative), spec.offset, spec.bytes)
+                }
                 buildJsonObject {
                     putJsonArray("files") {
-                        items.forEach { item ->
+                        requests.zip(pages).forEach { (spec, result) ->
                             context.ensureActive()
-                            check(remainingBudget() > 0L)
-                            val spec = item.jsonObject
-                            val relative = regularPath(spec.str("path"), false)
-                            val offset = spec.str("offset").ifBlank { "0" }.toLong()
-                            val bytes = spec.str("bytes").ifBlank { "$perFile" }.toInt().coerceIn(256, perFile)
-                            val result = if (relative in proposals) sliceText(read(relative), offset, bytes)
-                                else readRange(workspace.resolve(project, relative), offset, bytes)
                             val safePage = protect(result)
-                            val scope = "$project:${runCatching(git::currentBranch).getOrDefault("")}:${runCatching(git::head).getOrDefault("")}:$relative:$offset:$bytes"
-                            val (receipt, hit) = readReceipts.unchanged(scope, safePage, spec.str("known_receipt").ifBlank { null })
+                            val scope = "$project:$branchSnapshot:$headSnapshot:${spec.relative}:${spec.offset}:${spec.bytes}"
+                            val (receipt, hit) = readReceipts.unchanged(scope, safePage, spec.known)
                             addJsonObject {
-                                put("path", relative); put("receipt", receipt); put("unchanged", hit)
+                                put("path", spec.relative); put("receipt", receipt); put("unchanged", hit)
                                 if (!hit) put("page", safePage)
                             }
                         }
@@ -358,8 +372,8 @@ class WorkspaceTools(
             "read_file", "read_file_range" -> {
                 val relative = path()
                 val offset = if (name == "read_file_range") argument("offset").toLong() else 0L
-                val bytes = args.str("bytes").toIntOrNull()?.coerceIn(1024, if (compact) 8192 else 64000)
-                    ?: if (compact) 4096 else 32000
+                val bytes = args.str("bytes").toIntOrNull()?.coerceIn(256, readBudget?.maxBytes ?: if (compact) 8192 else 64000)
+                    ?: (readBudget?.defaultBytes ?: if (compact) 4096 else 32000)
                 if (relative in proposals) {
                     val text = read(relative)
                     sliceText(text, offset, bytes)

@@ -22,3 +22,8 @@ Added synthetic request/body and limit fixtures to ProviderV13Test.kt; CI pendin
 
 ### Jarvis custom Responses (checked 2026-12-15)
 - https://jarvisai.to/guide/ documents streaming Responses at https://jarvisai.to/v1, model gpt-6.1-sol, and low through persistent for gpt-6.3-astra (requires a newer Codex for persistent). Sol effort levels not explicitly documented; expose low/medium/high/xhigh only as user-selected experimental choices, keep default unchanged. No persistent level advertised by this client. Jarvis reports long histories increase latency; no live benchmark or key used. https://jarvisai.to/legal/data describes data processing and commercial licensing; do not send confidential code.
+
+### Parallel tool calls (checked 2026-12-15)
+- OpenAI https://developers.openai.com/api/docs/guides/function-calling?strict-mode=disabled : supports parallel function calls on compatible models. Enable for read-only workspace turns on known first-party GPT families; not all variants verified live.
+- Groq https://console.groq.com/docs/tool-use/overview : parallel support listed for qwen/qwen3.8-27b, minimaxai/minimax-m2.7, meta-models/muse-spark-open, llama-3.3-70b-versatile, llama-3.1-8b-instant; GPT-OSS 20B/120B explicitly unsupported. Use exact ID and first-party CHAT host. Unknown/custom endpoints remain unchanged rather than assuming capability.
+- Batch local file reads are independent of provider support. No external calls used to test capability; native end-to-end scheduling remains unverified.

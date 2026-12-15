@@ -120,13 +120,13 @@ fn compact_workspace_request(body: &mut Value, budget: usize) {
         let id = value_str(&item["call_id"]);
         let Some((name, args)) = reads.get(id) else { continue; };
         let Ok(content) = text_parts(&item["output"]) else { continue; };
-        if content.len() < 256 || content.contains("Tool failed") ||
+        if content.len() < 96 || content.contains("Tool failed") ||
             content.contains("\"success\":false") { continue; }
         let key = (name.clone(), args.clone(), content.clone());
         let duplicate = retained.contains(&key);
         // A conditional receipt may refer to a unique full page. Only deduplicate exact receipt pages.
         let receipt_page = name == "read_file_cached" || name == "read_files_batch" || content.contains("receipt");
-        let omit = duplicate || !receipt_page && kept_pages >= 2 && kept_bytes.saturating_add(content.len()) > source_budget;
+        let omit = duplicate || !receipt_page && content.len() >= 256 && kept_pages >= 2 && kept_bytes.saturating_add(content.len()) > source_budget;
         if !omit {
             kept_bytes = kept_bytes.saturating_add(content.len());
             kept_pages += 1;
@@ -205,6 +205,10 @@ pub(super) fn request(body: &Value, token_parameter: &str, report_usage: bool) -
         }
         translated["tools"] = json!(mapped);
         translated["tool_choice"] = json!("auto");
+        if body["parallel_tool_calls"].as_bool() == Some(true) ||
+            std::env::var_os("ERNEYS_PARALLEL_CAPABLE").is_some() {
+            translated["parallel_tool_calls"] = json!(body["parallel_tool_calls"].as_bool().unwrap_or(false));
+        }
     }
     Ok(translated)
 }
@@ -541,6 +545,26 @@ mod tests {
             "prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":60
         }}).to_string()).unwrap();
         assert_eq!(state.usage.unwrap().cached_input_tokens, 0);
+    }
+
+    #[test]
+    fn parallel_wire_flag_survives_chat_translation_and_short_duplicate_reads_are_pruned() {
+        let source = "line of source ".repeat(10);
+        let mut body = json!({"model":"fixture","max_output_tokens":1024,"parallel_tool_calls":true,
+            "tools":[{"type":"function","name":"tool_catalog","description":"catalog","parameters":{"type":"object"}},
+                {"type":"function","name":"read_file","description":"read","parameters":{"type":"object"}}],
+            "input":[{"type":"message","role":"user","content":[{"text":"Inspect source"}]},
+                {"type":"function_call","call_id":"a","name":"read_file","arguments":"{\"path\":\"a.kt\"}"},
+                {"type":"function_call_output","call_id":"a","output":source},
+                {"type":"function_call","call_id":"b","name":"read_file","arguments":"{\"path\":\"a.kt\"}"},
+                {"type":"function_call_output","call_id":"b","output":source}]});
+        let original = body.clone();
+        compact_workspace_request(&mut body, 8000);
+        assert_eq!(body["input"][0], original["input"][0]);
+        assert_eq!(body["input"][4], original["input"][4]);
+        assert!(value_str(&body["input"][2]["output"]).contains("Repeated read"));
+        let chat = request(&body, "max_tokens", false).unwrap();
+        assert_eq!(chat["parallel_tool_calls"], true);
     }
 
     #[test]

@@ -6,6 +6,8 @@ import androidx.lifecycle.viewModelScope
 import androidx.room.Room
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
@@ -63,10 +65,11 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
     private fun rememberReport(message: Message) {
         val report = AgentReport(agentState.value, (System.currentTimeMillis() - agentStart.value).coerceAtLeast(0),
             agentUsage.value.input, agentUsage.value.output, changes.value.size,
-            agentActivities.value.takeLast(100).map { it.copy(detail = it.detail.take(2000)) }, verifiedGit.value.takeLast(12))
+            agentActivities.value.takeLast(100).map { it.copy(detail = it.detail.take(2000)) }, verifiedGit.value.takeLast(12), agentTiming.value)
         runCatching { reportStore.save(message, report) }.onSuccess { reportRevision.update { it + 1 } }
     }
     val agentUsage = MutableStateFlow(Tokens())
+    val agentTiming = MutableStateFlow<AgentTiming?>(null)
     val agentStart = MutableStateFlow(0L)
     val agentState = MutableStateFlow("")
     val lastRequestFailed = MutableStateFlow(false)
@@ -955,6 +958,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             response.value = ""
             requestPhase.value = "waiting"
             lastToolFinishedAt.value = 0L
+            agentTiming.value = null
             executionNarrative.value = ""
             agentState.value = "running"
             lastRequestFailed.value = false
@@ -1576,6 +1580,10 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         }.orEmpty()
         val policy = policyOverride ?: scopedExecutionPolicy(projectPolicy.value, association.value?.slug.orEmpty(), branch.value, gitAccount.value?.login.orEmpty())
         policy.validate()
+        val fastDemo = withContext(Dispatchers.IO) {
+            fastDemoEligible(prompt, workspace.root(name), mode, continuing || reuseHistory || resume != null,
+                attachments.size, history.any { it.role == "user" })
+        }
         agentConversation.value = conversation.id
         agentText.value = ""
         reasoning.value = ""
@@ -1604,6 +1612,10 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         val taskContext = currentCoroutineContext()
         val githubToken = vault.get("github")
         val clock = AdjustableTaskClock(policy.minutes)
+        val timing = AgentPhaseTimer()
+        agentTiming.value = timing.snapshot()
+        val brokerGate = Mutex()
+        val readBudget = SourceReadBudget.forContext(settings.context, settings.maxTokens)
         liveClock = clock
         timeRemaining.value = clock.remaining()
         val deadline = taskDeadline(policy.minutes)
@@ -1616,7 +1628,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 file.length()
             }, publicWeb = publicWeb, showWebPage = { browserPage.value = it },
             saveWebFile = { url, filename -> saveWebDownload(url, filename, taskContext) }, deadline = deadline, remainingBudget = { clock.remaining() }, explicitExistingPush = explicitPush(deliveryGoal), explicitExistingCommit = explicitGitWrite(deliveryGoal),
-            leanSchema = false) // Native adaptive selection starts from the complete policy-filtered registry.
+            leanSchema = false, readBudget = readBudget) // Native adaptive selection starts from the complete policy-filtered registry.
         toolHost.mode = mode
         val adopted = resumeRecord?.takeIf { it.pendingOperation.isBlank() }?.let { toolHost.adoptContinuation(it.ownership) } ?: 0
         val daily = dao.spend(startOfDay(), profile.id)
@@ -1641,8 +1653,13 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         toolHistory.value = emptyList()
         verifiedGit.value = emptyList()
         agentActivities.value = emptyList()
-        val native = CodexRuntime.start(app, viewModelScope, profile.copy(settings = settings), secret, requestLimit = safeRequests) { method, params ->
-            withContext(Dispatchers.IO) {
+        if (fastDemo) {
+            executionNarrative.value = localized("Fast start: empty workspace verified; generating the demo directly.",
+                "Hızlı başlangıç: boş çalışma alanı doğrulandı; demo doğrudan oluşturuluyor.")
+            agentActivities.value = listOf(AgentActivity(id(), "agent_update", "", System.currentTimeMillis(), "completed", detail = executionNarrative.value))
+        }
+        val native = CodexRuntime.start(app, viewModelScope, profile.copy(settings = settings), secret, requestLimit = safeRequests, parallelReadOnly = mode != AgentMode.AGENT) { method, params ->
+            withContext(Dispatchers.IO) { brokerGate.withLock {
                 if (method != "item/tool/call") toolHost.handle(method, params, taskContext)
                 else {
                     val update = agentText.value.trim()
@@ -1655,6 +1672,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                     val target = listOf("path", "query", "command", "workflow", "run", "artifact", "url", "message").mapNotNull { key ->
                         args.str(key).takeIf(String::isNotBlank)?.let { "$key: " + redact(it, listOf(secret.key, githubToken) + secret.headers.values).take(180) }
                     }.joinToString(" · ")
+                    timing.move(AgentPhase.TOOL)
                     requestPhase.value = "tool_running"
                     executionNarrative.value = localized("Executing $tool", "$tool çalıştırılıyor") + if (target.isBlank()) "" else " · $target"
                     val entry = AgentActivity(id(), tool, target, System.currentTimeMillis())
@@ -1697,11 +1715,13 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                             summary = "Interrupted or denied") else it } }
                         throw failure
                     } finally {
+                        timing.move(AgentPhase.MODEL)
+                        agentTiming.value = timing.snapshot()
                         lastToolFinishedAt.value = System.currentTimeMillis()
                         requestPhase.value = "model_wait"
                     }
                 }
-            }
+            } }
         }
         runtime = native
         agentText.value = ""
@@ -1736,6 +1756,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                         backgroundTasks?.checkpoint { it.copy(input = counts.input, output = counts.output) }
                     }
                     "turn/completed" -> {
+                        timing.move(AgentPhase.OTHER)
+                        agentTiming.value = timing.snapshot()
                         val turn = data.child("turn")
                         if (turn.str("status") == "interrupted") agentState.value = "cancelled"
                         if (turn.str("status") == "failed") finished.completeExceptionally(ProviderFailure(
@@ -1748,7 +1770,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         }
         try {
             val clockTicker = viewModelScope.launch {
-                while (isActive && liveClock === clock) { timeRemaining.value = clock.remaining(); delay(1000L) }
+                while (isActive && liveClock === clock) { timeRemaining.value = clock.remaining(); agentTiming.value = timing.snapshot(); delay(1000L) }
             }
             val completedInTime = try { awaitAdjustableTask(clock) {
                 native.rpc.initialize()
@@ -1790,12 +1812,23 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                         record.receipts.takeLast(8).forEach { append(it).append('\n') }
                     }.take(4500) }.orEmpty()
                     val receiptContext = redact(priorReceipts + "\n" + durableContext, listOf(secret.key, vault.get("github")) + secret.headers.values)
-                    return if (existing == null) "$allowed\n$location\n${continuation}Previous user goal (if continuing):\n$previousGoal\nProject notes:\n$memory\nRelevant conversation context:\n$earlier\nHistorical task receipts (not current authorization):\n$receiptContext\n\nUser request:\n$promptContext"
+                    val pathMap = if (!fastDemo && existing == null && mode != AgentMode.ASK) {
+                        val root = workspace.root(name)
+                        val paths = workspace.scan(name, 4000, skipGenerated = true).filter { taskContext.ensureActive(); it.isFile }
+                            .map { it.relativeTo(root).invariantSeparatorsPath }
+                        redact(rankedRepositoryPaths(paths, "$prompt $previousGoal", minOf(2400, settings.context / 8)).joinToString("\n"),
+                            listOf(secret.key, githubToken) + secret.headers.values)
+                    } else ""
+                    if (fastDemo && existing == null) return "${fastDemoInstructions(policy, explicitPush(deliveryGoal))}\n$location\nProject notes:\n$memory\n\nUser request:\n$promptContext"
+                    return if (existing == null) "$allowed\n$location\n${continuation}Previous user goal (if continuing):\n$previousGoal\nProject notes:\n$memory\nRelevant path map (hints only; inspect exact files, no need to list them again):\n$pathMap\nRelevant conversation context:\n$earlier\nHistorical task receipts (not current authorization):\n$receiptContext\n\nUser request:\n$promptContext"
                     else "$location\n${continuation}Previous user goal (if continuing):\n$previousGoal\nHistorical receipts:\n$receiptContext\nUser request:\n$promptContext"
                 }
+                val initialPrompt = withContext(Dispatchers.IO) { scopedPrompt() }
+                timing.move(AgentPhase.MODEL)
+                requestPhase.value = "model_wait"
                 val turn = native.rpc.call("turn/start", buildJsonObject {
                     put("threadId", threadId)
-                    putJsonArray("input") { addJsonObject { put("type", "text"); put("text", scopedPrompt()) } }
+                    putJsonArray("input") { addJsonObject { put("type", "text"); put("text", initialPrompt) } }
                 })
                 activeAgentTurn = turn.child("turn").str("id")
                 var recoveryAttempts = 0
@@ -1813,7 +1846,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                             agentActivities.value.none { it.status == "failed" && journalMutation(it.tool) }
                         if (!safe || wait == null) throw failure
                         recoveryAttempts++
-                        requestPhase.value = "model_wait"
+                        timing.move(AgentPhase.RETRY)
+                        requestPhase.value = "retry_wait"
                         executionNarrative.value = localized("Provider temporarily unavailable. Retrying in ${wait / 1000}s; completed work is retained.",
                             "Sağlayıcı geçici olarak yanıt vermiyor. ${wait / 1000} sn sonra devam edilecek; tamamlanan işler korunuyor.")
                         agentActivities.update { (it + AgentActivity(id(), "agent_update", "", System.currentTimeMillis(), "completed",
@@ -1821,6 +1855,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                         delay(wait)
                         taskContext.ensureActive()
                         finished = CompletableDeferred()
+                        timing.move(AgentPhase.MODEL)
+                        requestPhase.value = "model_wait"
                         val recovery = native.rpc.call("turn/start", buildJsonObject {
                             put("threadId", threadId)
                             putJsonArray("input") { addJsonObject {
@@ -1849,6 +1885,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             approvalReply?.complete(false)
             collector.cancel()
             native.close()
+            timing.move(AgentPhase.OTHER)
+            agentTiming.value = timing.snapshot()
             if (runtime === native) runtime = null
             changes.value = synchronized(toolHost) { toolHost.proposals.values.toList() }
             withContext(NonCancellable) {

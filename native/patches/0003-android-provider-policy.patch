@@ -21,7 +21,7 @@
 +                .unwrap_or(2048);
 +            body["max_output_tokens"] = serde_json::Value::from(max_output_tokens);
 +            body["store"] = serde_json::Value::Bool(false);
-+            body["parallel_tool_calls"] = serde_json::Value::Bool(false);
++            body["parallel_tool_calls"] = serde_json::Value::Bool(std::env::var_os("ERNEYS_PARALLEL_READ_ONLY").is_some());
 +        }
          if request.store && self.session.provider().is_azure_responses_endpoint() {
              attach_item_ids(&mut body, &request.input);

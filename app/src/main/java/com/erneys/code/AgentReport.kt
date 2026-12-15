@@ -6,7 +6,7 @@ import java.io.File
 
 @Serializable
 data class AgentReport(val state: String, val elapsed: Long, val input: Long?, val output: Long?,
-    val proposals: Int, val activities: List<AgentActivity>, val receipts: List<String>)
+    val proposals: Int, val activities: List<AgentActivity>, val receipts: List<String>, val timing: AgentTiming? = null)
 
 internal class AgentReportStore(private val directory: File) {
     private fun folder(conversation: String) = File(directory, changeFingerprint(conversation))

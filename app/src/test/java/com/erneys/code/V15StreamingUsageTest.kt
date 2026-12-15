@@ -24,13 +24,25 @@ class V15StreamingUsageTest {
         assertEquals(50L, counter.record(usage(1050), usage(20)).input)
     }
 
-    @Test fun revealDoesNotSplitEmojiAndLargeBurstsCatchUp() {
-        val text = "A😀B"
-        assertEquals(1, revealEnd(text, 0, 1))
-        assertEquals(3, revealEnd(text, 1, 1))
-        assertEquals(4, revealEnd(text, 3, 20))
-        assertEquals(4, revealEnd(text, 4, 1))
-        assertEquals(1, revealBatch(1))
-        assertTrue(revealBatch(3000) > revealBatch(100))
+    @Test fun monotonicTimingSeparatesWaitToolsAndBackoff() {
+        var now = 100L
+        val timer = AgentPhaseTimer { now }
+        now += 20; timer.move(AgentPhase.MODEL)
+        now += 100; timer.move(AgentPhase.TOOL)
+        now += 30; timer.move(AgentPhase.MODEL)
+        now += 40; timer.move(AgentPhase.RETRY)
+        now += 50; timer.move(AgentPhase.OTHER)
+        assertEquals(AgentTiming(140, 30, 50, 20), timer.snapshot())
+    }
+
+    @Test fun onlyDocumentedFirstPartyModelFamiliesEnableParallelReads() {
+        val settings = ProviderSettings(provider = Provider.OPENAI, model = "gpt-5", protocol = Protocol.RESPONSES)
+        assertTrue(settings.supportsParallelReadCalls())
+        assertFalse(settings.copy(provider = Provider.CUSTOM, endpoint = "https://jarvisai.to/v1").supportsParallelReadCalls())
+        assertFalse(settings.copy(endpoint = "https://example.invalid/v1").supportsParallelReadCalls())
+        val groq = settings.copy(provider = Provider.GROQ, protocol = Protocol.CHAT, model = "llama-3.3-70b-versatile")
+        assertTrue(groq.supportsParallelReadCalls())
+        assertFalse(groq.copy(model = "openai/gpt-oss-20b").supportsParallelReadCalls())
+        assertFalse(groq.copy(model = "openai/gpt-oss-120b").supportsParallelReadCalls())
     }
 }

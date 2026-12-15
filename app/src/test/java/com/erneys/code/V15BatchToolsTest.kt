@@ -94,4 +94,54 @@ class V15BatchToolsTest {
         assertEquals("Checking files", appendReasoningSummary("Checking ", "files", false))
         assertEquals("Checking files\n\nWriting code", appendReasoningSummary("Checking files", "Writing code", true))
     }
+    @Test fun adaptiveReadBudgetAndParallelOrderAreBounded() {
+        val small = SourceReadBudget.forContext(8000, 1536)
+        val large = SourceReadBudget.forContext(32768, 4096)
+        assertTrue(large.maxBytes > small.maxBytes)
+        assertTrue(large.perFile(8) * 8 <= large.batchBytes)
+        val barrier = java.util.concurrent.CountDownLatch(4)
+        val values = parallelReadPages(listOf(0, 1, 2, 3), kotlin.coroutines.EmptyCoroutineContext) {
+            barrier.countDown()
+            check(barrier.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            it * 2
+        }
+        assertEquals(listOf(0, 2, 4, 6), values)
+        val paths = rankedRepositoryPaths(sequenceOf("src/Other.kt", "src/GameManager.kt", "README.md", ".env"), "GameManager fix", 200)
+        assertEquals("src/GameManager.kt", paths.first())
+        assertFalse(".env" in paths)
+    }
+
+    @Test fun parallelBatchPreservesPerPageReceiptsAndRequestOrder() {
+        val ws = Workspace(temp.newFolder(), temp.newFolder())
+        ws.create("demo")
+        repeat(4) { ws.write("demo", "f$it.txt", null, "content $it") }
+        val host = WorkspaceTools(ws, "demo", emptyList(), readBudget = SourceReadBudget.forContext(32768, 4096))
+        val payload = buildJsonArray { repeat(4) { addJsonObject { put("path", "f$it.txt") } } }
+        val result = call(host, "read_files_batch", "requests", payload.toString())
+        assertTrue(ok(result))
+        val entries = json.parseToJsonElement(result.arr("contentItems").single().jsonObject.str("text")).jsonObject.arr("files")
+        assertEquals(listOf("f0.txt", "f1.txt", "f2.txt", "f3.txt"), entries.map { it.jsonObject.str("path") })
+        assertTrue(entries.all { it.jsonObject.str("receipt").isNotBlank() })
+        assertEquals(4, host.steps)
+    }
+
+    @Test fun fastDemoRouteIsNarrowAndDoesNotSkipExistingWorkspaceInspection() {
+        val prompt = "Bir sinema film izleme demosu yap"
+        assertTrue(standaloneDemoRequest(prompt))
+        assertEquals(AutoAction.AGENT, routeObvious(prompt, true, null))
+        assertFalse(standaloneDemoRequest("Bu demo nasıl yapılır?"))
+        assertFalse(standaloneDemoRequest("Mevcut demo yapma"))
+        assertFalse(standaloneDemoRequest("Demo oluşturma planı hazırla"))
+        assertFalse(standaloneDemoRequest("Demo yapma"))
+        val empty = temp.newFolder()
+        assertTrue(fastDemoEligible(prompt, empty, AgentMode.AGENT, false, 0, false))
+        assertFalse(fastDemoEligible(prompt, empty, AgentMode.ASK, false, 0, false))
+        assertFalse(fastDemoEligible(prompt, empty, AgentMode.AGENT, true, 0, false))
+        assertFalse(fastDemoEligible(prompt, empty, AgentMode.AGENT, false, 1, false))
+        assertFalse(fastDemoEligible(prompt, empty, AgentMode.AGENT, false, 0, true))
+        java.io.File(empty, ".env").writeText("local-only")
+        assertFalse(fastDemoEligible(prompt, empty, AgentMode.AGENT, false, 0, false))
+        assertTrue(fastDemoInstructions(WorkspacePolicy(), false).contains("Manual mode queues proposals"))
+        assertTrue(fastDemoInstructions(WorkspacePolicy(), true).contains("git_deliver"))
+    }
 }
