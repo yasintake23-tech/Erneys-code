@@ -196,4 +196,31 @@ class V15BatchToolsTest {
         assertFalse("src/Other.kt" in paths)
         assertFalse(".env" in paths)
     }
+
+    @Test fun catalogDoesNotFailForMoreThanEightAndNeverGrantsUnknownTools() {
+        val ws = Workspace(temp.newFolder(), temp.newFolder())
+        ws.create("demo")
+        val host = WorkspaceTools(ws, "demo", emptyList())
+        val names = "list_files,list_tree,read_file,read_file_range,read_files_batch,read_file_cached,read_lines,search_matches,search_code,file_info,git_status,git_branch,not_registered"
+        val result = call(host, "tool_catalog", "names", names)
+        assertTrue(ok(result))
+        val payload = json.parseToJsonElement(result.arr("contentItems").single().jsonObject.str("text")).jsonObject
+        assertTrue(payload.arr("requested").size > 8)
+        assertTrue(payload.arr("unavailable").any { it.jsonPrimitive.content == "not_registered" })
+        assertFalse(payload.arr("requested").any { it.jsonPrimitive.content == "not_registered" })
+    }
+
+    @Test fun batchIdentifiesCompleteFilesAndExactContinuationOffsets() {
+        val ws = Workspace(temp.newFolder(), temp.newFolder())
+        ws.create("demo")
+        ws.write("demo", "short.txt", null, "short source")
+        ws.write("demo", "long.txt", null, "abcd".repeat(500))
+        val host = WorkspaceTools(ws, "demo", emptyList())
+        val result = call(host, "read_files_batch", "requests", """[{"path":"short.txt","bytes":256},{"path":"long.txt","bytes":256}]""")
+        assertTrue(ok(result))
+        val files = json.parseToJsonElement(result.arr("contentItems").single().jsonObject.str("text")).jsonObject.arr("files")
+        assertTrue(files[0].jsonObject["complete"]!!.jsonPrimitive.boolean)
+        assertFalse(files[1].jsonObject["complete"]!!.jsonPrimitive.boolean)
+        assertEquals(256L, files[1].jsonObject["next_offset"]!!.jsonPrimitive.long)
+    }
 }

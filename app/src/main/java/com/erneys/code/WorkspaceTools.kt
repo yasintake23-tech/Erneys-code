@@ -10,12 +10,12 @@ import kotlin.coroutines.EmptyCoroutineContext
 
 private data class ToolSpec(val name: String, val summary: String, val required: List<String> = emptyList(), val optional: List<String> = emptyList())
 private val tools = listOf(
-    ToolSpec("tool_catalog", "List permitted tools, or request additional tool definitions for the next model request. names is a comma-separated list of up to 8 exact tool names.", optional = listOf("names")),
+    ToolSpec("tool_catalog", "List permitted tools, or request additional tool definitions for the next model request. names is a comma-separated list of exact tool names. Request all needed permitted names together.", optional = listOf("names")),
     ToolSpec("list_files", "List a workspace directory (relative path, empty for root) with a continuation cursor", listOf("path"), listOf("cursor")),
     ToolSpec("list_tree", "List descendant paths with a continuation cursor", listOf("path"), listOf("cursor")),
     ToolSpec("read_file", "Read a UTF-8 file page; large files report next byte offset", listOf("path"), listOf("bytes")),
     ToolSpec("read_file_range", "Read a UTF-8 file from a byte offset; use the returned next offset", listOf("path", "offset"), listOf("bytes")),
-    ToolSpec("read_files_batch", "Read up to 8 related file pages in ONE call. requests is a structured JSON array (not a quoted string): [{\"path\":\"src/a.kt\",\"offset\":0,\"bytes\":2048}]. Combined output bounded; pass known_receipt for a page already in current context; read more only where needed.", listOf("requests")),
+    ToolSpec("read_files_batch", "Read up to 8 related file pages in ONE call. requests is a structured JSON array (not a quoted string): [{\"path\":\"src/a.kt\",\"offset\":0,\"bytes\":2048}]. Combined output bounded. Each page reports its actual offset and whether it is a complete file. Reuse complete files across tools; continue only at next_offset for incomplete pages. Pass known_receipt only when content is already in context.", listOf("requests")),
     ToolSpec("read_file_cached", "Read a page with a content receipt. Supply known_receipt only if this exact page is already available in your current context; omit it to get full content.", listOf("path"), listOf("offset", "bytes", "known_receipt")),
     ToolSpec("read_lines", "Read numbered UTF-8 source lines from a 1-based start; bounded result", listOf("path", "start"), listOf("count")),
     ToolSpec("search_matches", "Find literal text/symbol matches with file paths and line numbers; optional path scope and pagination", listOf("query"), listOf("path", "cursor")),
@@ -240,8 +240,7 @@ class WorkspaceTools(
         val root = workspace.root(project)
         return when (name) {
             "tool_catalog" -> {
-                val requested = args.str("names").split(",").map(String::trim).filter(String::isNotBlank).distinct()
-                require(requested.size <= 8) { "Request at most eight tools at once" }
+                val requested = args.str("names").take(8192).split(",").map(String::trim).filter(String::isNotBlank).distinct().take(128)
                 val permitted = permittedTools().map { it.name }
                 buildJsonObject {
                     putJsonArray("available") { permitted.forEach { add(it) } }
@@ -339,15 +338,16 @@ class WorkspaceTools(
                 val perFile = readBudget?.perFile(items.size) ?: minOf(4096, 12_288 / items.size)
                 val branchSnapshot = runCatching(git::currentBranch).getOrDefault("")
                 val headSnapshot = runCatching(git::head).getOrDefault("")
-                data class PageRequest(val relative: String, val offset: Long, val bytes: Int, val known: String?, val proposal: String?)
+                data class PageRequest(val relative: String, val offset: Long, val bytes: Int, val known: String?, val proposal: String?, val size: Long)
                 val requests = items.map { item ->
                     context.ensureActive()
                     val spec = item.jsonObject
                     val relative = regularPath(spec.str("path"), false)
                     val offset = spec.str("offset").ifBlank { "0" }.toLong()
                     val bytes = spec.str("bytes").ifBlank { "$perFile" }.toInt().coerceIn(256, perFile)
-                    PageRequest(relative, offset, bytes, spec.str("known_receipt").ifBlank { null },
-                        if (relative in proposals) read(relative) else null)
+                    val proposal = if (relative in proposals) read(relative) else null
+                    val size = proposal?.toByteArray()?.size?.toLong() ?: workspace.resolve(project, relative).length()
+                    PageRequest(relative, offset, bytes, spec.str("known_receipt").ifBlank { null }, proposal, size)
                 }
                 // Worker threads read immutable proposal snapshots or independent file handles only.
                 // Receipt cache and task budgets remain on the broker thread.
@@ -366,6 +366,14 @@ class WorkspaceTools(
                             val (receipt, hit) = readReceipts.unchanged(scope, safePage, spec.known)
                             addJsonObject {
                                 put("path", spec.relative); put("receipt", receipt); put("unchanged", hit)
+                                put("offset", spec.offset)
+                                val currentSize = spec.proposal?.toByteArray()?.size?.toLong() ?: workspace.resolve(project, spec.relative).length()
+                                val complete = spec.offset == 0L && spec.size == currentSize && spec.size <= spec.bytes && result.toByteArray().size.toLong() == spec.size
+                                put("complete", complete)
+                                if (!complete) {
+                                    val next = runCatching { json.parseToJsonElement(result).jsonObject["next_offset"]?.jsonPrimitive?.longOrNull }.getOrNull()
+                                    if (next != null && next > spec.offset && next <= currentSize) put("next_offset", next)
+                                }
                                 if (!hit) put("page", safePage)
                             }
                         }

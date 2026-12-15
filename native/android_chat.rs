@@ -71,11 +71,6 @@ fn compact_workspace_request(body: &mut Value, budget: usize) {
         "edit_files_batch", "delete_file", "delete_files_batch", "create_directory", "git_diff",
         "git_stage", "git_stage_all", "git_commit", "git_push", "git_deliver"];
     let mut selected: HashSet<String> = core.iter().map(|name| (*name).to_owned()).collect();
-    if budget <= 12000 {
-        for alias in ["git_branch", "apply_patch"] {
-            selected.remove(alias);
-        }
-    }
     if budget >= 24000 {
         selected.extend(["file_info", "git_diff", "git_log", "search_files", "github_workflow_runs",
             "github_workflow_jobs", "github_job_logs"].iter().map(|name| (*name).to_owned()));
@@ -84,8 +79,10 @@ fn compact_workspace_request(body: &mut Value, budget: usize) {
     for item in items {
         if item["type"] == "function_call" && item["name"] == "tool_catalog" {
             if let Ok(args) = serde_json::from_str::<Value>(value_str(&item["arguments"])) {
-                selected.extend(value_str(&args["names"]).split(',').map(str::trim)
-                    .filter(|name| !name.is_empty()).take(8).map(str::to_owned));
+                let names: Vec<&str> = if let Some(array) = args["names"].as_array() {
+                    array.iter().filter_map(Value::as_str).collect()
+                } else { value_str(&args["names"]).split(',').collect() };
+                selected.extend(names.into_iter().map(str::trim).filter(|name| !name.is_empty()).take(128).map(str::to_owned));
             }
         }
     }
@@ -110,6 +107,35 @@ fn compact_workspace_request(body: &mut Value, budget: usize) {
             lower.contains("known_receipt") { continue; }
         reads.insert(value_str(&item["call_id"]).to_owned(), (value_str(&item["name"]).to_owned(), arguments.to_owned()));
     }
+    // Keep receipt-bearing batches intact. Index their actual pages (not requested byte limits):
+    // a later or earlier plain read of the exact same path, offset and text is redundant.
+    // Never treat different contents or incomplete ranges as equivalent.
+    let mut batch_pages: HashSet<(String, u64, String)> = HashSet::new();
+    let mut cached_pages: HashSet<(String, u64, String)> = HashSet::new();
+    for item in items.iter() {
+        if item["type"] != "function_call_output" { continue; }
+        let Some((name, args)) = reads.get(value_str(&item["call_id"])) else { continue; };
+        let Ok(content) = text_parts(&item["output"]) else { continue; };
+        let Ok(payload) = serde_json::from_str::<Value>(&content) else { continue; };
+        if name == "read_files_batch" {
+            if let Some(files) = payload["files"].as_array() {
+                for file in files {
+                    if let (Some(path), Some(offset), Some(page), Some(_receipt)) =
+                        (file["path"].as_str(), file["offset"].as_u64(), file["page"].as_str(), file["receipt"].as_str()) {
+                        batch_pages.insert((path.to_owned(), offset, page.to_owned()));
+                    }
+                }
+            }
+        } else if name == "read_file_cached" {
+            if let (Ok(args), Some(page), Some(_receipt)) =
+                (serde_json::from_str::<Value>(args), payload["content"].as_str(), payload["receipt"].as_str()) {
+                if let Some(path) = args["path"].as_str() {
+                    let offset = args["offset"].as_u64().or_else(|| args["offset"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0);
+                    cached_pages.insert((path.to_owned(), offset, page.to_owned()));
+                }
+            }
+        }
+    }
     let mut retained = HashSet::new();
     let mut kept_bytes = 0usize;
     let mut kept_pages = 0usize;
@@ -123,7 +149,15 @@ fn compact_workspace_request(body: &mut Value, budget: usize) {
         if content.len() < 96 || content.contains("Tool failed") ||
             content.contains("\"success\":false") { continue; }
         let key = (name.clone(), args.clone(), content.clone());
-        let duplicate = retained.contains(&key);
+        let cross_duplicate = if matches!(name.as_str(), "read_file" | "read_file_range") {
+            serde_json::from_str::<Value>(args).ok().and_then(|args| {
+                let path = args["path"].as_str()?.to_owned();
+                let offset = if name == "read_file" { 0 } else { args["offset"].as_u64().or_else(|| args["offset"].as_str().and_then(|s| s.parse().ok()))? };
+                let page = (path, offset, content.clone());
+                Some(batch_pages.contains(&page) || cached_pages.contains(&page))
+            }).unwrap_or(false)
+        } else { false };
+        let duplicate = retained.contains(&key) || cross_duplicate;
         // A conditional receipt may refer to a unique full page. Only deduplicate exact receipt pages.
         let receipt_page = name == "read_file_cached" || name == "read_files_batch" || content.contains("receipt");
         let omit = duplicate || !receipt_page && content.len() >= 256 && kept_pages >= 2 && kept_bytes.saturating_add(content.len()) > source_budget;
@@ -133,7 +167,9 @@ fn compact_workspace_request(body: &mut Value, budget: usize) {
             retained.insert(key);
             continue;
         }
-        let note = if duplicate {
+        let note = if cross_duplicate {
+            "[Repeated read result: the identical path, offset and content are present in a receipt-bearing read in this request. Use that copy.]"
+        } else if duplicate {
             "[Repeated read result: an identical full result occurs later in this request. Use that copy.]"
         } else {
             "[Older read result omitted from wire context. Re-read the original path/range if needed; this is not a mutation receipt.]"
@@ -565,6 +601,38 @@ mod tests {
         assert!(value_str(&body["input"][2]["output"]).contains("Repeated read"));
         let chat = request(&body, "max_tokens", false).unwrap();
         assert_eq!(chat["parallel_tool_calls"], true);
+    }
+
+    #[test]
+    fn cross_tool_repeats_keep_receipt_and_different_versions() {
+        let source = "current source line ".repeat(20);
+        let old = "different source line ".repeat(20);
+        let call = |id: &str, name: &str, args: &str| json!({"type":"function_call","call_id":id,"name":name,"arguments":args});
+        let result = |id: &str, output: String| json!({"type":"function_call_output","call_id":id,"output":output});
+        let batch = json!({"files":[{"path":"a.js","offset":0,"receipt":"r1","complete":true,"page":source}]}).to_string();
+        let args = r#"{"path":"a.js"}"#;
+        let mut body = json!({"tools":[{"type":"function","name":"tool_catalog"}],"input":[
+            call("a","read_files_batch","{}"),result("a",batch.clone()),
+            call("b","read_file",args),result("b",source.clone()),
+            call("c","read_file",args),result("c",old.clone()),
+            call("d","read_file",r#"{"path":"other.js"}"#),result("d",source.clone())
+        ]});
+        compact_workspace_request(&mut body, 32000);
+        assert_eq!(body["input"][1]["output"], batch);
+        assert!(value_str(&body["input"][3]["output"]).contains("receipt-bearing"));
+        assert_eq!(body["input"][5]["output"], old);
+        assert_eq!(body["input"][7]["output"], source);
+    }
+
+    #[test]
+    fn catalog_exposes_more_than_eight_registered_names() {
+        let names: Vec<String> = (0..12).map(|i| format!("extra_{i}")).collect();
+        let mut tools: Vec<Value> = names.iter().map(|name| json!({"type":"function","name":name})).collect();
+        tools.push(json!({"type":"function","name":"tool_catalog"}));
+        let arguments = json!({"names":names.join(",") + ",not_registered"}).to_string();
+        let mut body = json!({"tools":tools,"input":[{"type":"function_call","name":"tool_catalog","call_id":"c","arguments":arguments}]});
+        compact_workspace_request(&mut body, 8000);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 13);
     }
 
     #[test]

@@ -17,6 +17,9 @@ internal fun normalizeWorkspaceArguments(tool: String, args: JsonObject): JsonOb
         val value = args[key] as? JsonPrimitive ?: continue
         if (!value.isString && value.longOrNull != null) put(key, value.content)
     }
+    if (tool == "tool_catalog" && args["names"] is JsonArray) {
+        put("names", (args["names"] as JsonArray).mapNotNull { (it as? JsonPrimitive)?.takeIf { v -> v.isString }?.content }.joinToString(","))
+    }
     for (key in listOf("edits", "requests", "paths")) {
         val value = args[key]
         if (value is JsonArray) put(key, value.toString())
