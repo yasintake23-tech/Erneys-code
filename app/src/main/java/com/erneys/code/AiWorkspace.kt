@@ -254,7 +254,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
                 items(visible, key = { it.sequence }) { item ->
                     if (item.role == "assistant" && item.execution.isNotBlank()) {
                         val report by produceState<AgentReport?>(null, item.sequence, reportRevision) { value = vm.reportFor(item) }
-                        report?.let { SavedAgentReport(it) }
+                        report?.let { saved -> SavedAgentReport(saved) { vm.downloadAgentTrace(saved) } }
                     }
                     MessageRow(item, { image = it }, { vm.bookmark(item) }, {
                         vm.changeComposer(item.body); vm.composerMode.value = AgentMode.ASK; edit = item.sequence
@@ -634,6 +634,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
     val state by vm.agentState.collectAsStateWithLifecycle()
     val steps by vm.toolHistory.collectAsStateWithLifecycle()
     val activities by vm.agentActivities.collectAsStateWithLifecycle()
+    val traceId by vm.agentTraceId.collectAsStateWithLifecycle()
     val approval by vm.toolApproval.collectAsStateWithLifecycle()
     val apk by vm.downloaded.collectAsStateWithLifecycle()
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -720,6 +721,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
             TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) t("Hide timeline", "Zaman çizelgesini gizle") else t("Show timeline", "Zaman çizelgesini göster")) }
             if (state != "running") TextButton(onClick = onChanges) { Text(t("Changes", "Değişiklikler")) }
         }
+        if (traceId.isNotBlank()) TextButton(onClick = { vm.downloadAgentTrace() }) { Text(t("Download task log", "Görev günlüğünü indir")) }
         receipts.forEach { Text(it, color = mint, fontFamily = mono, style = MaterialTheme.typography.labelSmall) }
         if (apk != null && receipts.any { it.startsWith("github_download_apk") }) TextButton(onClick = {
             val file = apk ?: return@TextButton

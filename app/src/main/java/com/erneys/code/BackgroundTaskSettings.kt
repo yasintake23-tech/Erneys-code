@@ -47,6 +47,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
         if (Build.VERSION.SDK_INT >= 33) OutlinedButton(onClick = { permission.launch(Manifest.permission.POST_NOTIFICATIONS) }) {
             Text(t("Allow task notifications", "Görev bildirimlerine izin ver"))
         }
+        OutlinedButton(onClick = { vm.downloadAgentTrace() }) { Text(t("Download latest agent log", "Son ajan günlüğünü indir")) }
         if (recoveryFlow != null) {
             val interrupted by recoveryFlow.collectAsStateWithLifecycle()
             interrupted?.let { record ->

@@ -7,7 +7,8 @@ import java.io.File
 @Serializable
 data class AgentReport(val state: String, val elapsed: Long, val input: Long?, val output: Long?,
     val proposals: Int, val activities: List<AgentActivity>, val receipts: List<String>, val timing: AgentTiming? = null,
-    val requests: NativeRequestProgress? = null)
+    val requests: NativeRequestProgress? = null, val traceId: String = "", val traceIncomplete: Boolean = false,
+    val error: String = "")
 
 internal class AgentReportStore(private val directory: File) {
     private fun folder(conversation: String) = File(directory, changeFingerprint(conversation))
@@ -21,13 +22,11 @@ internal class AgentReportStore(private val directory: File) {
             temp.writeText(json.encodeToString(report))
             check(temp.renameTo(file))
         } finally { temp.delete() }
-        // Bound the local archive independently from the chat database.
-        file.parentFile?.listFiles()?.filter { it.extension == "json" }?.sortedByDescending(File::lastModified)
-            ?.drop(100)?.forEach { it.delete() }
+        // Reports belong to conversation history and are removed only with that conversation.
     }
     @Synchronized fun read(message: Message): AgentReport? = runCatching {
         val file = target(message)
-        if (!file.isFile || file.length() > 1_000_000L) null else json.decodeFromString<AgentReport>(file.readText())
+        if (!file.isFile || file.length() > 16_000_000L) null else json.decodeFromString<AgentReport>(file.readText())
     }.getOrNull()
     @Synchronized fun remove(conversation: String) { folder(conversation).deleteRecursively() }
 }

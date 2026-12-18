@@ -80,16 +80,18 @@ internal class BackgroundTaskController(private val context: Context) {
         saved
     }
 
-    private fun continuation(): TaskJournal? = runCatching {
-        continuationStore.getString("last", null)?.let { json.decodeFromString<TaskJournal>(it) }
+    private fun continuation(conversation: String): TaskJournal? = runCatching {
+        val scoped = continuationStore.getString("conversation-$conversation", null)
+        (scoped ?: continuationStore.getString("last", null))?.let { json.decodeFromString<TaskJournal>(it) }
+            ?.takeIf { it.conversation == conversation }
     }.getOrNull()
 
     private fun saveContinuation(record: TaskJournal): Boolean =
-        continuationStore.edit().putString("last", json.encodeToString(record)).commit()
+        continuationStore.edit().putString("conversation-${record.conversation}", json.encodeToString(record)).commit()
 
     fun resumeFor(project: String, conversation: String, repository: String, branch: String,
                   profileId: String, destination: String, model: String, account: String): TaskJournal? = synchronized(gate) {
-        continuation()?.takeIf { it.matchesContinuation(project, conversation, repository, branch, profileId, destination, model, account) }
+        continuation(conversation)?.takeIf { it.matchesContinuation(project, conversation, repository, branch, profileId, destination, model, account) }
     }
 
     fun retainInterruption() = synchronized(gate) {
@@ -102,8 +104,11 @@ internal class BackgroundTaskController(private val context: Context) {
         currentJournal?.let { record ->
             if (record.phase == "resumable" && recovery.value == null) {
                 if (!saveContinuation(record)) recovery.value = record.copy(phase = "interrupted")
-            } else if (record.phase == "completed" && continuation()?.conversation == record.conversation) {
-                continuationStore.edit().remove("last").commit()
+            } else if (record.phase == "completed") {
+                val edit = continuationStore.edit().remove("conversation-${record.conversation}")
+                if (continuationStore.getString("last", null)?.let { runCatching { json.decodeFromString<TaskJournal>(it).conversation }.getOrNull() } == record.conversation)
+                    edit.remove("last")
+                edit.commit()
             }
         }
         if (store.getString("active_id", null) == lease.id && recovery.value == null) {

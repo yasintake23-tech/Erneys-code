@@ -61,11 +61,50 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
     val reportRevision = MutableStateFlow(0L)
     val requestPhase = MutableStateFlow("")
     private val reportStore = AgentReportStore(File(app.noBackupFilesDir, "agent-reports"))
+    private val traceStore = AgentTraceStore(File(app.noBackupFilesDir, "agent-traces"))
+    @Volatile private var activeTrace: AgentTrace? = null
+    val agentTraceId = MutableStateFlow("")
+    private var agentFailureDetail = ""
+    private fun trace(kind: String, detail: String) { activeTrace?.event(kind, detail) }
+    internal fun downloadAgentTrace(report: AgentReport? = null) {
+        val traceId = report?.traceId?.ifBlank { null } ?: agentTraceId.value.ifBlank { traceStore.latest().orEmpty() }
+        viewModelScope.launch(Dispatchers.IO) {
+            var uri: android.net.Uri? = null
+            try {
+                val resolver = app.contentResolver
+                val name = "ERNEYS-task-" + (traceId.take(12).ifBlank { id().take(12) }) + "-" + System.currentTimeMillis()
+                val hasTrace = traceId.isNotBlank()
+                val values = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name + if (hasTrace) ".jsonl" else ".json")
+                    put(android.provider.MediaStore.MediaColumns.MIME_TYPE, if (hasTrace) "application/x-ndjson" else "application/json")
+                    put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS + "/ERNEYS-CODE")
+                    put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                uri = checkNotNull(resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values))
+                resolver.openOutputStream(uri)?.use { out ->
+                    if (hasTrace) check(traceStore.export(traceId, out)) { "Task trace unavailable" }
+                    else {
+                        checkNotNull(report) { "No task log has been saved yet" }
+                        out.write(json.encodeToString(report).toByteArray(Charsets.UTF_8))
+                    }
+                } ?: error("Downloads unavailable")
+                values.clear()
+                values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                notice(localized("Log saved in Downloads/ERNEYS-CODE. Review private code before sharing.",
+                    "Günlük Downloads/ERNEYS-CODE klasörüne kaydedildi. Paylaşmadan önce özel kaynak kodları kontrol edin."))
+            } catch (error: Exception) {
+                uri?.let { runCatching { app.contentResolver.delete(it, null, null) } }
+                notice(localized("Could not export task log", "Görev günlüğü indirilemedi") + ": " + error.javaClass.simpleName)
+            }
+        }
+    }
     suspend fun reportFor(message: Message): AgentReport? = withContext(Dispatchers.IO) { reportStore.read(message) }
     private fun rememberReport(message: Message) {
         val report = AgentReport(agentState.value, (System.currentTimeMillis() - agentStart.value).coerceAtLeast(0),
             agentUsage.value.input, agentUsage.value.output, changes.value.size,
-            agentActivities.value.takeLast(100).map { it.copy(detail = it.detail.take(2000)) }, verifiedGit.value.takeLast(12), agentTiming.value, agentRequests.value)
+            agentActivities.value, verifiedGit.value, agentTiming.value, agentRequests.value,
+            activeTrace?.id.orEmpty(), activeTrace?.incomplete == true, agentFailureDetail)
         runCatching { reportStore.save(message, report) }.onSuccess { reportRevision.update { it + 1 } }
     }
     val agentUsage = MutableStateFlow(Tokens())
@@ -1022,6 +1061,9 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             lastToolFinishedAt.value = 0L
             agentTiming.value = null
             agentRequests.value = null
+            activeTrace = null
+            agentTraceId.value = ""
+            agentFailureDetail = ""
             executionNarrative.value = ""
             agentState.value = "running"
             lastRequestFailed.value = false
@@ -1041,9 +1083,12 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             }
             catch (cancelled: CancellationException) {
                 agentState.value = "cancelled"
+                if (activeTrace != null) lastRequestFailed.value = true
+                trace("cancelled", "User or host cancelled the running task; workspace changes are retained.")
                 throw cancelled
             }
             catch (error: Exception) {
+                trace("host_error", diagnosticError(error))
                 if (agentState.value == "running") agentState.value = "failed"
                 if (automatic != null && agentState.value == "failed") backgroundTasks?.let { manager ->
                     manager.checkpoint { it.copy(phase = "interrupted", autoEligible = false) }
@@ -1053,6 +1098,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 notice(failure(error))
             }
             finally {
+                trace("task_end", "state=${agentState.value}; requests=${agentRequests.value}; timing=${agentTiming.value}")
                 liveClock = null
                 timeRemaining.value = null
                 lease?.let { backgroundTasks?.release(it) }
@@ -1765,6 +1811,11 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         val secret = profiles.secret(profile)
         val taskContext = currentCoroutineContext()
         val githubToken = vault.get("github")
+        val protected = listOf(secret.key, githubToken) + secret.headers.values
+        val taskTrace = traceStore.begin { redact(it, protected) }
+        activeTrace = taskTrace
+        agentTraceId.value = taskTrace.id
+        trace("task_start", "project=$name; branch=$actualBranch; repo=${association.value?.slug}; conversation=${conversation.id}; mode=$mode; provider=${settings.provider}; host=${settings.base().host}; model=${settings.model}; configuredRequests=${policy.inferenceRequests}; timeMinutes=${policy.minutes}\nUser goal: $prompt")
         val recoveryNow = System.currentTimeMillis()
         val clock = AdjustableTaskClock(policy.minutes, remainingMillis = automatic?.timeLeft(recoveryNow),
             elapsedMillis = automatic?.let { (recoveryNow - it.started).coerceAtLeast(0) } ?: 0L)
@@ -1823,7 +1874,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 destination = profile.destination(), model = settings.model, account = gitAccount.value?.login.orEmpty(),
                 goalSequence = savedGoal?.sequence?.takeIf { resumeRecord != null } ?: previousGoalMessage?.sequence ?: userSequence,
                 ownership = toolHost.continuationOwnership(), requestsUsed = initialRequests,
-                counterName = durableCounter?.name.orEmpty(), policyHash = recoveryPolicyHash(policy),
+                counterName = durableCounter?.name.orEmpty(), traceId = taskTrace.id, policyHash = recoveryPolicyHash(policy),
                 settingsHash = recoverySettingsHash(settings), workspaceFingerprint = initialFingerprint,
                 autoEligible = autoRecoveryEnabled.value && noSpendCaps(settings) && attachments.isEmpty() && initialFingerprint.isNotBlank(),
                 pushesUsed = automatic?.pushesUsed ?: 0) }) {
@@ -1839,6 +1890,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 "Hızlı başlangıç: boş çalışma alanı doğrulandı; demo doğrudan oluşturuluyor.")
             agentActivities.value = listOf(AgentActivity(id(), "agent_update", "", System.currentTimeMillis(), "completed", detail = executionNarrative.value))
         }
+        trace("budget", "effectiveRequests=$safeRequests; initialRequests=$initialRequests; context=${settings.context}; maxOutput=${settings.maxTokens}; timeout=${settings.timeout}")
         val native = CodexRuntime.start(app, viewModelScope, profile.copy(settings = settings), secret, requestLimit = safeRequests, parallelReadOnly = mode != AgentMode.AGENT,
             durableCounter = durableCounter, initialRequests = initialRequests) { method, params ->
             withContext(Dispatchers.IO) { brokerGate.withLock {
@@ -1846,6 +1898,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 else {
                     val update = agentText.value.trim()
                     if (update.isNotBlank()) {
+                        trace("agent_message", update)
                         agentActivities.update { (it + AgentActivity(id(), "agent_update", "", System.currentTimeMillis(), "completed", detail = update.take(6000))).takeLast(300) }
                         agentText.value = ""
                     }
@@ -1858,6 +1911,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                     requestPhase.value = "tool_running"
                     executionNarrative.value = localized("Executing $tool", "$tool çalıştırılıyor") + if (target.isBlank()) "" else " · $target"
                     val entry = AgentActivity(id(), tool, target, System.currentTimeMillis())
+                    trace("tool_start", "id=${entry.id}; tool=$tool\n$args")
                     agentActivities.update { (it + entry).takeLast(300) }
                     try {
                         if (journalMutation(tool)) backgroundTasks?.let { manager ->
@@ -1867,6 +1921,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                         val ok = result["success"]?.jsonPrimitive?.booleanOrNull == true
                         val detail = result.arr("contentItems").firstOrNull()?.jsonObject?.str("text").orEmpty()
                         val status = if (ok) "completed" else "failed"
+                        trace("tool_result", "id=${entry.id}; tool=$tool; status=$status; elapsedMs=${System.currentTimeMillis() - entry.started}\n$detail")
                         val summary = if (!ok) detail.take(240) else when (tool) {
                             "read_file", "read_file_range", "read_file_cached", "read_lines", "read_files_batch" -> "${detail.toByteArray().size} bytes returned"
                             "list_tree", "list_files", "search_code", "search_files" -> "Page returned (${detail.toByteArray().size} bytes)"
@@ -1895,6 +1950,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                         }
                         result
                     } catch (failure: Throwable) {
+                        trace("tool_exception", "id=${entry.id}; tool=$tool; " + diagnosticError(failure))
                         agentActivities.update { list -> list.map { if (it.id == entry.id) it.copy(status = "failed", elapsed = System.currentTimeMillis() - entry.started,
                             summary = "Interrupted or denied") else it } }
                         throw failure
@@ -1939,6 +1995,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                         counts = usageCounter.record(usage.child("total"), usage.child("last"))
                         agentUsage.value = counts
                         agentRequests.value = native.requestProgress() ?: agentRequests.value
+                        trace("usage", "tokens=$counts; requests=${agentRequests.value}; timing=${timing.snapshot()}")
                         backgroundTasks?.checkpoint { it.copy(input = counts.input, output = counts.output,
                             requestsUsed = agentRequests.value?.used ?: it.requestsUsed) }
                     }
@@ -1946,6 +2003,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                         timing.move(AgentPhase.OTHER)
                         agentTiming.value = timing.snapshot()
                         val turn = data.child("turn")
+                        trace("native_turn", "status=${turn.str("status")}; error=${turn.child("error")}")
                         if (turn.str("status") == "interrupted") agentState.value = "cancelled"
                         if (turn.str("status") == "failed") finished.completeExceptionally(ProviderFailure(
                             redact(turn.child("error").str("message"), listOf(secret.key, vault.get("github")) + secret.headers.values)
@@ -2095,8 +2153,13 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 lastRequestFailed.value = true
             }
         } catch (cancelled: CancellationException) {
-            agentState.value = "cancelled"; throw cancelled
+            agentState.value = "cancelled"
+            lastRequestFailed.value = true
+            trace("cancelled", "Agent stopped; completed operations retained.")
+            throw cancelled
         } catch (failure: Exception) {
+            agentFailureDetail = redactDiagnostic(redact(diagnosticError(failure), protected)).take(4000)
+            trace("agent_error", agentFailureDetail)
             if (localRequestBudgetReached(failure.message)) {
                 agentState.value = "budget_paused"
                 lastRequestFailed.value = true
@@ -2152,6 +2215,9 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 val text = listOf(agentText.value, receiptNote, terminalNote).filter { it.isNotBlank() }.joinToString("\n\n").ifBlank {
                     localized("The agent did not return a text answer. See the task activity below.", "Ajan metin yanıtı vermedi. İşlem kaydını aşağıdan inceleyin.")
                 }
+                trace("agent_final", text)
+                if (reasoning.value.isNotBlank()) trace("provider_summary", reasoning.value)
+                trace("final_state", "state=${agentState.value}; requests=${agentRequests.value}; usage=$counts; timing=${agentTiming.value}; receipts=${verifiedGit.value}")
                 val reply = Message(conversation.id, "assistant", text, execution = mode.name)
                 val sequence = dao.append(reply)
                 rememberReport(reply.copy(sequence = sequence))

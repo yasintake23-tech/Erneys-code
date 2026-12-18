@@ -82,7 +82,7 @@ import androidx.compose.ui.unit.dp
     else -> tool.replace('_', ' ')
 }
 
-@Composable internal fun SavedAgentReport(report: AgentReport) {
+@Composable internal fun SavedAgentReport(report: AgentReport, download: () -> Unit) {
     var open by rememberSaveable { mutableStateOf(false) }
     Surface(color = raised, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth().padding(top = 5.dp)) {
         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -104,7 +104,10 @@ import androidx.compose.ui.unit.dp
             report.requests?.let { progress -> Text(if (progress.unlimited) t("Model requests: ${progress.used} · unlimited", "Model istekleri: ${progress.used} · sınırsız")
                 else t("Model requests: ${progress.used}/${progress.limit}", "Model istekleri: ${progress.used}/${progress.limit}"),
                 color = muted, style = MaterialTheme.typography.labelSmall) }
+            TextButton(onClick = download) { Text(t("Download task log", "Görev günlüğünü indir")) }
+            if (report.traceIncomplete) Text(t("Some log entries were truncated or could not be saved.", "Bazı günlük kayıtları kısaltıldı veya kaydedilemedi."), color = MaterialTheme.colorScheme.error)
             if (open) {
+                if (report.error.isNotBlank()) SelectionContainer { Text(report.error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall) }
                 report.timing?.let { times -> Text(t("Model/transport: ${times.modelMillis} ms · tools: ${times.toolMillis} ms · retry: ${times.retryMillis} ms",
                     "Model/ağ: ${times.modelMillis} ms · araçlar: ${times.toolMillis} ms · hata beklemesi: ${times.retryMillis} ms"), color = muted, style = MaterialTheme.typography.labelSmall) }
                 report.receipts.forEach { Text(it, color = mint, style = MaterialTheme.typography.labelSmall) }

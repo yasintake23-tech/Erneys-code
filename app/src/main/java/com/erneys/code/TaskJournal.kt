@@ -37,7 +37,8 @@ internal data class TaskJournal(
     val workspaceFingerprint: String = "",
     val autoRestarts: Int = 0,
     val autoEligible: Boolean = false,
-    val pushesUsed: Int = 0
+    val pushesUsed: Int = 0,
+    val traceId: String = ""
 ) {
     fun before(tool: String): TaskJournal = copy(pendingOperation = tool, phase = "executing",
         autoEligible = autoEligible && pendingOperation.isBlank())
