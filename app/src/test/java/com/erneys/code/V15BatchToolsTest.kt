@@ -223,4 +223,18 @@ class V15BatchToolsTest {
         assertFalse(files[1].jsonObject["complete"]!!.jsonPrimitive.boolean)
         assertEquals(256L, files[1].jsonObject["next_offset"]!!.jsonPrimitive.long)
     }
+    @Test fun eofAndInvalidOffsetDoNotPoisonOtherBatchItems() {
+        val ws = workspace()
+        ws.write("demo", "a.txt", null, "0123456789")
+        ws.write("demo", "b.txt", null, "valid")
+        val host = WorkspaceTools(ws, "demo", emptyList())
+        val result = call(host, "read_files_batch", "requests", """[{"path":"a.txt","offset":7},{"path":"a.txt","offset":999},{"path":"b.txt"}]""")
+        assertTrue(ok(result))
+        val files = json.parseToJsonElement(result.arr("contentItems").single().jsonObject.str("text")).jsonObject.arr("files")
+        assertTrue(files[0].jsonObject["eof"]!!.jsonPrimitive.boolean)
+        assertFalse(files[0].jsonObject["complete"]!!.jsonPrimitive.boolean)
+        assertEquals("789", files[0].jsonObject.str("page"))
+        assertFalse(files[1].jsonObject["ok"]!!.jsonPrimitive.boolean)
+        assertTrue(files[2].jsonObject["complete"]!!.jsonPrimitive.boolean)
+    }
 }

@@ -115,7 +115,7 @@ fn compact_workspace_request(body: &mut Value, budget: usize) {
     let focus = items.iter().rev().filter(|i| i["type"] == "function_call_output")
         .find_map(|i| {
             let name = calls.get(value_str(&i["call_id"]))?;
-            if !matches!(*name, "read_lines" | "read_lines_batch" | "inspect_source" | "search_matches" | "search_symbols" | "source_outline" | "terminal" | "list_tree" | "list_files" | "git_status") { return None; }
+            if !matches!(*name, "read_lines" | "read_lines_batch" | "read_files_batch" | "inspect_source" | "search_matches" | "search_symbols" | "source_outline" | "terminal" | "list_tree" | "list_files" | "git_status") { return None; }
             let payload = serde_json::from_str::<Value>(&text_parts(&i["output"]).ok()?).ok()?;
             let stage = payload["work_progress"]["stage"].as_str()?;
             Some(stage == "focus" && payload["work_progress"]["stagnant_reads"].as_u64().unwrap_or(0) >= 2)
@@ -192,7 +192,7 @@ fn compact_workspace_request(body: &mut Value, budget: usize) {
     // The configured context is in tokens; this is only a conservative source-byte budget.
     // Reserve the declared output and a share for instructions/tool schemas.
     let output = body_output_reserve;
-    let source_budget = budget.saturating_sub(output).clamp(4096, 32000);
+    let source_budget = budget.saturating_sub(output).saturating_mul(2).clamp(4096, 512000);
     // Work backwards: the latest exact source copy is always retained.
     for item in items.iter_mut().rev() {
         if item["type"] != "function_call_output" { continue; }

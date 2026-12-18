@@ -15,7 +15,7 @@ private val tools = listOf(
     ToolSpec("list_tree", "List descendant paths with a continuation cursor", listOf("path"), listOf("cursor")),
     ToolSpec("read_file", "Read a UTF-8 file page; large files report next byte offset", listOf("path"), listOf("bytes")),
     ToolSpec("read_file_range", "Read a UTF-8 file from a byte offset; use the returned next offset", listOf("path", "offset"), listOf("bytes")),
-    ToolSpec("read_files_batch", "Read up to 8 related file pages in ONE call. requests is a structured JSON array (not a quoted string): [{\"path\":\"src/a.kt\",\"offset\":0,\"bytes\":2048}]. Combined output bounded. Each page reports its actual offset and whether it is a complete file. Reuse complete files across tools; continue only at next_offset for incomplete pages. Pass known_receipt only when content is already in context.", listOf("requests")),
+    ToolSpec("read_files_batch", "Read up to 8 related file pages in ONE call. requests is a structured JSON array (not a quoted string): [{\"path\":\"src/a.kt\",\"offset\":0,\"bytes\":2048}]. Combined output bounded. Each page reports eof, size, remaining bytes, and exact next_offset. Stop at eof even when complete=false. Small files receive full pages when capacity allows. Errors are per file; do not reread successful files. Pass known_receipt only when content is already in context.", listOf("requests")),
     ToolSpec("read_file_cached", "Read a page with a content receipt. Supply known_receipt only if this exact page is already available in your current context; omit it to get full content.", listOf("path"), listOf("offset", "bytes", "known_receipt")),
     ToolSpec("read_lines", "Read exact numbered UTF-8 lines; count clamped to 200, use next_line for missing lines. Prefer read_lines_batch for several ranges.", listOf("path", "start"), listOf("count")),
     ToolSpec("read_lines_batch", "Read up to 8 related line ranges in one call. ranges is an array of {path,start,count}. Overlapping ranges are merged, actual pages report next_line. Use exact source for edits.", listOf("ranges")),
@@ -122,6 +122,7 @@ class WorkspaceTools(
     private val symbols = PersistentSymbolIndex(workspace, project)
     private val repeatedSearch = LinkedHashMap<String, Int>()
     private val coverage = SourceCoverage()
+    private val byteCoverage = ByteCoverage()
     private val progress = WorkProgress()
     private val startupSourceHashes = mutableMapOf<String, String>()
     private val taskId = id()
@@ -194,7 +195,7 @@ class WorkspaceTools(
                 val objectResult = runCatching { json.parseToJsonElement(result) as? JsonObject }.getOrNull()
                 val enriched = if (objectResult != null && effectiveName in setOf("read_lines", "read_lines_batch", "inspect_source",
                     "search_symbols", "source_outline", "search_matches", "search_code", "search_files", "list_tree", "list_files",
-                    "git_status", "github_workflow_runs", "github_workflow_jobs")) buildJsonObject {
+                    "read_files_batch", "git_status", "github_workflow_runs", "github_workflow_jobs")) buildJsonObject {
                     objectResult.forEach { (field, value) -> put(field, value) }
                     if (mode == AgentMode.AGENT) put("work_progress", phase)
                 }.toString() else result
@@ -210,7 +211,7 @@ class WorkspaceTools(
                 } else enriched
             } finally {
                 // An attempted mutation may change source/Git state even if it returns an error.
-                if (effectiveName in writeTools) { sourceSearch.clear(); repeatedSearch.clear(); symbols.invalidate(); coverage.invalidate() }
+                if (effectiveName in writeTools) { sourceSearch.clear(); repeatedSearch.clear(); symbols.invalidate(); coverage.invalidate(); byteCoverage.clear() }
             }
         }
         outcome.exceptionOrNull()?.let { if (it is java.util.concurrent.CancellationException) throw it }
@@ -449,46 +450,61 @@ class WorkspaceTools(
                 val items = parseWorkspaceBatch(raw, "requests", allowReadClosure = true)
                 require(items.size in 1..8)
                 chargeBatch(items.size)
-                val perFile = readBudget?.perFile(items.size) ?: minOf(4096, 12_288 / items.size)
+                val budget = readBudget?.batchBytes ?: 12_288
                 val branchSnapshot = runCatching(git::currentBranch).getOrDefault("")
                 val headSnapshot = runCatching(git::head).getOrDefault("")
-                data class PageRequest(val relative: String, val offset: Long, val bytes: Int, val known: String?, val proposal: String?, val size: Long)
+                data class PageRequest(val relative: String, val offset: Long, val demand: Int, val known: String?, val proposal: String?, val size: Long)
                 val requests = items.map { item ->
                     context.ensureActive()
-                    val spec = item.jsonObject
-                    val relative = regularPath(spec.str("path"), false)
-                    val offset = spec.str("offset").ifBlank { "0" }.toLong()
-                    val bytes = spec.str("bytes").ifBlank { "$perFile" }.toInt().coerceIn(256, perFile)
-                    val proposal = if (relative in proposals) read(relative) else null
-                    val size = proposal?.toByteArray()?.size?.toLong() ?: workspace.resolve(project, relative).length()
-                    PageRequest(relative, offset, bytes, spec.str("known_receipt").ifBlank { null }, proposal, size)
+                    runCatching {
+                        val spec = item.jsonObject
+                        val relative = regularPath(spec.str("path"), false)
+                        val offset = spec.str("offset").ifBlank { "0" }.toLong()
+                        val requested = spec.str("bytes").ifBlank { "$budget" }.toInt().coerceIn(256, readBudget?.maxBytes ?: budget)
+                        val proposal = if (relative in proposals) read(relative) else null
+                        val file = workspace.resolve(project, relative)
+                        require(proposal != null || file.isFile) { "Not a regular file" }
+                        val size = proposal?.toByteArray()?.size?.toLong() ?: file.length()
+                        require(offset in 0..size) { "Offset $offset outside file of $size bytes; use a returned next_offset or stop at EOF" }
+                        PageRequest(relative, offset, minOf(requested.toLong(), size - offset).toInt(), spec.str("known_receipt").ifBlank { null }, proposal, size)
+                    }.onFailure { if (it is java.util.concurrent.CancellationException) throw it }
                 }
-                // Worker threads read immutable proposal snapshots or independent file handles only.
-                // Receipt cache and task budgets remain on the broker thread.
-                val pages = parallelReadPages(requests, context) { spec ->
-                    check(remainingBudget() > 0L)
-                    if (spec.proposal != null) sliceText(spec.proposal, spec.offset, spec.bytes)
-                    else readRange(workspace.resolve(project, spec.relative), spec.offset, spec.bytes)
+                val allocations = allocateReadBytes(requests.map { it.getOrNull()?.demand ?: 0 }, budget)
+                val pages = parallelReadPages(requests.zip(allocations), context) { (request, allocation) ->
+                    runCatching {
+                        check(remainingBudget() > 0L)
+                        val spec = request.getOrThrow()
+                        if (spec.proposal != null) textBytePage(spec.proposal, spec.offset, allocation.coerceAtLeast(1))
+                        else readBytePage(workspace.resolve(project, spec.relative), spec.offset, allocation.coerceAtLeast(1))
+                    }.onFailure { if (it is java.util.concurrent.CancellationException) throw it }
                 }
                 buildJsonObject {
+                    put("batch_bytes_budget", budget)
+                    put("note", "Each file is independent. eof=true means stop reading that file; complete means this page contains the entire file. Only follow next_offset when present. Do not restart completed inspection.")
                     putJsonArray("files") {
-                        requests.zip(pages).forEach { (spec, result) ->
+                        pages.forEachIndexed { index, result ->
                             context.ensureActive()
-                            refreshStartupHash(spec.relative, spec.offset, spec.bytes, result)
-                            val safePage = protect(result)
-                            val scope = "$project:$branchSnapshot:$headSnapshot:${spec.relative}:${spec.offset}:${spec.bytes}"
-                            val (receipt, hit) = readReceipts.unchanged(scope, safePage, spec.known)
+                            val spec = requests[index].getOrNull()
+                            val page = result.getOrNull()
                             addJsonObject {
-                                put("path", spec.relative); put("receipt", receipt); put("unchanged", hit)
-                                put("offset", spec.offset)
-                                val currentSize = spec.proposal?.toByteArray()?.size?.toLong() ?: workspace.resolve(project, spec.relative).length()
-                                val complete = spec.offset == 0L && spec.size == currentSize && spec.size <= spec.bytes && result.toByteArray().size.toLong() == spec.size
-                                put("complete", complete)
-                                if (!complete) {
-                                    val next = runCatching { json.parseToJsonElement(result).jsonObject["next_offset"]?.jsonPrimitive?.longOrNull }.getOrNull()
-                                    if (next != null && next > spec.offset && next <= currentSize) put("next_offset", next)
+                                if (spec == null || page == null) {
+                                    val original = items[index] as? JsonObject
+                                    put("path", spec?.relative ?: original?.str("path").orEmpty())
+                                    put("ok", false)
+                                    put("error", safeWorkspaceToolError(result.exceptionOrNull() ?: IllegalStateException("Read failed")))
+                                    if (spec != null) put("size", spec.size)
+                                } else {
+                                    put("path", spec.relative); put("ok", true)
+                                    page.metadata().forEach { (key, value) -> put(key, value) }
+                                    if (page.complete) refreshStartupHash(spec.relative, 0, allocations[index], page.text)
+                                    val safePage = protect(page.text)
+                                    val scope = "$project:$branchSnapshot:$headSnapshot:${spec.relative}:${page.offset}:${page.end}"
+                                    val (receipt, hit) = readReceipts.unchanged(scope, safePage, spec.known)
+                                    put("receipt", receipt); put("unchanged", hit)
+                                    val stats = byteCoverage.mark(spec.relative, page, safePage)
+                                    put("new_bytes", stats.first); put("repeated_bytes", stats.second)
+                                    if (!hit) put("page", safePage)
                                 }
-                                if (!hit) put("page", safePage)
                             }
                         }
                     }
@@ -1195,7 +1211,7 @@ class WorkspaceTools(
         baseline = git.head()
         deliveryBase = baseline
         originalDirty = git.dirtyPaths()
-        sourceSearch.clear(); symbols.invalidate(); coverage.invalidate()
+        sourceSearch.clear(); symbols.invalidate(); coverage.invalidate(); byteCoverage.clear()
         return result
     }
 
@@ -1411,6 +1427,8 @@ private fun decodePage(bytes: ByteArray, offset: Long, count: Int, size: Long): 
     if (offset == 0L && end.toLong() == size) return text
     return buildJsonObject {
         put("text", text); put("offset", offset); put("size", size)
+        put("end_offset", offset + end); put("remaining_bytes", size - offset - end)
+        put("eof", offset + end == size); put("complete", offset == 0L && end.toLong() == size)
         if (offset + end < size) put("next_offset", offset + end)
     }.toString()
 }

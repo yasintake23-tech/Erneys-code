@@ -50,13 +50,14 @@ internal class WorkProgress {
                 val payload = runCatching { json.parseToJsonElement(result) as? JsonObject }.getOrNull()
                 val pages = if (payload == null) emptyList() else listOf(payload) +
                     payload.arr("ranges").mapNotNull { it as? JsonObject } +
+                    payload.arr("files").mapNotNull { it as? JsonObject } +
                     payload.arr("declarations").mapNotNull { (it as? JsonObject)?.get("source") as? JsonObject }
-                val novel = pages.sumOf { it["new_lines"]?.jsonPrimitive?.intOrNull ?: 0 }
-                val repeated = pages.sumOf { it["repeated_lines"]?.jsonPrimitive?.intOrNull ?: 0 }
+                val novel = pages.sumOf { (it["new_lines"]?.jsonPrimitive?.longOrNull ?: 0L) + (it["new_bytes"]?.jsonPrimitive?.longOrNull ?: 0L) }
+                val repeated = pages.sumOf { (it["repeated_lines"]?.jsonPrimitive?.longOrNull ?: 0L) + (it["repeated_bytes"]?.jsonPrimitive?.longOrNull ?: 0L) }
                 val empty = payload != null && listOf("items", "declarations", "lines").any { key ->
                     payload[key] is JsonArray && payload.arr(key).isEmpty()
                 }
-                if (novel == 0 && (repeated > 0 || empty)) noProgress++ else if (novel > 0) noProgress = 0
+                if (novel == 0L && (repeated > 0 || empty)) noProgress++ else if (novel > 0) noProgress = 0
                 if (stage in setOf(WorkStage.DISCOVER, WorkStage.FOCUS) && (reads >= 8 || noProgress >= 2)) stage = WorkStage.FOCUS
             }
             "create_file", "write_file", "replace_text", "apply_patch", "edit_files_batch", "propose_file" -> {

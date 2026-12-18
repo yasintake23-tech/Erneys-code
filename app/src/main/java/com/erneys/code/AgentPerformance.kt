@@ -11,12 +11,15 @@ import kotlin.coroutines.CoroutineContext
 data class SourceReadBudget(val defaultBytes: Int, val maxBytes: Int, val batchBytes: Int, val listing: Int) {
     fun perFile(count: Int): Int = minOf(maxBytes, batchBytes / count.coerceIn(1, 8))
     // Limit serialized listing rows separately from full source read pages.
-    val listingBytes: Int get() = (batchBytes / 3).coerceIn(2048, 16_384)
+    val listingBytes: Int get() = (batchBytes / 2).coerceIn(2048, 65_536)
     companion object {
         fun forContext(context: Int, output: Int): SourceReadBudget {
             val room = (context - output).coerceAtLeast(512)
-            val single = (room / 2).coerceIn(1024, 32_768)
-            return SourceReadBudget(minOf(8192, single), single, room.coerceIn(2048, 65_536), (room / 400).coerceIn(16, 100))
+            // Reserve system instructions, tools and prior evidence; maximize useful source
+            // rather than imposing a fixed tiny per-file page. Bytes are heuristic, not tokens.
+            val usable = (room - maxOf(2048, room / 3)).coerceAtLeast(512)
+            val batch = (usable.toLong() * 2).coerceIn(2048L, 512_000L).toInt()
+            return SourceReadBudget(batch, batch, batch, (room / 400).coerceIn(16, 100))
         }
     }
 }
