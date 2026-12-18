@@ -82,7 +82,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                     put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
                 }
                 uri = checkNotNull(resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values))
-                resolver.openOutputStream(uri)?.use { out ->
+                resolver.openOutputStream(checkNotNull(uri))?.use { out ->
                     if (hasTrace) check(traceStore.export(traceId, out)) { "Task trace unavailable" }
                     else {
                         checkNotNull(report) { "No task log has been saved yet" }
@@ -1128,6 +1128,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                         }
                     }
                 }
+                activeTrace = null
                 liveClock = null
                 timeRemaining.value = null
                 lease?.let { backgroundTasks?.release(it) }
@@ -1663,7 +1664,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                             "The interrupted task belongs to another workspace, branch or model; review it in Settings"
                         }
                         check(record.pendingOperation.isBlank()) { "An unconfirmed mutation needs review in Settings before continuing" }
-                        check(manager.acknowledgeRecovery()) { "Could not preserve the interrupted task" }
+                        check(manager?.acknowledgeRecovery() == true) { "Could not preserve the interrupted task" }
                     }
                 }
                 if (codex) agent(prompt, execution, approved = profile, attachments = attachments, existingUser = existingUser,
@@ -1865,6 +1866,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         activeTrace = taskTrace
         agentTraceId.value = taskTrace.id
         trace("task_start", "project=$name; branch=$actualBranch; repo=${association.value?.slug}; conversation=${conversation.id}; mode=$mode; provider=${settings.provider}; host=${settings.base().host}; model=${settings.model}; configuredRequests=${policy.inferenceRequests}; timeMinutes=${policy.minutes}\nUser goal: $prompt")
+        trace("network_state", networkDiagnostic(app))
         val recoveryNow = System.currentTimeMillis()
         val clock = AdjustableTaskClock(policy.minutes, remainingMillis = automatic?.timeLeft(recoveryNow),
             elapsedMillis = automatic?.let { (recoveryNow - it.started).coerceAtLeast(0) } ?: 0L)
@@ -1958,7 +1960,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         }
         trace("budget", "effectiveRequests=$safeRequests; initialRequests=$initialRequests; context=${settings.context}; maxOutput=${settings.maxTokens}; timeout=${settings.timeout}")
         val native = CodexRuntime.start(app, viewModelScope, profile.copy(settings = settings), secret, requestLimit = safeRequests, parallelReadOnly = mode != AgentMode.AGENT,
-            durableCounter = durableCounter, initialRequests = initialRequests) { method, params ->
+            durableCounter = durableCounter, initialRequests = initialRequests, networkMetrics = traceStore.metricsFile(taskTrace.id)) { method, params ->
             withContext(Dispatchers.IO) { brokerGate.withLock {
                 if (method != "item/tool/call") toolHost.handle(method, params, taskContext)
                 else {
@@ -2066,6 +2068,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                         backgroundTasks?.checkpoint { it.copy(input = counts.input, output = counts.output,
                             requestsUsed = agentRequests.value?.used ?: it.requestsUsed) }
                     }
+                    "android/rpc_error" -> trace("rpc_error", data.str("error"))
                     "turn/completed" -> {
                         timing.move(AgentPhase.OTHER)
                         agentTiming.value = timing.snapshot()
@@ -2074,7 +2077,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                         if (turn.str("status") == "interrupted") agentState.value = "cancelled"
                         if (turn.str("status") == "failed") finished.completeExceptionally(ProviderFailure(
                             redact(turn.child("error").str("message"), listOf(secret.key, vault.get("github")) + secret.headers.values)
-                                .ifBlank { "Codex turn failed" }.take(220)
+                                .ifBlank { "Codex turn failed" }.let(::redactDiagnostic).take(2000)
                         )) else finished.complete(Unit)
                     }
                 }
@@ -2180,6 +2183,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                         }
                         break
                     } catch (failure: ProviderFailure) {
+                        trace("provider_failure", diagnosticError(failure))
+                        trace("network_state", networkDiagnostic(app))
                         val wait = agentRecoveryDelay(failure, recoveryAttempts)
                         // Keep the same process, request budget, broker, task clock and completed receipts.
                         // Ambiguous mutations are never replayed automatically.

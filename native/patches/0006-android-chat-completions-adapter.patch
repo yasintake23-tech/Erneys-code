@@ -11,7 +11,7 @@
  
  pub struct ResponsesClient<T: HttpTransport, A: AuthProvider> {
      session: EndpointSession<T, A>,
-@@ -139,6 +143,38 @@
+@@ -139,26 +143,67 @@
          compression: Compression,
          turn_state: Option<Arc<OnceLock<String>>>,
      ) -> Result<ResponseStream, ApiError> {
@@ -35,6 +35,8 @@
 +            } else {
 +                android_chat::request(&body, token_parameter, std::env::var_os("ERNEYS_CHAT_USAGE").is_some())?
 +            };
++            let bytes = serde_json::to_vec(&body).map(|v| v.len()).unwrap_or(0);
++            let started = std::time::Instant::now();
 +            let response = self.session.stream_with(
 +                Method::POST,
 +                if messages { "messages" } else { "chat/completions" },
@@ -43,10 +45,38 @@
 +                |req| {
 +                    req.headers.insert(http::header::ACCEPT, HeaderValue::from_static("text/event-stream"));
 +                },
-+            ).await?;
++            ).await;
++            android_chat::record_network_metric("stream_headers", bytes, started.elapsed().as_millis(), response.is_ok());
++            let response = response?;
 +            return Ok(android_chat::stream(response, self.session.provider().stream_idle_timeout, messages));
 +        }
 +
          let request_compression = match compression {
              Compression::None => RequestCompression::None,
              Compression::Zstd => RequestCompression::Zstd,
+         };
+ 
++        #[cfg(target_os = "android")]
++        let (bytes, started) = (serde_json::to_vec(&body).map(|v| v.len()).unwrap_or(0), std::time::Instant::now());
+         let stream_response = self
+             .session
+             .stream_with(
+                 Method::POST,
+                 Self::path(),
+                 extra_headers,
+                 Some(body),
+                 |req| {
+                     req.headers.insert(
+                         http::header::ACCEPT,
+                         HeaderValue::from_static("text/event-stream"),
+                     );
+                     req.compression = request_compression;
+                 },
+             )
+-            .await?;
++            .await;
++        #[cfg(target_os = "android")]
++        android_chat::record_network_metric("stream_headers", bytes, started.elapsed().as_millis(), stream_response.is_ok());
++        let stream_response = stream_response?;
+ 
+         Ok(spawn_response_stream(

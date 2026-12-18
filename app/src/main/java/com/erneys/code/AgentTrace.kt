@@ -21,7 +21,9 @@ internal class AgentTraceStore(private val directory: File) {
         return AgentTrace(id, checkNotNull(file(id)), redaction)
     }
 
-    fun latest(): String? = directory.listFiles()?.filter { it.isFile && it.extension == "jsonl" }
+    fun metricsFile(id: String): File = checkNotNull(file(id)).resolveSibling("$id.network.jsonl")
+
+    fun latest(): String? = directory.listFiles()?.filter { it.isFile && it.extension == "jsonl" && !it.name.endsWith(".network.jsonl") }
         ?.maxByOrNull { it.lastModified() }?.nameWithoutExtension
 
     fun export(id: String, out: OutputStream): Boolean {
@@ -37,7 +39,19 @@ internal class AgentTraceStore(private val directory: File) {
                 remaining -= n
             }
         }
-        return remaining == 0L
+        if (remaining != 0L) return false
+        val metrics = metricsFile(id)
+        if (metrics.isFile) {
+            // Native metrics contain counts and durations only; no URLs, headers or response bodies.
+            // Limit the snapshot to complete lines and bounded storage.
+            metrics.bufferedReader().useLines { lines ->
+                lines.take(20_000).forEach { line ->
+                    if (line.length <= 2048 && runCatching { json.parseToJsonElement(line) }.isSuccess)
+                        out.write((line + "\n").toByteArray(Charsets.UTF_8))
+                }
+            }
+        }
+        return true
     }
 }
 

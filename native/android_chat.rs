@@ -62,6 +62,24 @@ pub(super) fn compact_request(body: &mut Value) {
     compact_workspace_request(body, budget);
 }
 
+// Metrics describe the serialized wire body and time until stream headers, not pure network RTT.
+#[cfg(target_os = "android")]
+pub(super) fn record_network_metric(event: &str, bytes: usize, elapsed_ms: u128, ok: bool) {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("ERNEYS_NETWORK_METRICS") else { return; };
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 4 * 1024 * 1024) { return; }
+    let request = std::env::var_os("ERNEYS_REQUEST_COUNTER")
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64).unwrap_or(0);
+    let line = json!({"event":event,"at":at,"request":request,"serialized_bytes":bytes,
+        "elapsed_ms":elapsed_ms.min(u64::MAX as u128) as u64,"ok":ok});
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{}", line);
+    }
+}
+
 fn compact_workspace_request(body: &mut Value, budget: usize) {
     let Some(tools) = body["tools"].as_array() else { return; };
     if !tools.iter().any(|tool| tool["name"] == "tool_catalog") { return; }

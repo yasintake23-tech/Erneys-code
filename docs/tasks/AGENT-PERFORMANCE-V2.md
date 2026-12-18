@@ -31,3 +31,12 @@ Kotlin checks, Rust regressions and both native ABI builds passed. The Android s
 
 ## CI run #57 follow-up
 Android unit/lint, native regressions, both native ABI builds, symbol-index device test and signed APK assembly passed. The full emulator suite reported 8/9 passing: V11UiTest.captureCoreScreens could not find the Provider setup dialog after clicking Add provider profile. Keep provider setup above background settings and explicitly scroll to the enabled button before clicking; wait for and assert the actual dialog and key input. No test is disabled. Candidate APK was uploaded before the failed smoke test; it is not a fully verified release.
+
+## Device feedback follow-up — optional request limit, diagnostics and delivery
+- [x] Explicit unlimited request setting (0) in workspace agent settings, with time, monetary and permission controls retained. No automatic quota reset.
+- [x] Private per-task append-only JSONL diagnostics, export in timeline/history/settings, tool arguments and results, failures, usage, receipts, visible provider summaries, bounded retention per trace and redaction. Inspect logs for private source before sharing.
+- [x] Passive connectivity snapshot and native serialized request bytes/time-to-stream-headers for both native Responses and adapter streams. Header wait includes provider processing and is not pure network RTT. No TLS bypass or automatic grant of external access.
+- [x] Explicit saved-task continuation after interruption, preserving confirmed operations and scoped ownership. Unknown mutation outcomes require review.
+- [x] Smaller startup snapshot, combined symbol lookup and source reading, bounded line pagination, read reuse and safe older receipt pruning.
+- [x] Live branch/commit/CI queries, remote source pinned to SHA, safe preflight, clean fast-forward and conflict-free task merge; no force push.
+- [ ] Verify complete CI and device behavior on this exact revision, including live provider timing and remote divergence. No measured speedup claim.
