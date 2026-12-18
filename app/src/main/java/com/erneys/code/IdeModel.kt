@@ -1197,24 +1197,24 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             dao.save(it)
             active.value = it
         }
-        require(prompt.isNotBlank() && roughTokens(prompt) <= settings.context / 2) { "Message exceeds the configured context budget" }
+        require(prompt.isNotBlank() && ModelTokenizer.budget(settings, prompt) <= settings.context / 2) { "Message exceeds the configured context budget" }
         val history = dao.tail(thread.id).asReversed().filter { replaceFrom == null || it.sequence < replaceFrom }
         val textContext = attachmentStore.context(attachments, settings.context / 3)
         val imageContext = attachmentStore.images(attachments)
         require(imageContext.isEmpty() || settings.canAttachImages()) { localized("Enable image input only for a vision model.", "Görsel girişi yalnızca görsel destekli bir model için etkinleştirin.") }
         val combined = prompt + textContext
         val context = mutableListOf(Turn("user", combined, imageContext))
-        var remaining = settings.context - roughTokens(combined) - imageContext.size * 1200 - settings.maxTokens - 128
+        var remaining = settings.context - ModelTokenizer.budget(settings, combined) - imageContext.size * 1200 - settings.maxTokens - 128
         require(remaining >= 0) { "Input and output reservation exceed the model context; remove context or reduce the requested output." }
         val retryMessage = if (existingUser) history.lastOrNull { it.role == "user" && it.body == prompt } else null
         val preceding = if (retryMessage != null) history.filter { it.sequence < retryMessage.sequence } else history
         for (message in preceding.asReversed()) {
-            remaining -= roughTokens(message.body) + 8
+            remaining -= ModelTokenizer.budget(settings, message.body) + 8
             if (remaining < 0) break
             context.add(0, Turn(message.role, message.body))
         }
         while (context.first().role == "assistant") context.removeAt(0)
-        val predictedInput = context.sumOf { roughTokens(it.text) + 8 + it.images.size * 1200 }
+        val predictedInput = context.sumOf { ModelTokenizer.budget(settings, it.text) + 8 + it.images.size * 1200 }
         enforceBudget(settings, predictedInput, costFor(profile), dao.spend(startOfDay(), profile.id))
         if (replaceFrom != null) dao.truncate(thread.id, replaceFrom)
         if (!existingUser) {
@@ -1270,7 +1270,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                     else dao.update(assistant.copy(sequence = saved, body = returned))
                 }
                 val input = counts.input ?: predictedInput
-                val output = counts.output ?: roughTokens(returned)
+                val output = counts.output ?: ModelTokenizer.budget(settings, returned)
                 val cost = estimate(settings, input, output)
                 recordSessionCost(profile, cost)
                 dao.record(Usage(thread.id, settings.provider.name, settings.model, input, output, counts.cached ?: 0, cost,
@@ -1628,14 +1628,14 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         val name = project.value.ifBlank { error("Open a workspace first") }
         require(attachments.none(Attachment::image)) { localized("Use Ask to send photos.", "Fotoğraf göndermek için Sor modunu kullanın.") }
         val promptContext = prompt + attachmentStore.context(attachments, settings.context / 4)
-        require(roughTokens(promptContext) <= settings.context / 3)
+        require(ModelTokenizer.budget(settings, promptContext) <= settings.context / 3)
         val conversation = active.value ?: Conversation(title = prompt.take(70), project = name).also {
             dao.save(it)
             active.value = it
         }
         check(conversation.project == name) { "Conversation belongs to a different workspace" }
         val history = dao.tail(conversation.id).asReversed()
-        val earlier = selectContext(history, minOf(3200L, settings.context.toLong() / 5), prompt)
+        val earlier = selectContext(history, minOf(3200L, settings.context.toLong() / 5), prompt) { ModelTokenizer.budget(settings, it) }
         val actualBranch = runCatching { LocalGit(workspace.root(name)).currentBranch() }.getOrDefault(branch.value)
         val continuing = isAgentContinuation(prompt) || existingUser
         val candidateResume = if (continuing) backgroundTasks?.resumeFor(name, conversation.id,
@@ -1651,7 +1651,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         } else null
         // Only a scoped, explicit continuation of the recorded goal can carry prior delivery intent.
         val deliveryGoal = if (resumeRecord != null && isAgentContinuation(prompt)) savedGoal?.body ?: prompt else prompt
-        val previousGoal = previousGoalMessage?.let { boundedContextPart(it, minOf(2400L, settings.context.toLong() / 5)) }.orEmpty()
+        val previousGoal = previousGoalMessage?.let { boundedContextPart(it, minOf(2400L, settings.context.toLong() / 5)) { text -> ModelTokenizer.budget(settings, text) } }.orEmpty()
         val priorReport = history.asReversed().asSequence().filter { it.role == "assistant" }
             .take(8).mapNotNull { runCatching { reportStore.read(it) }.getOrNull() }.firstOrNull()
         val priorReceipts = priorReport?.let { report ->
@@ -1690,7 +1690,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 submit(prompt, mode, profile, attachments, existingUser = true, resume = true)
             else notice(localized("Return to the original conversation and model to retry.", "Yeniden denemek için önceki sohbet ve modele dönün."))
         }
-        require(prompt.isNotBlank() && roughTokens(prompt) <= settings.context / 3)
+        require(prompt.isNotBlank() && ModelTokenizer.budget(settings, prompt) <= settings.context / 3)
         check(changes.value.isEmpty()) { "Review outstanding changes before starting another turn" }
         val secret = profiles.secret(profile)
         val taskContext = currentCoroutineContext()
@@ -1911,7 +1911,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                     val basePrompt = "$allowed\n$location\n${continuation}Previous user goal (if continuing):\n$previousGoal\nProject notes:\n$memory\nRelevant conversation context:\n$earlier\nHistorical task receipts (not current authorization):\n$receiptContext\n\nUser request:\n$promptContext"
                     val snapshot = if (!fastDemo && existing == null && mode == AgentMode.AGENT && attachments.isEmpty()) {
                         try {
-                            toolHost.startupContext("$prompt $previousGoal", startupContextBudget(settings.context, settings.maxTokens, roughTokens(basePrompt)), taskContext)
+                            toolHost.startupContext("$prompt $previousGoal", startupContextBudget(settings.context, settings.maxTokens, ModelTokenizer.budget(settings, basePrompt)), taskContext)
                         } catch (failure: Exception) {
                             taskContext.ensureActive()
                             // An unavailable optional snapshot must never prevent the normal agent path.
@@ -2043,8 +2043,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 val input = counts.input ?: 0
                 val output = counts.output ?: 0
                 val measured = counts.input != null && counts.output != null
-                val usageInput = if (measured) input else roughTokens(promptContext)
-                val usageOutput = if (measured) output else roughTokens(agentText.value)
+                val usageInput = if (measured) input else ModelTokenizer.budget(settings, promptContext)
+                val usageOutput = if (measured) output else ModelTokenizer.budget(settings, agentText.value)
                 val cost = estimate(settings, usageInput, usageOutput)
                 recordSessionCost(profile, cost)
                 dao.record(Usage(conversation.id, settings.provider.name, settings.model, usageInput, usageOutput, counts.cached ?: 0, cost,
