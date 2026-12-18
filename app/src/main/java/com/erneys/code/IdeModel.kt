@@ -1944,6 +1944,9 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (error: Exception) { "Git preflight not completed: " + failure(error) }
             val success = !result.startsWith("Git preflight not completed:")
+            // Record the actual relation, not merely whether the command returned normally.
+            if (!result.startsWith("equal") && !result.startsWith("fast_forwarded") && !result.startsWith("ahead"))
+                trace("git_sync_warning", "HEAD not verified as equal to remote: $result")
             trace("git_preflight", result)
             agentActivities.update { it + AgentActivity(id(), "git_pull", actualBranch, start,
                 if (success) "completed" else "failed", System.currentTimeMillis() - start, detail = result) }

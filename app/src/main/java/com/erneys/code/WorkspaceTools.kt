@@ -192,7 +192,9 @@ class WorkspaceTools(
                 val result = execute(name, args, context)
                 val phase = progress.observe(effectiveName, result)
                 val objectResult = runCatching { json.parseToJsonElement(result) as? JsonObject }.getOrNull()
-                val enriched = if (objectResult != null && (effectiveName in sourceDiscoveryTools || phase.str("stage") != "discover")) buildJsonObject {
+                val enriched = if (objectResult != null && effectiveName in setOf("read_lines", "read_lines_batch", "inspect_source",
+                    "search_symbols", "source_outline", "search_matches", "search_code", "search_files", "list_tree", "list_files",
+                    "git_status", "github_workflow_runs", "github_workflow_jobs")) buildJsonObject {
                     objectResult.forEach { (field, value) -> put(field, value) }
                     if (mode == AgentMode.AGENT) put("work_progress", phase)
                 }.toString() else result
@@ -232,7 +234,7 @@ class WorkspaceTools(
             }
             "Tool failed [$name]: $reason.$next" + if (failures >= 3) " Repeated edit failure ($failures); switch editing method or report the precise blocker and continue independent files." else ""
         })
-        if (name in writeTools) workspace.audit(project, "$taskId ${if (outcome.isSuccess) "ok" else "denied"} $name " +
+        if (effectiveName in writeTools) workspace.audit(project, "$taskId ${if (outcome.isSuccess) "ok" else "denied"} $name " +
             protect(if (name == "edit_files_batch") "batch edit" else args.str("path")).replace(Regex("[\\r\\n]"), " ").take(250))
         return buildJsonObject {
             put("success", outcome.isSuccess)
@@ -633,7 +635,8 @@ class WorkspaceTools(
             }
             "git_log" -> git.log().joinToString("\n")
             "git_branch" -> "Current: ${git.currentBranch()} · HEAD ${git.head()}\nLocal branches:\n" +
-                git.branches().joinToString("\n") + "\nLast fetched tracking refs (not live):\n" + git.trackingBranches().joinToString("\n")
+                git.branches().joinToString("\n") + "\nLast fetched tracking refs (not live):\n" + git.trackingBranches().joinToString("\n") +
+                "\nA clean worktree is not proof that HEAD equals GitHub. Use github_branch_status for live SHA comparison."
             "workspace_permissions" -> permissionStatus(context).toString()
             "git_checkout" -> {
                 val requested = argument("branch")

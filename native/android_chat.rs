@@ -84,7 +84,7 @@ fn compact_workspace_request(body: &mut Value, budget: usize) {
     let Some(tools) = body["tools"].as_array() else { return; };
     if !tools.iter().any(|tool| tool["name"] == "tool_catalog") { return; }
     let core = ["tool_catalog", "workspace_permissions", "list_files", "list_tree", "read_file",
-        "read_file_cached", "read_files_batch", "read_lines", "search_matches", "search_symbols", "source_outline", "inspect_source", "git_status",
+        "read_file_cached", "read_files_batch", "read_lines", "read_lines_batch", "search_matches", "search_symbols", "source_outline", "inspect_source", "git_status",
         "git_branch", "github_branches", "github_branch_status", "github_commits", "github_read_file", "terminal", "create_file", "write_file", "replace_text", "apply_patch",
         "edit_files_batch", "delete_file", "delete_files_batch", "create_directory", "git_diff",
         "git_stage", "git_stage_all", "git_commit", "git_push", "git_deliver"];
@@ -108,26 +108,53 @@ fn compact_workspace_request(body: &mut Value, budget: usize) {
     for item in items.iter().rev().filter(|item| item["type"] == "function_call").take(6) {
         selected.insert(value_str(&item["name"]).to_owned());
     }
+    // If the broker reports stagnation, foreground targeted reads, edit and validation tools.
+    // All permitted tools remain available through the catalog; never force a mutation or stop a task.
+    let calls: HashMap<&str, &str> = items.iter().filter(|i| i["type"] == "function_call")
+        .map(|i| (value_str(&i["call_id"]), value_str(&i["name"]))).collect();
+    let focus = items.iter().rev().filter(|i| i["type"] == "function_call_output")
+        .find_map(|i| {
+            let name = calls.get(value_str(&i["call_id"]))?;
+            if !matches!(*name, "read_lines" | "read_lines_batch" | "inspect_source" | "search_matches" | "search_symbols" | "source_outline" | "terminal" | "list_tree" | "list_files" | "git_status") { return None; }
+            let payload = serde_json::from_str::<Value>(&text_parts(&i["output"]).ok()?).ok()?;
+            let stage = payload["work_progress"]["stage"].as_str()?;
+            Some(stage == "focus" && payload["work_progress"]["stagnant_reads"].as_u64().unwrap_or(0) >= 2)
+        }).unwrap_or(false);
+    if focus {
+        // Retain precise reads and all edit/delivery tools. Broad discovery stays accessible by catalog.
+        for name in ["list_files", "list_tree", "search_files", "search_code"] {
+            selected.remove(name);
+        }
+    }
     let filtered: Vec<Value> = tools.iter().filter(|tool| tool["type"] != "function" ||
         selected.contains(value_str(&tool["name"]))).cloned().collect();
     body["tools"] = json!(filtered);
+    if focus {
+        let instructions = value_str(&body["instructions"]).to_owned();
+        body["instructions"] = json!(format!("{instructions}\nHost progress check: consecutive reads reused already delivered evidence. Do not restart investigation. If the user asked for an implementation, apply the smallest justified exact edit now, or batch only genuinely missing ranges with read_lines_batch. If the request is analysis-only, report the findings. Preserve tests and permissions; use tool_catalog if a permitted additional tool is needed."));
+    }
 
     let body_output_reserve = body["max_output_tokens"].as_u64().unwrap_or(0).min(budget as u64) as usize;
     let Some(items) = body["input"].as_array_mut() else { return; };
-    let read_names = ["read_file", "read_file_range", "read_lines", "list_files", "list_tree",
+    let read_names = ["read_file", "read_file_range", "read_lines", "read_lines_batch", "list_files", "list_tree",
         "search_matches", "search_symbols", "source_outline", "inspect_source", "search_code", "search_files", "read_file_cached", "read_files_batch"];
     let mut reads: HashMap<String, (String, String)> = HashMap::new();
     let known_receipt_args: Vec<String> = items.iter().filter(|item| item["type"] == "function_call")
         .map(|item| value_str(&item["arguments"]))
         .filter(|args| args.contains("known_receipt")).map(str::to_owned).collect();
     for item in items.iter() {
-        if item["type"] != "function_call" || !read_names.contains(&value_str(&item["name"])) { continue; }
+        if item["type"] != "function_call" { continue; }
+        let name = value_str(&item["name"]);
         let arguments = value_str(&item["arguments"]);
+        // Terminal lines is a read_lines alias. Never classify other terminal commands as reads.
+        let terminal_lines = name == "terminal" && serde_json::from_str::<Value>(arguments).ok()
+            .is_some_and(|a| value_str(&a["command"]).trim_start().starts_with("lines "));
+        if !read_names.contains(&name) && !terminal_lines { continue; }
         let lower = arguments.to_ascii_lowercase();
         // Keep project instructions and receipt-bearing reads intact.
         if lower.contains("agents.md") || lower.contains("readme") || lower.contains("instructions") ||
             lower.contains("known_receipt") { continue; }
-        reads.insert(value_str(&item["call_id"]).to_owned(), (value_str(&item["name"]).to_owned(), arguments.to_owned()));
+        reads.insert(value_str(&item["call_id"]).to_owned(), (if terminal_lines { "read_lines".to_owned() } else { name.to_owned() }, arguments.to_owned()));
     }
     // Keep receipt-bearing batches intact. Index their actual pages (not requested byte limits):
     // a later or earlier plain read of the exact same path, offset and text is redundant.
@@ -159,6 +186,7 @@ fn compact_workspace_request(body: &mut Value, budget: usize) {
         }
     }
     let mut retained = HashSet::new();
+    let mut retained_lines: HashSet<(String, u64, u64, String)> = HashSet::new();
     let mut kept_bytes = 0usize;
     let mut kept_pages = 0usize;
     // The configured context is in tokens; this is only a conservative source-byte budget.
@@ -174,6 +202,15 @@ fn compact_workspace_request(body: &mut Value, budget: usize) {
         if content.len() < 48 || content.contains("Tool failed") ||
             content.contains("\"success\":false") { continue; }
         let key = (name.clone(), args.clone(), content.clone());
+        // Deduplicate identical numbered rows across overlapping reads, including terminal aliases.
+        // Only compare same path/generation/text, and only against rows actually retained on wire.
+        let mut candidate_rows = Vec::new();
+        let compacted = if matches!(name.as_str(), "read_lines" | "read_lines_batch" | "inspect_source") {
+            serde_json::from_str::<Value>(&content).ok().and_then(|mut payload| {
+                prune_numbered_pages(&mut payload, &retained_lines, &mut candidate_rows);
+                serde_json::to_string(&payload).ok()
+            }).unwrap_or_else(|| content.clone())
+        } else { content.clone() };
         let cross_duplicate = if matches!(name.as_str(), "read_file" | "read_file_range") {
             serde_json::from_str::<Value>(args).ok().and_then(|args| {
                 let path = args["path"].as_str()?.to_owned();
@@ -198,11 +235,18 @@ fn compact_workspace_request(body: &mut Value, budget: usize) {
                 Err(_) => true
             }
         } else { false };
-        let omit = duplicate || !pinned && content.len() >= 256 && kept_pages >= 2 && kept_bytes.saturating_add(content.len()) > source_budget;
+        // Pinned receipts must not be removed, even if byte-identical; a later conditional call may need them.
+        let omit = !pinned && (duplicate || compacted.len() >= 256 && kept_pages >= 2 && kept_bytes.saturating_add(compacted.len()) > source_budget);
         if !omit {
-            kept_bytes = kept_bytes.saturating_add(content.len());
+            kept_bytes = kept_bytes.saturating_add(compacted.len());
             kept_pages += 1;
             retained.insert(key);
+            retained_lines.extend(candidate_rows);
+            if compacted != content {
+                item["output"] = if item["output"].is_string() { json!(compacted) } else {
+                    json!([{"type":"input_text","text":compacted}])
+                };
+            }
             continue;
         }
         let note = if cross_duplicate {
@@ -217,6 +261,35 @@ fn compact_workspace_request(body: &mut Value, budget: usize) {
         item["output"] = if item["output"].is_string() { json!(note) } else {
             json!([{"type":"input_text","text":note}])
         };
+    }
+}
+
+type NumberedLine = (String, u64, u64, String);
+
+fn prune_numbered_pages(payload: &mut Value, retained: &HashSet<NumberedLine>, candidates: &mut Vec<NumberedLine>) {
+    if let (Some(path), Some(generation)) = (payload["path"].as_str().map(str::to_owned), payload["source_generation"].as_u64()) {
+        if let Some(rows) = payload["lines"].as_array_mut() {
+            let before = rows.len();
+            rows.retain(|row| {
+                if row["truncated"] == true { return true; }
+                let (Some(number), Some(text)) = (row["line"].as_u64(), row["text"].as_str()) else { return true; };
+                let key = (path.clone(), generation, number, text.to_owned());
+                if retained.contains(&key) { false } else { candidates.push(key); true }
+            });
+            let omitted = before - rows.len();
+            if omitted > 0 {
+                payload["wire_repeated_lines"] = json!(omitted);
+                payload["wire_note"] = json!("Identical numbered lines are retained in later visible source pages of the same path and generation. Use those exact copies; next_line is the original page cursor.");
+            }
+        }
+    }
+    if let Some(ranges) = payload["ranges"].as_array_mut() {
+        for page in ranges { prune_numbered_pages(page, retained, candidates); }
+    }
+    if let Some(declarations) = payload["declarations"].as_array_mut() {
+        for entry in declarations {
+            if let Some(page) = entry.get_mut("source") { prune_numbered_pages(page, retained, candidates); }
+        }
     }
 }
 
@@ -654,6 +727,25 @@ mod tests {
         compact_workspace_request(&mut body, 8000);
         assert!(value_str(&body["input"][1]["output"]).contains("Repeated read result"));
         assert_eq!(body["input"][3]["output"], "no matches in requested project source directory or matching files");
+    }
+
+    #[test]
+    fn overlapping_line_pages_keep_only_later_exact_copies() {
+        let mut earlier = json!({"path":"a.kt","source_generation":0,"next_line":4,"lines":[
+            {"line":1,"text":"one"},{"line":2,"text":"two"},{"line":3,"text":"old"}]});
+        let mut later = json!({"path":"a.kt","source_generation":0,"lines":[
+            {"line":2,"text":"two"},{"line":3,"text":"changed"}]});
+        let mut candidates = Vec::new();
+        prune_numbered_pages(&mut later, &HashSet::new(), &mut candidates);
+        let retained: HashSet<NumberedLine> = candidates.into_iter().collect();
+        prune_numbered_pages(&mut earlier, &retained, &mut Vec::new());
+        assert_eq!(earlier["wire_repeated_lines"], 1);
+        assert_eq!(earlier["lines"].as_array().unwrap().len(), 2);
+        assert_eq!(earlier["next_line"], 4);
+        assert_eq!(earlier["lines"][1]["text"], "old");
+        let mut new_generation = json!({"path":"a.kt","source_generation":1,"lines":[{"line":2,"text":"two"}]});
+        prune_numbered_pages(&mut new_generation, &retained, &mut Vec::new());
+        assert_eq!(new_generation["lines"].as_array().unwrap().len(), 1);
     }
 
     #[test]

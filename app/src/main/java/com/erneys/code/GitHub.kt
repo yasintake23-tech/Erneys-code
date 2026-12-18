@@ -186,9 +186,10 @@ class LocalGit(private val root: File, private val controlledRemote: File? = nul
             .setRefSpecs(org.eclipse.jgit.transport.RefSpec("+refs/heads/$branch:refs/remotes/origin/$branch"))
             .setTimeout(30).setProgressMonitor(monitor(ctx))
         if (token.isNotBlank()) command.setCredentialsProvider(credentials(token))
-        // Shallow imports may otherwise make two related commits appear unrelated.
+        // A fixed depth can leave the relevant common ancestor outside both histories.
+        // Explicit deepening is used only after ancestry is inconclusive, with the existing cancellation monitor.
         if (deepen && File(git.repository.directory, "shallow").isFile && controlledRemote == null)
-            command.setDepth(128)
+            command.setUnshallow(true)
         command.call()
         ctx.ensureActive()
         git.repository.resolve("refs/remotes/origin/$branch")?.name().orEmpty()
@@ -198,7 +199,18 @@ class LocalGit(private val root: File, private val controlledRemote: File? = nul
         local == remote -> "equal"
         runCatching { isAncestor(remote, local) }.getOrDefault(false) -> "ahead"
         runCatching { isAncestor(local, remote) }.getOrDefault(false) -> "behind"
-        else -> "diverged_or_shallow"
+        else -> open().use { git ->
+            if (File(git.repository.directory, "shallow").isFile) "diverged_or_shallow"
+            else if (git.repository.resolve(local) == null || git.repository.resolve(remote) == null) "unknown"
+            else org.eclipse.jgit.revwalk.RevWalk(git.repository).use { walk ->
+                runCatching {
+                    walk.revFilter = org.eclipse.jgit.revwalk.filter.RevFilter.MERGE_BASE
+                    walk.markStart(walk.parseCommit(org.eclipse.jgit.lib.ObjectId.fromString(local)))
+                    walk.markStart(walk.parseCommit(org.eclipse.jgit.lib.ObjectId.fromString(remote)))
+                    if (walk.next() == null) "unrelated_history" else "diverged"
+                }.getOrDefault("unknown")
+            }
+        }
     }
     internal fun fastForwardTo(expectedLocal: String, remote: String, ctx: CoroutineContext): String = open().use { git ->
         ctx.ensureActive()
