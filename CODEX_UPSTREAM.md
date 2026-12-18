@@ -14,3 +14,5 @@ Official Codex rust-v0.115.0 is pinned at f028679abb30051cec2434e624cd99975986b4
 - [DeepSeek](https://api-docs.deepseek.com/), [Mistral](https://docs.mistral.ai/api/), [Cerebras](https://inference-docs.cerebras.ai/), [Together](https://docs.together.ai/docs/openai-api-compatibility), [NVIDIA](https://docs.api.nvidia.com/nim/reference), [Fireworks](https://docs.fireworks.ai/api-reference/post-chatcompletions), [SambaNova](https://docs.sambanova.ai/cloud/), [xAI](https://docs.x.ai/developers/rest-api-reference), [Ollama](https://docs.ollama.com/api/openai-compatibility), [LM Studio](https://lmstudio.ai/docs/developer/openai-compat)
 
 Some provider documentation requests returned HTTP 403 in the development environment. Presets do not imply that a particular model, price, account entitlement or agent capability is available.
+
+Agent Performance V2: patch 0003 records admitted native model requests in a private atomic counter and adds a near-limit advisory. Hard configured limit, pinned upstream revision, protocol and broker policy unchanged. Native build and device verification pending.

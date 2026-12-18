@@ -119,8 +119,11 @@ enum class AgentMode { AUTO, ASK, PLAN, AGENT, REVIEW }
 class CodexRuntime private constructor(
     private val process: Process,
     val rpc: CodexRpc,
-    private val runtimeWorkspace: File
+    private val runtimeWorkspace: File,
+    private val requestCounter: File,
+    private val requestLimit: Int
 ) : Closeable {
+    internal fun requestProgress(): NativeRequestProgress? = NativeRequestProgress.read(requestCounter, requestLimit)
     suspend fun thread(saved: String?, settings: ProviderSettings, tools: JsonArray, ephemeral: Boolean = false,
                        compact: Boolean = false): JsonObject {
         val params = buildJsonObject {
@@ -142,6 +145,8 @@ class CodexRuntime private constructor(
     override fun close() {
         rpc.close()
         process.destroyForcibly()
+        requestCounter.delete()
+        File(requestCounter.parentFile, requestCounter.nameWithoutExtension + ".next").delete()
     }
 
     companion object {
@@ -203,7 +208,8 @@ class CodexRuntime private constructor(
                     }
                 }
             })
-            val process = ProcessBuilder(binary.path).directory(sandbox)
+            val requestCounter = File.createTempFile("requests-", ".count", temp).apply { writeText("0") }
+            val process = try { ProcessBuilder(binary.path).directory(sandbox)
                 .redirectError(ProcessBuilder.Redirect.to(File("/dev/null"))).apply {
                     environment().clear()
                     environment()["HOME"] = home.path
@@ -213,6 +219,7 @@ class CodexRuntime private constructor(
                     environment()["PATH"] = "/nonexistent"
                     environment()["ERNEYS_PROVIDER_KEY"] = secret.key
                     environment()["ERNEYS_REQUEST_LIMIT"] = requestLimit.coerceIn(1, 256).toString()
+                    environment()["ERNEYS_REQUEST_COUNTER"] = requestCounter.path
                     environment()["ERNEYS_MAX_OUTPUT_TOKENS"] = settings.maxTokens.toString()
                     environment()["ERNEYS_CONTEXT_BUDGET"] = settings.context.toString()
                     if (settings.supportsParallelReadCalls()) {
@@ -237,7 +244,12 @@ class CodexRuntime private constructor(
                     }
                     secret.headers.values.forEachIndexed { index, value -> environment()["ERNEYS_HEADER_$index"] = value }
                 }.start()
-            return CodexRuntime(process, CodexRpc(process.inputStream.reader(), process.outputStream.writer(), scope, onRequest), sandbox)
+            } catch (failure: Exception) {
+                requestCounter.delete()
+                throw failure
+            }
+            return CodexRuntime(process, CodexRpc(process.inputStream.reader(), process.outputStream.writer(), scope, onRequest), sandbox,
+                requestCounter, requestLimit.coerceIn(1, 256))
         }
     }
 }

@@ -29,7 +29,8 @@ internal data class TaskJournal(
     val model: String = "",
     val account: String = "",
     val goalSequence: Long = 0,
-    val ownership: ContinuationOwnership = ContinuationOwnership()
+    val ownership: ContinuationOwnership = ContinuationOwnership(),
+    val requestsUsed: Int = 0
 ) {
     fun before(tool: String): TaskJournal = copy(pendingOperation = tool, phase = "executing")
     fun after(tool: String, ok: Boolean, receipt: String?): TaskJournal = copy(

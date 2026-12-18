@@ -65,11 +65,12 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
     private fun rememberReport(message: Message) {
         val report = AgentReport(agentState.value, (System.currentTimeMillis() - agentStart.value).coerceAtLeast(0),
             agentUsage.value.input, agentUsage.value.output, changes.value.size,
-            agentActivities.value.takeLast(100).map { it.copy(detail = it.detail.take(2000)) }, verifiedGit.value.takeLast(12), agentTiming.value)
+            agentActivities.value.takeLast(100).map { it.copy(detail = it.detail.take(2000)) }, verifiedGit.value.takeLast(12), agentTiming.value, agentRequests.value)
         runCatching { reportStore.save(message, report) }.onSuccess { reportRevision.update { it + 1 } }
     }
     val agentUsage = MutableStateFlow(Tokens())
     val agentTiming = MutableStateFlow<AgentTiming?>(null)
+    val agentRequests = MutableStateFlow<NativeRequestProgress?>(null)
     val agentStart = MutableStateFlow(0L)
     val agentState = MutableStateFlow("")
     val lastRequestFailed = MutableStateFlow(false)
@@ -959,6 +960,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             requestPhase.value = "waiting"
             lastToolFinishedAt.value = 0L
             agentTiming.value = null
+            agentRequests.value = null
             executionNarrative.value = ""
             agentState.value = "running"
             lastRequestFailed.value = false
@@ -1724,6 +1726,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             } }
         }
         runtime = native
+        agentRequests.value = native.requestProgress()
         agentText.value = ""
         reasoning.value = ""
         toolHistory.value = emptyList()
@@ -1753,7 +1756,9 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                         val usage = data.child("tokenUsage")
                         counts = usageCounter.record(usage.child("total"), usage.child("last"))
                         agentUsage.value = counts
-                        backgroundTasks?.checkpoint { it.copy(input = counts.input, output = counts.output) }
+                        agentRequests.value = native.requestProgress() ?: agentRequests.value
+                        backgroundTasks?.checkpoint { it.copy(input = counts.input, output = counts.output,
+                            requestsUsed = agentRequests.value?.used ?: it.requestsUsed) }
                     }
                     "turn/completed" -> {
                         timing.move(AgentPhase.OTHER)
@@ -1770,7 +1775,16 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         }
         try {
             val clockTicker = viewModelScope.launch {
-                while (isActive && liveClock === clock) { timeRemaining.value = clock.remaining(); agentTiming.value = timing.snapshot(); delay(1000L) }
+                while (isActive && liveClock === clock) {
+                    timeRemaining.value = clock.remaining()
+                    agentTiming.value = timing.snapshot()
+                    val progress = native.requestProgress()
+                    if (progress != null && progress != agentRequests.value) {
+                        agentRequests.value = progress
+                        backgroundTasks?.checkpoint { it.copy(requestsUsed = progress.used) }
+                    }
+                    delay(1000L)
+                }
             }
             val completedInTime = try { awaitAdjustableTask(clock) {
                 native.rpc.initialize()
@@ -1908,6 +1922,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         } finally {
             approvalReply?.complete(false)
             collector.cancel()
+            agentRequests.value = native.requestProgress() ?: agentRequests.value
             native.close()
             timing.move(AgentPhase.OTHER)
             agentTiming.value = timing.snapshot()
@@ -1916,7 +1931,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             withContext(NonCancellable) {
                 backgroundTasks?.let { manager ->
                     if (!manager.checkpoint { record -> record.copy(phase = if (agentState.value == "completed") "completed" else "resumable",
-                        ownership = toolHost.continuationOwnership()) }) manager.retainInterruption()
+                        ownership = toolHost.continuationOwnership(),
+                        requestsUsed = agentRequests.value?.used ?: record.requestsUsed) }) manager.retainInterruption()
                 }
                 val receiptNote = if (agentState.value == "unverified") "\n\n" + localized("ERNEYS verification: no successful push receipt was received.", "ERNEYS doğrulaması: başarılı push kaydı alınmadı.") else ""
                 val terminalNote = when (agentState.value) {

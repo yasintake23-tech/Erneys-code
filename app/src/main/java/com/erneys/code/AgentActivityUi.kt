@@ -100,6 +100,8 @@ import androidx.compose.ui.unit.dp
             }
             Text(t("${report.activities.size} recorded tools · ${report.elapsed / 1000}s", "${report.activities.size} kayıtlı araç · ${report.elapsed / 1000} sn"), color = muted, style = MaterialTheme.typography.labelSmall)
             if (report.input != null) Text(t("${report.input} input / ${report.output ?: 0} output tokens", "${report.input} girdi / ${report.output ?: 0} çıktı tokenı"), color = muted, style = MaterialTheme.typography.labelSmall)
+            report.requests?.let { progress -> Text(t("Model requests: ${progress.used}/${progress.limit}", "Model istekleri: ${progress.used}/${progress.limit}"),
+                color = muted, style = MaterialTheme.typography.labelSmall) }
             if (open) {
                 report.timing?.let { times -> Text(t("Model/transport: ${times.modelMillis} ms · tools: ${times.toolMillis} ms · retry: ${times.retryMillis} ms",
                     "Model/ağ: ${times.modelMillis} ms · araçlar: ${times.toolMillis} ms · hata beklemesi: ${times.retryMillis} ms"), color = muted, style = MaterialTheme.typography.labelSmall) }
