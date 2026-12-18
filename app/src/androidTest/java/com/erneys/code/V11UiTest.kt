@@ -76,8 +76,17 @@ class V11UiTest {
         capture("05-ai-conversation")
         navigate(Page.SETTINGS)
         capture("07-settings")
-        compose.onNodeWithText("Add provider profile").performClick()
-        compose.onNodeWithText("Provider setup").assertExists()
+        val addProvider = compose.onNodeWithText("Add provider profile", substring = false)
+        compose.waitUntil(12_000) {
+            compose.onAllNodes(hasText("Add provider profile", substring = false) and isEnabled())
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        addProvider.performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
+        compose.waitUntil(12_000) {
+            compose.onAllNodesWithText("Provider setup", substring = false).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Provider setup", substring = false).assertIsDisplayed()
+        compose.onNodeWithText("Paste API key", substring = false).assertExists()
         capture("08-provider-setup")
         navigate(Page.GITHUB)
         capture("09-github-connection")

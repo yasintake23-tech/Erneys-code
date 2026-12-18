@@ -28,3 +28,6 @@ No policy bypass, force push, automatic quota reset, or unsupported performance 
 
 ## CI run #56 follow-up
 Kotlin checks, Rust regressions and both native ABI builds passed. The Android symbol-index assertion failed; the old workflow skipped APK on the feature branch. The follow-up keeps tests enabled, improves Kotlin AST error recovery and diagnostic assertions, and permits a signed, architecture-verified development APK candidate before emulator smoke. Candidate is not proof that device tests pass.
+
+## CI run #57 follow-up
+Android unit/lint, native regressions, both native ABI builds, symbol-index device test and signed APK assembly passed. The full emulator suite reported 8/9 passing: V11UiTest.captureCoreScreens could not find the Provider setup dialog after clicking Add provider profile. Keep provider setup above background settings and explicitly scroll to the enabled button before clicking; wait for and assert the actual dialog and key input. No test is disabled. Candidate APK was uploaded before the failed smoke test; it is not a fully verified release.

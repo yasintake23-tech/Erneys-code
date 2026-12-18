@@ -69,7 +69,6 @@ import java.util.Locale
     }
     ScrollPage {
         Title(stringResource(R.string.settings), t("AI connections, credentials and language", "Yapay zekâ bağlantıları, erişim bilgileri ve dil"))
-        BackgroundTaskSettings(vm)
         Block {
             Text(t("AI connections", "Yapay zekâ bağlantıları"), style = MaterialTheme.typography.titleLarge)
             Button({ quickAdd = true }, enabled = !catalogBusy) { Text(t("Add provider profile", "+ API ekle")) }
@@ -118,6 +117,7 @@ import java.util.Locale
             }
             TextButton({ edited = ProviderProfile() }) { Text(t("Manual setup", "Elle kurulum")) }
         }
+        BackgroundTaskSettings(vm)
         TextButton(onClick = { advancedSettings = !advancedSettings }) { Text(if (advancedSettings) t("Hide advanced settings", "Gelişmiş ayarları gizle") else t("Advanced settings", "Gelişmiş ayarlar")) }
         if (advancedSettings && profiles.isNotEmpty()) Block {
             Text("Task models and fallback", style = MaterialTheme.typography.titleLarge)
