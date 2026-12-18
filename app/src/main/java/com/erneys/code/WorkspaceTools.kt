@@ -38,7 +38,7 @@ private val tools = listOf(
     ToolSpec("git_status", "List working tree changes", optional = listOf("cursor")),
     ToolSpec("git_diff", "Read a diff page for a workspace path or the whole repository", listOf("path"), listOf("cursor")),
     ToolSpec("git_log", "Read recent Git commits"),
-    ToolSpec("git_branch", "Show the current branch and local branches"),
+    ToolSpec("git_branch", "Show the checked-out branch, HEAD, local branches and last fetched tracking refs; for live GitHub use github_branches or github_branch_status"),
     ToolSpec("workspace_permissions", "Check actual broker policy, local workspace write capability, branch, and (when authorized) live GitHub push metadata. Native sandbox is separate. No mutation."),
     ToolSpec("git_checkout", "Switch to an existing branch after user approval, only with a clean worktree. Different branch is read-only for the rest of this task.", listOf("branch")),
     ToolSpec("git_fetch", "Fetch the authorized Git origin"),
@@ -54,7 +54,9 @@ private val tools = listOf(
     ToolSpec("web_download", "Download a public HTTPS file to app downloads after user approval; never execute it.", listOf("url", "filename")),
     ToolSpec("github_repository", "Read metadata for the connected GitHub repository"),
     ToolSpec("github_branches", "List branches in the connected repository", optional = listOf("cursor")),
-    ToolSpec("github_commits", "List recent remote commits for the scoped branch", optional = listOf("cursor")),
+    ToolSpec("github_commits", "List live recent remote commits for a named branch (default current)", optional = listOf("branch", "cursor")),
+    ToolSpec("github_branch_status", "Read live branch HEAD, latest commit and recent CI results for that exact remote SHA; does not switch local branch", listOf("branch")),
+    ToolSpec("github_read_file", "Read a source page from a live remote branch, pinned to its verified commit SHA; does not change local files", listOf("branch", "path"), listOf("offset", "bytes")),
     ToolSpec("github_issues", "List open issues in the connected repository", optional = listOf("cursor")),
     ToolSpec("github_pull_requests", "List open pull requests in the connected repository", optional = listOf("cursor")),
     ToolSpec("github_dispatch", "Start a configured workflow on the authorized branch after user approval", listOf("workflow"), listOf("inputs")),
@@ -108,6 +110,7 @@ class WorkspaceTools(
     private var baseline = runCatching(git::head).getOrDefault("")
     private val touched = linkedMapOf<String, String?>()
     private var lastCommit = ""
+    private var deliveryBase = baseline
     private var lastPushed = ""
     private var pushCount = initialPushCount
     @Synchronized internal fun completedPushCount(): Int = pushCount
@@ -220,6 +223,7 @@ class WorkspaceTools(
             protect(if (name == "edit_files_batch") "batch edit" else args.str("path")).replace(Regex("[\\r\\n]"), " ").take(250))
         return buildJsonObject {
             put("success", outcome.isSuccess)
+            if (outcome.exceptionOrNull() is GitDeliveryBlocked) put("definite_no_push", true)
             putJsonArray("contentItems") { addJsonObject { put("type", "inputText"); put("text", result) } }
         }
     }
@@ -548,7 +552,8 @@ class WorkspaceTools(
                 resultPage(diff.lineSequence(), cursor()) + if (diff.length >= 159_000) "\nDiff limited; request a single path." else ""
             }
             "git_log" -> git.log().joinToString("\n")
-            "git_branch" -> "${git.currentBranch()}\n" + git.branches().joinToString("\n")
+            "git_branch" -> "Current: ${git.currentBranch()} · HEAD ${git.head()}\nLocal branches:\n" +
+                git.branches().joinToString("\n") + "\nLast fetched tracking refs (not live):\n" + git.trackingBranches().joinToString("\n")
             "workspace_permissions" -> permissionStatus(context).toString()
             "git_checkout" -> {
                 val requested = argument("branch")
@@ -568,7 +573,11 @@ class WorkspaceTools(
                     "Switched to $requested · $baseline. Read-only inspection available; configure branch permissions before writes."
                 }
             }
-            "git_fetch" -> { assertScope(true); git.fetch(token, context); "Fetched origin" }
+            "git_fetch" -> {
+                assertScope(true)
+                val fetched = git.fetchBranch(token, git.currentBranch(), context, deepen = true)
+                "Fetched origin/${git.currentBranch()} · $fetched · ${git.remoteRelation(git.head(), fetched)}; local files retained"
+            }
             "git_pull" -> {
                 assertScope(true)
                 check(touched.isEmpty() && git.dirtyPaths().isEmpty()) { "Pull requires a clean tree before task changes" }
@@ -644,7 +653,7 @@ class WorkspaceTools(
             "git_push" -> {
                 assertScope(true)
                 check(policy.allowPush) { "Push permission is disabled; enable persistent scoped autonomy" }
-                val candidate = git.head()
+                var candidate = git.head()
                 check(candidate.isNotBlank() && (candidate == lastCommit || explicitExistingPush && candidate == baseline && git.dirtyPaths().isEmpty())) {
                     "Create a task commit first, or explicitly request pushing an existing clean local commit"
                 }
@@ -657,23 +666,45 @@ class WorkspaceTools(
                         "Protected branches or unapproved default branches require manual Git review"
                     }
                 }
-                val remote = git.remoteHead(token, policy.branch, context)
+                var remote = git.remoteHead(token, policy.branch, context)
+                val originalCandidate = candidate
                 if (remote != candidate) {
                     check(pushCount < policy.pushes) { "The saved task push budget is exhausted" }
                     val expected = lastPushed.ifBlank { baseline }
                     if (remote != expected) {
-                        check(explicitExistingPush && remote.isNotBlank()) { "The remote branch no longer matches the task baseline" }
-                        git.fetch(token, context)
-                        check(git.remoteHead(token, policy.branch, context) == remote && git.isAncestor(remote, candidate)) {
-                            "Remote branch diverged or changed; synchronize without force push"
+                        if (!explicitExistingPush || remote.isBlank()) throw GitDeliveryBlocked("Local commit $candidate retained. Remote branch changed; no push attempted.")
+                        remote = git.fetchBranch(token, policy.branch, context, deepen = true)
+                        when (git.remoteRelation(candidate, remote)) {
+                            "equal" -> Unit
+                            "ahead" -> Unit
+                            "behind" -> {
+                                // The remote already includes the local commit; do not create a duplicate.
+                                check(git.remoteHead(token, policy.branch, context) == remote)
+                                return buildJsonObject { put("commit", candidate); put("remote_head", remote); put("branch", policy.branch)
+                                    put("verified", true); put("already_in_remote_history", true); put("url", "https://github.com/${policy.repository}/commit/$candidate") }.toString()
+                            }
+                            else -> {
+                                if (candidate != lastCommit || identity == null || !policy.allowCommit)
+                                    throw GitDeliveryBlocked("Local commit $candidate retained. Remote $remote diverged; review existing history. No push attempted.")
+                                candidate = git.mergeTaskCommit(candidate, remote, deliveryBase, identity.login,
+                                    "${identity.login}@users.noreply.github.com", context)
+                                lastCommit = candidate
+                            }
                         }
                     }
-                    git.push(token, context, remote)
-                    pushCount++
+                    if (remote != candidate) {
+                        // Count attempts before dispatch so a lost reply cannot silently reset the push allowance.
+                        pushCount++
+                        try { git.push(token, context, remote) }
+                        catch (error: Exception) {
+                            context.ensureActive()
+                            if (runCatching { git.remoteHead(token, policy.branch, context) }.getOrNull() != candidate) throw error
+                        }
+                    }
                     lastPushed = candidate
                 }
-                check(git.remoteHead(token, policy.branch, context) == candidate) { "Remote verification did not confirm the commit" }
-                buildJsonObject { put("commit", candidate); put("branch", policy.branch); put("verified", true); put("url", "https://github.com/${policy.repository}/commit/$candidate") }.toString()
+                check(git.remoteHead(token, policy.branch, context) == candidate) { "Remote verification did not confirm local commit $candidate; inspect actual remote state" }
+                buildJsonObject { put("commit", candidate); put("task_commit", originalCandidate); put("branch", policy.branch); put("verified", true); put("url", "https://github.com/${policy.repository}/commit/$candidate") }.toString()
             }
             "web_search", "web_open", "web_download" -> {
                 val web = publicWeb ?: error("Web unavailable")
@@ -773,6 +804,48 @@ class WorkspaceTools(
                     }
                 }
             }
+            "github_branch_status", "github_read_file" -> {
+                val repo = connectedRepository()
+                val selected = argument("branch")
+                require(org.eclipse.jgit.lib.Repository.isValidRefName("refs/heads/$selected")) { "Invalid remote branch" }
+                val info = github.branchInfo(repo, selected, token)
+                val sha = info.child("commit").str("sha")
+                require(sha.matches(Regex("[a-fA-F0-9]{40}"))) { "Remote branch returned no commit SHA" }
+                if (name == "github_read_file") {
+                    val relative = argument("path")
+                    require(relative.isNotBlank() && allowedPath(relative, false) && relative.split('/').none { it in setOf("", ".", "..") } &&
+                        !relative.contains('\\')) { "Invalid or protected remote path" }
+                    val item = github.get("repos/$repo/contents/$relative", token, query = mapOf("ref" to sha)).jsonObject
+                    require(item.str("type") == "file" && item.str("encoding") == "base64") { "Remote path is not an inline text file" }
+                    val raw = item.str("content")
+                    require(raw.length <= 1_500_000) { "Remote file exceeds safe inline limit" }
+                    val bytes = java.util.Base64.getMimeDecoder().decode(raw)
+                    require(bytes.none { it == 0.toByte() }) { "Binary remote file" }
+                    val offset = args.str("offset").ifBlank { "0" }.toLong()
+                    val count = args.str("bytes").ifBlank { (readBudget?.defaultBytes ?: 4096).toString() }.toInt()
+                        .coerceIn(256, readBudget?.maxBytes ?: 8192)
+                    buildJsonObject { put("branch", selected); put("commit", sha); put("path", relative)
+                        put("page", sliceText(bytes.toString(Charsets.UTF_8), offset, count)) }.toString()
+                } else {
+                    val commit = github.get("repos/$repo/commits/$sha", token).jsonObject
+                    val runs = try {
+                        github.get("repos/$repo/actions/runs", token, 1, actionsQuery(selected, sha)).jsonObject.arr("workflow_runs")
+                    } catch (error: Exception) { context.ensureActive(); null }
+                    buildJsonObject {
+                        put("branch", selected); put("remote_head", sha); put("local_head", runCatching(git::head).getOrDefault(""))
+                        put("checked_at", System.currentTimeMillis()); put("protected", info["protected"] ?: JsonNull)
+                        put("message", commit.child("commit").str("message").take(800))
+                        put("date", commit.child("commit").child("committer").str("date"))
+                        put("ci_available", runs != null)
+                        putJsonArray("runs") { runs?.take(12)?.forEach { value ->
+                            val run = value.jsonObject
+                            addJsonObject { listOf("id", "name", "status", "conclusion", "html_url", "head_sha", "updated_at").forEach { key ->
+                                run[key]?.let { put(key, it) }
+                            } }
+                        } }
+                    }.toString()
+                }
+            }
             "github_repository", "github_branches", "github_commits", "github_issues", "github_pull_requests" -> {
                 check(policy.allowCi) { "GitHub inspection is outside the saved policy" }
                 val repo = connectedRepository()
@@ -785,7 +858,9 @@ class WorkspaceTools(
                 }
                 val index = cursor().coerceAtLeast(1)
                 val query = when (name) {
-                    "github_commits" -> mapOf("sha" to (policy.branch.ifBlank { git.currentBranch() }))
+                    "github_commits" -> mapOf("sha" to args.str("branch").ifBlank { git.currentBranch() }.also {
+                        require(org.eclipse.jgit.lib.Repository.isValidRefName("refs/heads/$it")) { "Invalid remote branch" }
+                    })
                     "github_issues", "github_pull_requests" -> mapOf("state" to "open")
                     else -> emptyMap()
                 }
@@ -794,7 +869,10 @@ class WorkspaceTools(
                     "number", "title", "state", "sha", "html_url", "protected", "updated_at", "draft")
                 fun summary(item: JsonObject) = buildJsonObject {
                     keys.forEach { key -> item[key]?.let { put(key, it) } }
-                    if (name == "github_commits") put("message", item.child("commit").str("message").take(500))
+                    if (name == "github_commits") {
+                        put("message", item.child("commit").str("message").take(500))
+                        put("date", item.child("commit").child("committer").str("date"))
+                    }
                     if (name == "github_branches") put("sha", item.child("commit").str("sha"))
                 }
                 if (value is JsonArray) buildJsonObject {
@@ -1023,6 +1101,21 @@ class WorkspaceTools(
         }
     }
 
+    /** Explicit delivery tasks refresh a clean branch before any source is inspected. */
+    @Synchronized internal fun prepareDelivery(context: CoroutineContext): String {
+        if (mode != AgentMode.AGENT || !explicitExistingPush || !policy.allowPush || policy.mode != DevelopmentPolicy.AUTONOMOUS)
+            return "not_requested"
+        assertScope(true)
+        if (touched.isNotEmpty() || proposals.isNotEmpty() || git.dirtyPaths().isNotEmpty())
+            return "local changes present; worktree retained"
+        val result = git.synchronizeCleanBranch(token, policy.branch, context)
+        baseline = git.head()
+        deliveryBase = baseline
+        originalDirty = git.dirtyPaths()
+        sourceSearch.clear(); symbols.invalidate()
+        return result
+    }
+
     /** Save hashes, not source or approval tokens; verify all content again on continuation. */
     @Synchronized internal fun continuationOwnership(): ContinuationOwnership {
         val head = runCatching(git::head).getOrDefault("")
@@ -1031,7 +1124,7 @@ class WorkspaceTools(
         val hashes = touched.entries.asSequence().filter { (path, value) ->
             value != null && path in dirty && allowedPath(path, true) && !isWorkflowPath(path) && protect(path) == path
         }.take(128).associate { (path, value) -> path to changeFingerprint(value!!) }
-        return ContinuationOwnership(head, hashes)
+        return ContinuationOwnership(head, hashes, deliveryBase, lastCommit.takeIf { it == head }.orEmpty())
     }
 
     @Synchronized internal fun adoptContinuation(saved: ContinuationOwnership): Int {
@@ -1039,6 +1132,11 @@ class WorkspaceTools(
             policy.mode != DevelopmentPolicy.AUTONOMOUS || saved.head.isBlank() || saved.head != baseline) return 0
         assertScope(true)
         val staged = git.stagedPaths()
+        if (saved.taskCommit == baseline && saved.baseHead.isNotBlank() &&
+            runCatching { git.isAncestor(saved.baseHead, baseline) }.getOrDefault(false)) {
+            lastCommit = baseline
+            deliveryBase = saved.baseHead
+        }
         var count = 0
         saved.files.forEach { (path, fingerprint) ->
             if (path !in originalDirty || !allowedPath(path, true) || isWorkflowPath(path) || hasOpenEdits(path)) return@forEach

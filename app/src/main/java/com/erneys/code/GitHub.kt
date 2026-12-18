@@ -140,6 +140,8 @@ internal fun cloneProblem(error: Throwable): CloneProblem {
     }
 }
 
+internal class GitDeliveryBlocked(message: String) : IllegalStateException(message)
+
 class LocalGit(private val root: File, private val controlledRemote: File? = null) {
     private fun open() = Git.open(root)
     fun currentBranch(): String = open().use { it.repository.branch.orEmpty() }
@@ -171,6 +173,88 @@ class LocalGit(private val root: File, private val controlledRemote: File? = nul
         status.changed + status.added + status.removed
     }
     fun branches() = open().use { git -> git.branchList().call().map { it.name.removePrefix("refs/heads/") } }
+    fun trackingBranches(): List<String> = open().use { git ->
+        git.branchList().setListMode(org.eclipse.jgit.api.ListBranchCommand.ListMode.REMOTE).call()
+            .map { it.name.removePrefix("refs/remotes/") }.filter { it != "origin/HEAD" }.sorted()
+    }
+    /** Targeted fetch updates only origin tracking refs; never the current working tree. */
+    internal fun fetchBranch(token: String, branch: String, ctx: CoroutineContext, deepen: Boolean = false): String = open().use { git ->
+        require(org.eclipse.jgit.lib.Repository.isValidRefName("refs/heads/$branch"))
+        remote(git)
+        ctx.ensureActive()
+        val command = git.fetch().setRemote("origin")
+            .setRefSpecs(org.eclipse.jgit.transport.RefSpec("+refs/heads/$branch:refs/remotes/origin/$branch"))
+            .setTimeout(30).setProgressMonitor(monitor(ctx))
+        if (token.isNotBlank()) command.setCredentialsProvider(credentials(token))
+        // Shallow imports may otherwise make two related commits appear unrelated.
+        if (deepen && File(git.repository.directory, "shallow").isFile && controlledRemote == null)
+            command.setDepth(128)
+        command.call()
+        ctx.ensureActive()
+        git.repository.resolve("refs/remotes/origin/$branch")?.name().orEmpty()
+    }
+    internal fun remoteRelation(local: String, remote: String): String = when {
+        local.isBlank() || remote.isBlank() -> "unknown"
+        local == remote -> "equal"
+        runCatching { isAncestor(remote, local) }.getOrDefault(false) -> "ahead"
+        runCatching { isAncestor(local, remote) }.getOrDefault(false) -> "behind"
+        else -> "diverged_or_shallow"
+    }
+    internal fun fastForwardTo(expectedLocal: String, remote: String, ctx: CoroutineContext): String = open().use { git ->
+        ctx.ensureActive()
+        check(git.status().call().isClean && head() == expectedLocal && isAncestor(expectedLocal, remote)) {
+            "Fast-forward refused: local changes or unrelated commits"
+        }
+        val result = git.merge().include(org.eclipse.jgit.lib.ObjectId.fromString(remote))
+            .setFastForward(org.eclipse.jgit.api.MergeCommand.FastForwardMode.FF_ONLY).call()
+        check(result.mergeStatus.isSuccessful && head() == remote) { "Fast-forward failed: ${result.mergeStatus}" }
+        remote
+    }
+    /** Only a clean tree and an in-core, conflict-free merge may be automatically combined.
+     * No reset, stash, rebase or force-push. Both commit histories remain reachable. */
+    internal fun mergeTaskCommit(local: String, remote: String, base: String, name: String, email: String,
+                                 ctx: CoroutineContext): String = open().use { git ->
+        ctx.ensureActive()
+        if (head() != local || !git.status().call().isClean || base.isBlank() ||
+            !runCatching { isAncestor(base, local) && isAncestor(base, remote) }.getOrDefault(false))
+            throw GitDeliveryBlocked("Local commit $local retained. Remote $remote diverged or shallow history is insufficient; review before merge.")
+        val a = org.eclipse.jgit.lib.ObjectId.fromString(local)
+        val b = org.eclipse.jgit.lib.ObjectId.fromString(remote)
+        val preview = org.eclipse.jgit.merge.MergeStrategy.RECURSIVE.newMerger(git.repository, true)
+        if (!preview.merge(a, b)) throw GitDeliveryBlocked("Local commit $local retained; remote $remote has merge conflicts. No push attempted.")
+        ctx.ensureActive()
+        check(head() == local && git.status().call().isClean) { "Working tree changed during merge preflight" }
+        val actual = git.merge().include(b)
+            .setFastForward(org.eclipse.jgit.api.MergeCommand.FastForwardMode.NO_FF)
+            .setCommit(false).call()
+        check(actual.mergeStatus.name == "MERGED_NOT_COMMITTED") {
+            "Merge needs review: ${actual.mergeStatus}; local history retained, no push attempted"
+        }
+        ctx.ensureActive()
+        val merged = git.commit().setMessage("Merge latest authorized remote branch before task delivery")
+            .setAuthor(name, email).setCommitter(name, email).call().name
+        check(isAncestor(local, merged) && isAncestor(remote, merged) && git.status().call().isClean) {
+            "Merged commit requires review; no push attempted"
+        }
+        merged
+    }
+    internal fun synchronizeCleanBranch(token: String, branch: String, ctx: CoroutineContext): String {
+        check(currentBranch() == branch) { "Selected branch changed" }
+        val local = head()
+        val remote = remoteHead(token, branch, ctx)
+        if (local == remote && local.isNotBlank()) return "equal · $local"
+        if (remote.isBlank()) return "remote branch unavailable; local files retained"
+        var fetched = fetchBranch(token, branch, ctx)
+        var relation = remoteRelation(local, fetched)
+        if (relation == "diverged_or_shallow") {
+            fetched = fetchBranch(token, branch, ctx, deepen = true)
+            relation = remoteRelation(local, fetched)
+        }
+        return if (relation == "behind" && dirtyPaths().isEmpty()) {
+            fastForwardTo(local, fetched, ctx)
+            "fast_forwarded · $local → $fetched"
+        } else "$relation · local=$local · remote=$fetched · worktree retained"
+    }
     fun status() = open().use { git ->
         val status = git.status().call()
         listOf("Untracked" to status.untracked, "Modified" to status.modified, "Staged" to status.added + status.changed,
@@ -247,14 +331,14 @@ class LocalGit(private val root: File, private val controlledRemote: File? = nul
         if (controlledRemote != null && origin == controlledRemote.canonicalFile.toURI().toString()) return
         require(origin == "https://github.com/${GitHub().repo(origin)}.git") { "Only HTTPS GitHub remotes are supported" }
     }
-    fun fetch(token: String, ctx: CoroutineContext) = open().use { git ->
-        remote(git)
-        git.fetch().setRemote("origin").setCredentialsProvider(credentials(token)).setProgressMonitor(monitor(ctx)).call()
-    }
-    fun pull(token: String, ctx: CoroutineContext) = open().use { git ->
-        remote(git)
-        git.pull().setRemote("origin").setCredentialsProvider(credentials(token)).setProgressMonitor(monitor(ctx))
-            .setFastForward(org.eclipse.jgit.api.MergeCommand.FastForwardMode.FF_ONLY).call().toString()
+    fun fetch(token: String, ctx: CoroutineContext): String = fetchBranch(token, currentBranch(), ctx)
+    fun pull(token: String, ctx: CoroutineContext): String {
+        check(dirtyPaths().isEmpty()) { "Pull requires a clean tree; local edits retained" }
+        val result = synchronizeCleanBranch(token, currentBranch(), ctx)
+        check(result.startsWith("equal") || result.startsWith("fast_forwarded") || result.startsWith("ahead")) {
+            "Cannot fast-forward: $result. No files discarded."
+        }
+        return result
     }
     fun remoteHead(token: String, branch: String, ctx: CoroutineContext): String = open().use { git ->
         remote(git)

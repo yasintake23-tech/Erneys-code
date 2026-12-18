@@ -24,7 +24,7 @@ internal fun parseProjectCommand(command: String, fallback: String = "", cursor:
         cmd == "help" -> request("terminal_help")
         cmd == "pwd" -> request("terminal_pwd")
         cmd == "git rev-parse HEAD" -> request("terminal_head")
-        cmd == "git branch" || cmd == "git branch --show-current" -> request("git_branch")
+        cmd == "git branch" || cmd == "git branch -a" || cmd == "git branch --show-current" -> request("git_branch")
         cmd == "git fetch" || cmd == "git fetch origin" -> request("git_fetch")
         cmd == "git pull" || cmd == "git pull --ff-only" -> request("git_pull")
         cmd == "git add ." || cmd == "git add -A" || cmd == "git add --all" -> request("git_stage_all")

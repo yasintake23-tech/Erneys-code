@@ -67,7 +67,7 @@ fn compact_workspace_request(body: &mut Value, budget: usize) {
     if !tools.iter().any(|tool| tool["name"] == "tool_catalog") { return; }
     let core = ["tool_catalog", "workspace_permissions", "list_files", "list_tree", "read_file",
         "read_file_cached", "read_files_batch", "read_lines", "search_matches", "search_symbols", "source_outline", "git_status",
-        "git_branch", "terminal", "create_file", "write_file", "replace_text", "apply_patch",
+        "git_branch", "github_branches", "github_branch_status", "github_commits", "github_read_file", "terminal", "create_file", "write_file", "replace_text", "apply_patch",
         "edit_files_batch", "delete_file", "delete_files_batch", "create_directory", "git_diff",
         "git_stage", "git_stage_all", "git_commit", "git_push", "git_deliver"];
     let mut selected: HashSet<String> = core.iter().map(|name| (*name).to_owned()).collect();

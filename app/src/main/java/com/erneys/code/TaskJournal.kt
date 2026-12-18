@@ -3,7 +3,8 @@ package com.erneys.code
 import kotlinx.serialization.Serializable
 
 @Serializable
-internal data class ContinuationOwnership(val head: String = "", val files: Map<String, String> = emptyMap())
+internal data class ContinuationOwnership(val head: String = "", val files: Map<String, String> = emptyMap(),
+    val baseHead: String = "", val taskCommit: String = "")
 
 /** Private recovery metadata only. No keys, raw prompts, source text, or approval replay. */
 @Serializable
@@ -42,10 +43,10 @@ internal data class TaskJournal(
 ) {
     fun before(tool: String): TaskJournal = copy(pendingOperation = tool, phase = "executing",
         autoEligible = autoEligible && pendingOperation.isBlank())
-    fun after(tool: String, ok: Boolean, receipt: String?): TaskJournal = copy(
-        steps = steps + 1, pendingOperation = if (ok || !requiresMutationReview(tool)) "" else pendingOperation,
-        phase = if (ok || !requiresMutationReview(tool)) "running" else "interrupted",
-        autoEligible = autoEligible && (ok || !requiresMutationReview(tool)),
+    fun after(tool: String, ok: Boolean, receipt: String?, definiteNoPush: Boolean = false): TaskJournal = copy(
+        steps = steps + 1, pendingOperation = if (ok || definiteNoPush || !requiresMutationReview(tool)) "" else pendingOperation,
+        phase = if (ok || definiteNoPush || !requiresMutationReview(tool)) "running" else "interrupted",
+        autoEligible = autoEligible && (ok || definiteNoPush || !requiresMutationReview(tool)),
         receipts = if (ok && receipt != null) (receipts + ("$tool · " + receipt.take(700))).takeLast(12) else receipts
     )
     fun timeLeft(now: Long): Long = if (expiresAt > now) expiresAt - now else 0L

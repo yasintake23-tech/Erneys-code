@@ -67,7 +67,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
     private var agentFailureDetail = ""
     private fun trace(kind: String, detail: String) { activeTrace?.event(kind, detail) }
     internal fun downloadAgentTrace(report: AgentReport? = null) {
-        val traceId = report?.traceId?.ifBlank { null } ?: agentTraceId.value.ifBlank { traceStore.latest().orEmpty() }
+        val traceId = if (report != null) report.traceId else agentTraceId.value.ifBlank { traceStore.latest().orEmpty() }
         viewModelScope.launch(Dispatchers.IO) {
             var uri: android.net.Uri? = null
             try {
@@ -565,6 +565,13 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 runCatching { LocalGit(workspace.root(it.key)).currentBranch() == selectedBranch }.getOrDefault(false)
         }
         if (known != null && workspace.root(known.key).isDirectory) {
+            if (!working.value && !routing.value && (project.value != known.key || tabs.value.none { it.original != it.text })) {
+                val git = LocalGit(workspace.root(known.key))
+                val refresh = try { git.synchronizeCleanBranch(vault.get("github"), selectedBranch, currentCoroutineContext()) }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (error: Exception) { "Remote refresh failed; local files retained: " + failure(error) }
+                notice(refresh)
+            }
             openProjectInternal(known.key, false)
             page.value = Page.HOME
             return
@@ -1508,12 +1515,18 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         val git = LocalGit(workspace.root(project.value))
         textOutput.value = when (action) {
             "status" -> git.status().joinToString("\n").ifBlank { "Working tree clean" }
-            "branches" -> git.branches().joinToString("\n")
+            "branches" -> "Local branches:\n" + git.branches().joinToString("\n") +
+                "\nLast fetched tracking branches:\n" + git.trackingBranches().joinToString("\n")
             "log" -> git.log().joinToString("\n")
             "diff", "staged" -> git.diff(value, action == "staged").ifBlank { "No changes" }
             "stage" -> { workspace.resolve(project.value, value); require(value.isNotBlank()); git.stage(value); "Staged $value" }
             "unstage" -> { workspace.resolve(project.value, value); require(value.isNotBlank()); git.unstage(value); "Unstaged $value" }
-            "checkout", "branch" -> { require(tabs.value.none { it.original != it.text }); git.branch(value, action == "branch"); tabs.value = emptyList(); showFolder(""); "Switched to $value" }
+            "checkout", "branch" -> {
+                require(tabs.value.none { it.original != it.text })
+                if (action == "checkout") git.checkoutExisting(value, vault.get("github"), currentCoroutineContext())
+                else git.branch(value, true)
+                tabs.value = emptyList(); showFolder(""); "Switched to $value"
+            }
             "fetch" -> { git.fetch(vault.get("github"), currentCoroutineContext()); "Fetched origin" }
             "pull" -> { require(tabs.value.none { it.original != it.text }); git.pull(vault.get("github"), currentCoroutineContext()).also { tabs.value = emptyList(); showFolder("") } }
             "commit" -> git.commit(value, name, email)
@@ -1885,6 +1898,23 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         toolHistory.value = emptyList()
         verifiedGit.value = emptyList()
         agentActivities.value = emptyList()
+        if (automatic == null && resumeRecord == null && mode == AgentMode.AGENT && explicitPush(deliveryGoal) &&
+            policy.allowPush && tabs.value.none { it.original != it.text }) {
+            val start = System.currentTimeMillis()
+            backgroundTasks?.let { manager -> check(manager.checkpoint { it.before("git_pull") }) { "Cannot persist Git preflight intent" } }
+            val result = try { toolHost.prepareDelivery(taskContext) }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (error: Exception) { "Git preflight not completed: " + failure(error) }
+            val success = !result.startsWith("Git preflight not completed:")
+            trace("git_preflight", result)
+            agentActivities.update { it + AgentActivity(id(), "git_pull", actualBranch, start,
+                if (success) "completed" else "failed", System.currentTimeMillis() - start, detail = result) }
+            backgroundTasks?.let { manager -> check(manager.checkpoint { it.after("git_pull", success, null).copy(
+                baseline = runCatching { LocalGit(workspace.root(name)).head() }.getOrDefault(it.baseline),
+                ownership = toolHost.continuationOwnership(),
+                workspaceFingerprint = if (success && noSpendCaps(settings)) recoveryWorkspaceFingerprint(workspace, name, taskContext).orEmpty() else "",
+                autoEligible = it.autoEligible && success) }) { "Cannot persist Git preflight result" } }
+        }
         if (fastDemo) {
             executionNarrative.value = localized("Fast start: empty workspace verified; generating the demo directly.",
                 "Hızlı başlangıç: boş çalışma alanı doğrulandı; demo doğrudan oluşturuluyor.")
@@ -1940,7 +1970,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                         executionNarrative.value = if (ok) localized("Completed $tool", "$tool tamamlandı") + " · " + summary.take(180)
                             else localized("Tool needs correction", "Araç düzeltme gerektiriyor") + " · " + summary.take(180)
                         if (journalMutation(tool)) backgroundTasks?.let { manager ->
-                            if (!manager.checkpoint { it.after(receiptTool, ok, receipt).copy(input = agentUsage.value.input, output = agentUsage.value.output,
+                            if (!manager.checkpoint { it.after(receiptTool, ok, receipt, result["definite_no_push"]?.jsonPrimitive?.booleanOrNull == true).copy(input = agentUsage.value.input, output = agentUsage.value.output,
                                 ownership = toolHost.continuationOwnership(),
                                 workspaceFingerprint = if (noSpendCaps(settings)) recoveryWorkspaceFingerprint(workspace, name, taskContext).orEmpty() else "",
                                 pushesUsed = toolHost.completedPushCount()) }) {
