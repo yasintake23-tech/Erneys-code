@@ -30,6 +30,16 @@ class MainActivity : AppCompatActivity() {
         val ide = (application as ErneysApplication).ide
         setContent { ErneysTheme { Ide(ide) } }
     }
+
+    override fun onResume() {
+        super.onResume()
+        (application as ErneysApplication).ide.setForeground(true)
+    }
+
+    override fun onPause() {
+        (application as ErneysApplication).ide.setForeground(false)
+        super.onPause()
+    }
 }
 
 private data class Destination(val page: Page, val icon: ImageVector, val en: String, val turkish: String)

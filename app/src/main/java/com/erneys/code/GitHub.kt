@@ -145,6 +145,15 @@ class LocalGit(private val root: File, private val controlledRemote: File? = nul
     fun currentBranch(): String = open().use { it.repository.branch.orEmpty() }
     fun head(): String = open().use { it.repository.resolve("HEAD")?.name().orEmpty() }
     fun origin(): String = open().use { it.repository.config.getString("remote", "origin", "url").orEmpty() }
+    internal fun indexFingerprint(): String = open().use { git ->
+        val cache = git.repository.readDirCache()
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        for (i in 0 until cache.entryCount) {
+            val entry = cache.getEntry(i)
+            digest.update("${entry.pathString}\u0000${entry.objectId.name}\u0000${entry.rawMode}\u0000${entry.stage}\n".toByteArray(Charsets.UTF_8))
+        }
+        digest.digest().joinToString("") { "%02x".format(it) }
+    }
     fun isAncestor(ancestor: String, descendant: String): Boolean = open().use { git ->
         RevWalk(git.repository).use { walk ->
             val a = git.repository.resolve(ancestor) ?: return@use false

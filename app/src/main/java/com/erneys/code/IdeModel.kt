@@ -219,6 +219,60 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
     private var task: Job? = null
     private val backgroundTasks get() = (app as? ErneysApplication)?.backgroundTasks
     internal val backgroundRecovery get() = backgroundTasks?.recovery
+    val autoRecoveryEnabled = MutableStateFlow(true)
+    @Volatile private var foreground = false
+    @Volatile private var initialized = false
+    private var autoRecoveryJob: Job? = null
+    internal fun setAutoRecoveryEnabled(enabled: Boolean) {
+        autoRecoveryEnabled.value = enabled
+        viewModelScope.launch(Dispatchers.IO) { prefs.save("auto-recovery", enabled.toString()) }
+    }
+    internal fun setForeground(visible: Boolean) {
+        foreground = visible
+        if (visible) requestAutomaticRecovery()
+    }
+    private fun requestAutomaticRecovery() {
+        if (!foreground || !initialized || !autoRecoveryEnabled.value || working.value || reading.value ||
+            routing.value || autoRecoveryJob?.isActive == true) return
+        val manager = backgroundTasks ?: return
+        val record = manager.recovery.value ?: return
+        autoRecoveryJob = viewModelScope.launch {
+            val plan = withContext(Dispatchers.IO) {
+                val profile = allProfiles.value.firstOrNull { it.id == record.profileId && it.destination() == record.destination &&
+                    it.settings.model == record.model } ?: return@withContext null
+                val settings = profile.settings.requestLimits()
+                if (!noSpendCaps(settings) || project.value != record.project || active.value?.id != record.conversation ||
+                    association.value?.slug.orEmpty() != record.repository || gitAccount.value?.login.orEmpty() != record.account ||
+                    tabs.value.any { it.original != it.text }) return@withContext null
+                val actual = runCatching { LocalGit(workspace.root(record.project)).currentBranch() }.getOrNull()
+                if (actual != record.branch) return@withContext null
+                val policy = scopedExecutionPolicy(projectPolicy.value, record.repository, record.branch, record.account)
+                if (recoveryPolicyHash(policy) != record.policyHash || recoverySettingsHash(settings) != record.settingsHash)
+                    return@withContext null
+                val counterFile = RecoveryLedger.file(app.noBackupFilesDir, record.counterName) ?: return@withContext null
+                if (!RecoveryLedger.previousProcessExited(counterFile)) return@withContext null
+                val counter = NativeRequestProgress.read(counterFile, record.requestsLimit) ?: return@withContext null
+                if (!record.canAutoResume(System.currentTimeMillis(), counter)) return@withContext null
+                if (recoveryWorkspaceFingerprint(workspace, record.project, currentCoroutineContext()) != record.workspaceFingerprint)
+                    return@withContext null
+                val goal = dao.messageAt(record.conversation, record.goalSequence)?.takeIf {
+                    it.role == "user" && attachmentList(it.attachments).isEmpty()
+                } ?: return@withContext null
+                val mode = runCatching { AgentMode.valueOf(record.mode) }.getOrNull() ?: return@withContext null
+                val scopes = buildSet { add(SharingData.WORKSPACE); if (policy.allowCi) add(SharingData.CI) }
+                val destination = "${profile.id}:${profile.destination()}"
+                if (scopes.any { data -> grants().none { it.allows(SharingGrant(destination, data, record.project, record.conversation)) } })
+                    return@withContext null
+                Triple(profile, goal, mode)
+            } ?: return@launch
+            if (!foreground || working.value || routing.value || reading.value || manager.recovery.value?.id != record.id ||
+                !autoRecoveryEnabled.value || project.value != record.project || active.value?.id != record.conversation) return@launch
+            notice(localized("Recovering the interrupted task within its original budget.",
+                "Kesilen görev, ilk bütçesi korunarak otomatik kurtarılıyor."))
+            page.value = Page.CHAT
+            agent(plan.second.body, plan.third, approved = plan.first, existingUser = true, automatic = record)
+        }
+    }
     internal fun acknowledgeBackgroundRecovery() {
         viewModelScope.launch(Dispatchers.IO) {
             if (backgroundTasks?.acknowledgeRecovery() != true) notice("Unable to clear interrupted task marker")
@@ -294,11 +348,13 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             fallbackProfile.value = prefs.get("fallback-profile")
             val last = prefs.get("active-profile")
             selected.value = allProfiles.value.firstOrNull { it.id == last } ?: allProfiles.value.firstOrNull()
+            autoRecoveryEnabled.value = prefs.get("auto-recovery") != "false"
             val previous = prefs.get("active-project")
             if (previous in projects.value) openProjectInternal(previous, false)
             if (backgroundTasks?.recovery?.value != null) notice(localized(
                 "A previous task was interrupted. Review Git status and acknowledge it in Settings before retrying.",
                 "Önceki görev kesildi. Yeniden denemeden önce Git durumunu inceleyin ve Ayarlar'da onaylayın."))
+            initialized = true
         }
     }
 
@@ -335,7 +391,10 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             reading.value = true
             try { block() } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) { notice(failure(error)) }
-            finally { reading.value = false }
+            finally {
+                reading.value = false
+                if (initialized && foreground) viewModelScope.launch(Dispatchers.Main) { requestAutomaticRecovery() }
+            }
         }
     }
     fun cancelOperation() { workspaceTask?.cancel() }
@@ -949,7 +1008,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         page.value = Page.CHAT
     }
 
-    private fun runTask(block: suspend () -> Unit) {
+    private fun runTask(automatic: TaskJournal? = null, block: suspend () -> Unit) {
         if (task?.isActive == true) return
         working.value = true
         task = viewModelScope.launch(Dispatchers.IO) {
@@ -968,12 +1027,12 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             try {
                 val manager = backgroundTasks
                 if (manager != null) {
-                    val current = manager.start(project.value, branch.value, active.value?.id.orEmpty())
+                    val current = manager.start(project.value, branch.value, active.value?.id.orEmpty(), automatic)
                     lease = current
                     check(withTimeoutOrNull(10_000L) { current.ready.await() } == true) {
                         "Background service could not start; return to the app and retry."
                     }
-                    check(manager.persist(current)) { "Could not save task recovery marker" }
+                    check(manager.persist(current, automatic)) { "Could not save task recovery marker" }
                 }
                 block()
                 if (agentState.value == "running") agentState.value = "completed"
@@ -993,6 +1052,11 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 lease?.let { backgroundTasks?.release(it) }
                 agentLive.value = false; working.value = false; response.value = ""; streamingSequence.value = 0L
                 requestPhase.value = ""; activeAgentTurn = ""
+                if (foreground && agentState.value == "recovery_pending") viewModelScope.launch(Dispatchers.Main) {
+                    // The old task must be finished before acquiring another foreground lease.
+                    task?.join()
+                    requestAutomaticRecovery()
+                }
             }
         }
     }
@@ -1618,9 +1682,9 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         return AutoAction.entries.firstOrNull { it != AutoAction.IMPORT && it.name == text.toString().trim().uppercase() } ?: AutoAction.ASK
     }
 
-    fun agent(prompt: String, mode: AgentMode, resume: String? = null, approved: ProviderProfile? = null,
+    internal fun agent(prompt: String, mode: AgentMode, resume: String? = null, approved: ProviderProfile? = null,
               attachments: List<Attachment> = emptyList(), existingUser: Boolean = false, reuseHistory: Boolean = false,
-              policyOverride: WorkspacePolicy? = null): Unit = runTask {
+              policyOverride: WorkspacePolicy? = null, automatic: TaskJournal? = null): Unit = runTask(automatic) {
         val profile = approved ?: profileFor(mode) ?: error("Select a Responses, Chat Completions or Messages provider")
         checkCooldown(profile)
         val settings = profile.settings.requestLimits()
@@ -1638,7 +1702,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         val earlier = selectContext(history, minOf(3200L, settings.context.toLong() / 5), prompt) { ModelTokenizer.budget(settings, it) }
         val actualBranch = runCatching { LocalGit(workspace.root(name)).currentBranch() }.getOrDefault(branch.value)
         val continuing = isAgentContinuation(prompt) || existingUser
-        val candidateResume = if (continuing) backgroundTasks?.resumeFor(name, conversation.id,
+        val candidateResume = automatic ?: if (continuing) backgroundTasks?.resumeFor(name, conversation.id,
             association.value?.slug.orEmpty(), actualBranch, profile.id, profile.destination(), settings.model,
             gitAccount.value?.login.orEmpty()) else null
         val savedGoal = candidateResume?.goalSequence?.takeIf { it > 0L }
@@ -1695,7 +1759,9 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         val secret = profiles.secret(profile)
         val taskContext = currentCoroutineContext()
         val githubToken = vault.get("github")
-        val clock = AdjustableTaskClock(policy.minutes)
+        val recoveryNow = System.currentTimeMillis()
+        val clock = AdjustableTaskClock(policy.minutes, remainingMillis = automatic?.timeLeft(recoveryNow),
+            elapsedMillis = automatic?.let { (recoveryNow - it.started).coerceAtLeast(0) } ?: 0L)
         val timing = AgentPhaseTimer()
         agentTiming.value = timing.snapshot()
         val brokerGate = Mutex()
@@ -1712,16 +1778,29 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 file.length()
             }, publicWeb = publicWeb, showWebPage = { browserPage.value = it },
             saveWebFile = { url, filename -> saveWebDownload(url, filename, taskContext) }, deadline = deadline, remainingBudget = { clock.remaining() }, explicitExistingPush = explicitPush(deliveryGoal), explicitExistingCommit = explicitGitWrite(deliveryGoal),
-            leanSchema = false, readBudget = readBudget) // Native adaptive selection starts from the complete policy-filtered registry.
+            leanSchema = false, readBudget = readBudget, initialPushCount = automatic?.pushesUsed ?: 0) // Native adaptive selection starts from the complete policy-filtered registry.
         toolHost.mode = mode
         val adopted = resumeRecord?.takeIf { it.pendingOperation.isBlank() }?.let { toolHost.adoptContinuation(it.ownership) } ?: 0
         val daily = dao.spend(startOfDay(), profile.id)
         val estimatePerCall = enforceBudget(settings, settings.context.toLong(), costFor(profile), daily)
         val spendingRoom = listOfNotNull(settings.sessionLimit?.minus(costFor(profile)), settings.dailyLimit?.minus(daily)).minOrNull()
-        val safeRequests = if (spendingRoom != null && estimatePerCall != null && estimatePerCall > 0) {
+        val currentCap = if (spendingRoom != null && estimatePerCall != null && estimatePerCall > 0) {
             (spendingRoom / estimatePerCall).toInt().coerceAtMost(policy.inferenceRequests)
         } else policy.inferenceRequests
-        check(safeRequests > 0) { "The remaining task budget cannot cover one request" }
+        val safeRequests = automatic?.requestsLimit ?: currentCap
+        check(safeRequests > 0 && safeRequests <= currentCap) { "The remaining task budget cannot cover one request" }
+        val durableCounter = if (backgroundTasks != null) {
+            if (automatic != null) checkNotNull(RecoveryLedger.file(app.noBackupFilesDir, automatic.counterName))
+            else RecoveryLedger.create(app.noBackupFilesDir)
+        } else null
+        val initialRequests = durableCounter?.let { NativeRequestProgress.read(it, safeRequests)?.used } ?: 0
+        if (automatic != null) {
+            check(durableCounter != null && RecoveryLedger.previousProcessExited(durableCounter) &&
+                automatic.canAutoResume(System.currentTimeMillis(), NativeRequestProgress(initialRequests, safeRequests)))
+            check(recoveryPolicyHash(policy) == automatic.policyHash && recoverySettingsHash(settings) == automatic.settingsHash)
+            check(recoveryWorkspaceFingerprint(workspace, name, taskContext) == automatic.workspaceFingerprint)
+        }
+        val initialFingerprint = recoveryWorkspaceFingerprint(workspace, name, taskContext).orEmpty()
         backgroundTasks?.let { manager ->
             check(manager.checkpoint { it.copy(conversation = conversation.id, repository = association.value?.slug.orEmpty(),
                 branch = runCatching { LocalGit(workspace.root(name)).currentBranch() }.getOrDefault(""),
@@ -1729,7 +1808,11 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 expiresAt = System.currentTimeMillis() + clock.remaining(), requestsLimit = safeRequests, phase = "running",
                 destination = profile.destination(), model = settings.model, account = gitAccount.value?.login.orEmpty(),
                 goalSequence = savedGoal?.sequence?.takeIf { resumeRecord != null } ?: previousGoalMessage?.sequence ?: userSequence,
-                ownership = toolHost.continuationOwnership()) }) {
+                ownership = toolHost.continuationOwnership(), requestsUsed = initialRequests,
+                counterName = durableCounter?.name.orEmpty(), policyHash = recoveryPolicyHash(policy),
+                settingsHash = recoverySettingsHash(settings), workspaceFingerprint = initialFingerprint,
+                autoEligible = autoRecoveryEnabled.value && noSpendCaps(settings) && attachments.isEmpty() && initialFingerprint.isNotBlank(),
+                pushesUsed = automatic?.pushesUsed ?: 0) }) {
                 "Unable to persist task checkpoint"
             }
         }
@@ -1742,7 +1825,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 "Hızlı başlangıç: boş çalışma alanı doğrulandı; demo doğrudan oluşturuluyor.")
             agentActivities.value = listOf(AgentActivity(id(), "agent_update", "", System.currentTimeMillis(), "completed", detail = executionNarrative.value))
         }
-        val native = CodexRuntime.start(app, viewModelScope, profile.copy(settings = settings), secret, requestLimit = safeRequests, parallelReadOnly = mode != AgentMode.AGENT) { method, params ->
+        val native = CodexRuntime.start(app, viewModelScope, profile.copy(settings = settings), secret, requestLimit = safeRequests, parallelReadOnly = mode != AgentMode.AGENT,
+            durableCounter = durableCounter, initialRequests = initialRequests) { method, params ->
             withContext(Dispatchers.IO) { brokerGate.withLock {
                 if (method != "item/tool/call") toolHost.handle(method, params, taskContext)
                 else {
@@ -1788,7 +1872,9 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                             else localized("Tool needs correction", "Araç düzeltme gerektiriyor") + " · " + summary.take(180)
                         if (journalMutation(tool)) backgroundTasks?.let { manager ->
                             if (!manager.checkpoint { it.after(receiptTool, ok, receipt).copy(input = agentUsage.value.input, output = agentUsage.value.output,
-                                ownership = toolHost.continuationOwnership()) }) {
+                                ownership = toolHost.continuationOwnership(),
+                                workspaceFingerprint = recoveryWorkspaceFingerprint(workspace, name, taskContext).orEmpty(),
+                                pushesUsed = toolHost.completedPushCount()) }) {
                                 manager.retainInterruption()
                                 error("Mutation result could not be persisted; review actual repository state")
                             }
@@ -1947,13 +2033,17 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 var recoveryAttempts = 0
                 while (true) {
                     try {
-                        finished.await()
+                        kotlinx.coroutines.selects.select<Unit> {
+                            finished.onAwait { }
+                            native.rpc.disconnected.onAwait { throw RpcFailure(-1, "Codex App Server disconnected") }
+                        }
                         break
                     } catch (failure: ProviderFailure) {
                         val wait = agentRecoveryDelay(failure, recoveryAttempts)
                         // Keep the same process, request budget, broker, task clock and completed receipts.
                         // Ambiguous mutations are never replayed automatically.
-                        val safe = wait != null && recoveryAttempts < safeRequests - 1 &&
+                        val safe = wait != null && recoveryAttempts < 3 &&
+                            (native.requestProgress()?.remaining ?: 0) > 0 &&
                             clock.remaining() > wait + 5_000L &&
                             agentActivities.value.none { it.status == "running" } &&
                             agentActivities.value.none { it.status == "failed" && journalMutation(it.tool) }
@@ -1998,6 +2088,10 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 lastRequestFailed.value = true
                 notice(localized("Model request budget reached. Review saved changes before continuing with a new budget.",
                     "Model istek bütçesi doldu. Yeni bütçeyle devam etmeden önce kayıtlı değişiklikleri inceleyin."))
+            } else if (failure.message.orEmpty().contains("Codex App Server disconnected") && durableCounter != null) {
+                agentState.value = "recovery_pending"
+                lastRequestFailed.value = true
+                backgroundTasks?.retainInterruption()
             } else {
                 agentState.value = "failed"; recordRateLimit(profile, failure); throw failure
             }
@@ -2012,16 +2106,24 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             changes.value = synchronized(toolHost) { toolHost.proposals.values.toList() }
             withContext(NonCancellable) {
                 backgroundTasks?.let { manager ->
-                    if (!manager.checkpoint { record -> record.copy(phase = if (agentState.value == "completed") "completed" else "resumable",
+                    val recovering = agentState.value == "recovery_pending"
+                    if (!manager.checkpoint { record -> record.copy(
+                        phase = if (agentState.value == "completed") "completed" else if (recovering) "interrupted" else "resumable",
+                        autoEligible = recovering && record.autoEligible,
                         ownership = toolHost.continuationOwnership(),
-                        requestsUsed = agentRequests.value?.used ?: record.requestsUsed) }) manager.retainInterruption()
+                        requestsUsed = agentRequests.value?.used ?: record.requestsUsed,
+                        pushesUsed = toolHost.completedPushCount()) }) manager.retainInterruption()
+                    if (recovering) manager.retainInterruption()
+                    else durableCounter?.let(RecoveryLedger::remove)
                 }
                 val receiptNote = if (agentState.value == "unverified") "\n\n" + localized("ERNEYS verification: no successful push receipt was received.", "ERNEYS doğrulaması: başarılı push kaydı alınmadı.") else ""
                 val terminalNote = when (agentState.value) {
-                    "budget_paused", "timed_out", "cancelled", "failed" -> {
+                    "recovery_pending", "budget_paused", "timed_out", "cancelled", "failed" -> {
                         val done = agentActivities.value.count { it.tool != "agent_update" && it.status == "completed" }
                         val last = agentActivities.value.lastOrNull { it.tool != "agent_update" }?.tool.orEmpty()
                         val reason = when (agentState.value) {
+                            "recovery_pending" -> localized("Native process disconnected; recovery will resume only if the original scope and remaining budget can be verified.",
+                                "Native süreç kesildi; yalnızca ilk yetki kapsamı ve kalan bütçe doğrulanabilirse kurtarma yapılacak.")
                             "budget_paused" -> localized("Model request budget reached; task paused. Review the saved workspace before continuing.",
                                 "Model istek bütçesi doldu; görev duraklatıldı. Devam etmeden önce kayıtlı çalışma alanını inceleyin.")
                             "timed_out" -> localized("Task time budget reached.", "Görev süre bütçesi doldu.")

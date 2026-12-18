@@ -94,7 +94,8 @@ class WorkspaceTools(
     private val explicitExistingPush: Boolean = false,
     private val explicitExistingCommit: Boolean = explicitExistingPush,
     private val leanSchema: Boolean = false,
-    private val readBudget: SourceReadBudget? = null
+    private val readBudget: SourceReadBudget? = null,
+    private val initialPushCount: Int = 0
 ) {
     var mode: AgentMode = AgentMode.ASK
     var steps = 0
@@ -107,7 +108,8 @@ class WorkspaceTools(
     private val touched = linkedMapOf<String, String?>()
     private var lastCommit = ""
     private var lastPushed = ""
-    private var pushCount = 0
+    private var pushCount = initialPushCount
+    @Synchronized internal fun completedPushCount(): Int = pushCount
     private val failedEdits = linkedMapOf<String, Int>()
     private val readReceipts = ReadReceipts()
     private val sourceSearch = SourceSearchCache()

@@ -33,6 +33,11 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
         Text(t("Background coding", "Arka planda kodlama"), style = MaterialTheme.typography.titleLarge)
         Text(if (exempt) t("Battery optimization exemption enabled", "Pil optimizasyonu muafiyeti açık")
             else t("Battery optimization enabled", "Pil optimizasyonu etkin"), color = muted)
+        val autoRecover by vm.autoRecoveryEnabled.collectAsStateWithLifecycle()
+        androidx.compose.foundation.layout.Row {
+            Text(t("Recover interrupted tasks automatically when app is visible", "Uygulama açıkken kesilen görevi otomatik kurtar"), modifier = androidx.compose.ui.Modifier.weight(1f))
+            Switch(checked = autoRecover, onCheckedChange = vm::setAutoRecoveryEnabled)
+        }
         Text(t("Tasks use a visible notification. Android may still stop work; force stop cannot be bypassed.",
             "Görevler görünür bildirimle çalışır. Android yine de işi durdurabilir; zorla durdurma aşılamaz."), color = muted)
         OutlinedButton(onClick = {
