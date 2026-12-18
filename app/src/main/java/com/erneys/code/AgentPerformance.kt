@@ -144,7 +144,7 @@ internal fun fastDemoInstructions(policy: WorkspacePolicy, delivery: Boolean): S
 /** Reserve most of the request window for instructions, conversation, tools and generation.
  * Budget measured against the actual serialized snapshot, using the app's conservative estimator. */
 internal fun startupContextBudget(context: Int, output: Int, existingPromptTokens: Long): Long =
-    minOf(6000L, ((context - output).toLong() - existingPromptTokens - 3500L).coerceAtLeast(0L) / 2,
+    minOf(1800L, ((context - output).toLong() - existingPromptTokens - 3500L).coerceAtLeast(0L) / 2,
         (context - output).coerceAtLeast(0).toLong() / 3)
 
 /** Dirty files first, then task matches and common project entry points. On small projects
@@ -165,6 +165,8 @@ internal fun startupSourcePaths(paths: List<String>, dirty: Set<String>, goal: S
         val score = (if (path in dirty) 100 else 0) + terms.count { lower.contains(it) } * 10 +
             (if (lower.substringAfterLast('/') in entry) 5 else 0)
         path to score
-    }.filter { small || it.second > 0 }.sortedWith(compareByDescending<Pair<String, Int>> { it.second }
-        .thenBy { it.first.count { c -> c == '/' } }.thenBy { it.first }).take(12).map { it.first }.toList()
+    }.filter { small || it.second >= 10 || it.first.substringAfterLast('/').equals("AGENTS.md", true) }
+        .sortedWith(compareByDescending<Pair<String, Int>> { it.first.substringAfterLast('/').equals("AGENTS.md", true) }
+            .thenByDescending { it.second }.thenBy { it.first.count { c -> c == '/' } }.thenBy { it.first })
+        .take(if (small) 12 else 2).map { it.first }.toList()
 }

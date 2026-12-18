@@ -94,6 +94,8 @@ internal class BackgroundTaskController(private val context: Context) {
         continuation(conversation)?.takeIf { it.matchesContinuation(project, conversation, repository, branch, profileId, destination, model, account) }
     }
 
+    fun hasUnconfirmedOperation(): Boolean = synchronized(gate) { currentJournal?.pendingOperation?.isNotBlank() == true }
+
     fun retainInterruption() = synchronized(gate) {
         currentJournal?.let { recovery.value = it.copy(phase = "interrupted") }
     }

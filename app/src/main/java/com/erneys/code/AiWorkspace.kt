@@ -254,7 +254,13 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
                 items(visible, key = { it.sequence }) { item ->
                     if (item.role == "assistant" && item.execution.isNotBlank()) {
                         val report by produceState<AgentReport?>(null, item.sequence, reportRevision) { value = vm.reportFor(item) }
-                        report?.let { saved -> SavedAgentReport(saved) { vm.downloadAgentTrace(saved) } }
+                        report?.let { saved ->
+                            val canContinue = !busy && item == visible.lastOrNull() &&
+                                saved.state in setOf("cancelled", "failed", "budget_paused", "timed_out", "unverified", "recovery_pending")
+                            val resumeMode = runCatching { AgentMode.valueOf(item.execution) }.getOrDefault(AgentMode.AGENT)
+                            SavedAgentReport(saved, download = { vm.downloadAgentTrace(saved) },
+                                continueTask = if (canContinue) ({ vm.resumeAgent("devam", resumeMode) }) else null)
+                        }
                     }
                     MessageRow(item, { image = it }, { vm.bookmark(item) }, {
                         vm.changeComposer(item.body); vm.composerMode.value = AgentMode.ASK; edit = item.sequence

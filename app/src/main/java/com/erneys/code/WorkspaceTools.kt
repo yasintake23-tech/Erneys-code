@@ -21,6 +21,7 @@ private val tools = listOf(
     ToolSpec("search_matches", "Find literal text/symbol matches with file paths and line numbers; optional path scope and pagination", listOf("query"), listOf("path", "cursor")),
     ToolSpec("search_symbols", "Search persistent Kotlin/Java/Python syntax declarations and imports by identifier/prefix; returns file and start/end line hints. Read exact source before edits. Use search_matches for other languages or references.", listOf("query"), listOf("path", "cursor")),
     ToolSpec("source_outline", "Return indexed declaration and import ranges for a single Kotlin/Java/Python file; use read_lines for exact source.", listOf("path"), listOf("cursor")),
+    ToolSpec("inspect_source", "Find up to three indexed Kotlin/Java/Python declarations AND return their exact current line ranges in one call; prefer this over search followed by repeated reads", listOf("query"), listOf("path")),
     ToolSpec("search_code", "Find files containing a literal string, with continuation", listOf("query"), listOf("cursor")),
     ToolSpec("search_files", "Find files by name, with continuation", listOf("query"), listOf("cursor")),
     ToolSpec("file_info", "Get file type, size and modification time", listOf("path")),
@@ -119,6 +120,7 @@ class WorkspaceTools(
     private val sourceSearch = SourceSearchCache()
     private val symbols = PersistentSymbolIndex(workspace, project)
     private val repeatedSearch = LinkedHashMap<String, Int>()
+    private var discoveryStreak = 0
     private val startupSourceHashes = mutableMapOf<String, String>()
     private val taskId = id()
 
@@ -183,16 +185,27 @@ class WorkspaceTools(
             check(!name.startsWith("web_") || policy.allowWeb && publicWeb != null && approve != null) { "Web access is outside the saved policy" }
             try {
                 val result = execute(name, args, context)
-                if (name in setOf("search_matches", "search_code", "search_files", "list_tree", "list_files")) {
+                if (name in setOf("read_file", "read_file_range", "read_lines", "read_files_batch", "read_file_cached",
+                        "search_symbols", "source_outline", "inspect_source", "search_matches", "search_code", "search_files", "list_tree", "list_files")) {
+                    discoveryStreak++
+                } else if (name in setOf("write_file", "create_file", "replace_text", "apply_patch", "edit_files_batch")) discoveryStreak = 0
+                val enriched = if (mode == AgentMode.AGENT && discoveryStreak >= 6 && discoveryStreak % 4 == 2) {
+                    val objectResult = runCatching { json.parseToJsonElement(result) as? JsonObject }.getOrNull()
+                    if (objectResult != null) buildJsonObject {
+                        objectResult.forEach { (field, value) -> put(field, value) }
+                        put("agent_progress", "$discoveryStreak consecutive source discovery calls. If the user requested changes and sufficient exact source is available, implement the smallest safe change now. Group remaining necessary reads; do not repeat inspection or skip verification.")
+                    }.toString() else result
+                } else result
+                if (name in setOf("search_matches", "search_code", "search_files", "list_tree", "list_files", "search_symbols", "source_outline", "inspect_source")) {
                     val key = changeFingerprint(name + args.toString() + result)
                     val times = (repeatedSearch[key] ?: 0) + 1
                     if (repeatedSearch.size >= 128 && key !in repeatedSearch) repeatedSearch.remove(repeatedSearch.keys.first())
                     repeatedSearch[key] = times
                     if (times >= 3) buildJsonObject {
-                        json.parseToJsonElement(result).jsonObject.forEach { (field, value) -> put(field, value) }
+                        json.parseToJsonElement(enriched).jsonObject.forEach { (field, value) -> put(field, value) }
                         put("progress_notice", "This exact search/listing returned the same result repeatedly. Reuse it, narrow the query or proceed with the next task step; do not repeat it without a reason.")
-                    }.toString() else result
-                } else result
+                    }.toString() else enriched
+                } else enriched
             } finally {
                 // An attempted mutation may change source/Git state even if it returns an error.
                 if (name in writeTools) { sourceSearch.clear(); repeatedSearch.clear(); symbols.invalidate() }
@@ -295,6 +308,38 @@ class WorkspaceTools(
                 }.map { it.relativeTo(root).invariantSeparatorsPath }
                 resultPage(paths, cursor())
             }
+            "inspect_source" -> {
+                val query = argument("query")
+                require(query.isNotBlank() && query.length <= 128)
+                val dir = args.str("path")
+                require(allowedPath(dir, false))
+                workspace.resolve(project, dir)
+                val found = symbols.search(query, dir, context)
+                val limit = (readBudget?.listingBytes ?: 8192).coerceAtMost(12_288)
+                val entries = found.rows.take(3)
+                buildJsonObject {
+                    put("index_complete", found.complete)
+                    putJsonArray("declarations") {
+                        entries.forEach { row ->
+                            context.ensureActive()
+                            val match = Regex("^(.+):(\\d+)-(\\d+): (.+)$").matchEntire(row) ?: return@forEach
+                            val relative = match.groupValues[1]
+                            if (!allowedPath(relative, false)) return@forEach
+                            val first = match.groupValues[2].toInt().coerceAtLeast(1)
+                            val last = match.groupValues[3].toInt().coerceAtLeast(first)
+                            val count = minOf(60, last - first + 1)
+                            val lines = if (relative in proposals) read(relative).lineSequence().drop(first - 1).take(count + 1).toList()
+                                else sourceSearch.lineWindow(workspace.resolve(project, relative), relative, first, count + 1, context)
+                            addJsonObject {
+                                put("path", relative); put("declaration", match.groupValues[4]); put("first_line", first); put("last_line", last)
+                                put("source", json.parseToJsonElement(boundedLinePage(lines, first, count, (limit / 3).coerceAtLeast(1024))))
+                            }
+                        }
+                    }
+                    put("more_matches", found.rows.size > entries.size)
+                    put("note", "Exact current line excerpts; if more or incomplete use search_symbols/read_lines or literal search. Verify exact current content before edits.")
+                }.toString()
+            }
             "search_symbols", "source_outline" -> {
                 val query = if (name == "source_outline") "" else argument("query")
                 require(name == "source_outline" || query.isNotBlank() && query.length <= 128)
@@ -334,16 +379,8 @@ class WorkspaceTools(
                 val start = argument("start").toInt().also { require(it in 1..1_000_000) }
                 val count = args.str("count").ifBlank { "40" }.toInt().also { require(it in 1..200) }
                 val lines = if (relative in proposals) read(relative).lineSequence().drop(start - 1).take(count + 1).toList()
-                    else workspace.resolve(project, relative).bufferedReader().useLines { source ->
-                        source.drop(start - 1).take(count + 1).map { context.ensureActive(); it }.toList()
-                    }
-                require(lines.none { it.contains('\u0000') }) { "Binary file" }
-                buildJsonObject {
-                    putJsonArray("lines") { lines.take(count).forEachIndexed { index, line ->
-                        addJsonObject { put("line", start + index); put("text", line.take(1200)); if (line.length > 1200) put("truncated", true) }
-                    } }
-                    if (lines.size > count) put("next_line", start + count)
-                }.toString()
+                    else sourceSearch.lineWindow(workspace.resolve(project, relative), relative, start, count + 1, context)
+                boundedLinePage(lines, start, count, readBudget?.listingBytes ?: 8192)
             }
             "read_file_cached" -> {
                 val relative = path()
@@ -483,11 +520,12 @@ class WorkspaceTools(
                 val relative = target()
                 val old = argument("old")
                 val text = read(relative)
-                write(relative, exactReplacement(text, old, argument("text")))
+                apply(listOf(Change(relative, text, exactReplacement(text, old, argument("text")))), context)
             }
             "apply_patch" -> {
                 val relative = target()
-                write(relative, applyExactPatch(read(relative), argument("patch"), relative))
+                val text = read(relative)
+                apply(listOf(Change(relative, text, applyExactPatch(text, argument("patch"), relative))), context)
             }
             "create_directory" -> {
                 check(policy.mode != DevelopmentPolicy.MANUAL) { "Create directories in the explorer or enable Trusted mode" }
@@ -1042,7 +1080,7 @@ class WorkspaceTools(
         }.toList()
         val paths = scanned.take(1000).filter { it.isFile }.map { it.relativeTo(root).invariantSeparatorsPath }
             .filter { allowedPath(it, false) && protect(it) == it }
-        val ranked = rankedRepositoryPaths(paths.asSequence(), goal, minOf(1600, (tokenBudget * 2).toInt()))
+        val ranked = rankedRepositoryPaths(paths.asSequence(), goal, minOf(900, tokenBudget.toInt()))
         val safeStatus = status.orEmpty().filter {
             val path = it.substringAfter("  ", "")
             path.isNotBlank() && allowedPath(path, false) && protect(it) == it
@@ -1332,3 +1370,27 @@ private fun decodePage(bytes: ByteArray, offset: Long, count: Int, size: Long): 
     }.toString()
 }
 
+
+/** Byte-bounded serialized line output. Oversized rows are clearly marked and pagination advances. */
+internal fun boundedLinePage(lines: List<String>, start: Int, count: Int, byteLimit: Int): String {
+    require(start >= 1 && count >= 1 && byteLimit >= 1024)
+    require(lines.none { it.contains('\u0000') }) { "Binary file" }
+    val rows = mutableListOf<JsonObject>()
+    var used = 0
+    for ((index, original) in lines.take(count).withIndex()) {
+        var text = original.take(1200)
+        fun row() = buildJsonObject { put("line", start + index); put("text", text); if (text.length != original.length) put("truncated", true) }
+        var item = row()
+        var bytes = item.toString().toByteArray().size + 1
+        if (rows.isEmpty()) while (bytes > byteLimit && text.length > 1) {
+            text = text.take(text.length / 2); item = row(); bytes = item.toString().toByteArray().size + 1
+        }
+        if (used + bytes > byteLimit) break
+        rows += item; used += bytes
+    }
+    return buildJsonObject {
+        putJsonArray("lines") { rows.forEach { add(it) } }
+        if (lines.size > rows.size) put("next_line", start + rows.size)
+        if (rows.any { it["truncated"] != null }) put("note", "Long line abbreviated; use byte-range read for exact full line.")
+    }.toString()
+}

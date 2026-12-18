@@ -19,16 +19,16 @@ internal class SourceSearchCache(private val maxBytes: Long = 4L * 1024 * 1024) 
     }.getOrNull()
 
     fun clear() { entries.clear(); retainedBytes = 0 }
-    fun matches(file: File, relative: String, query: String, context: CoroutineContext): List<String> {
+    private fun cachedLines(file: File, relative: String, context: CoroutineContext): List<String>? {
         context.ensureActive()
-        val version = stamp(file) ?: return emptyList()
-        if (version.size > 1_000_000) return emptyList()
+        val version = stamp(file) ?: return null
+        if (version.size > 128 * 1024) return null
         val old = entries[relative]
         if (old != null && old.stamp != version) {
             retainedBytes -= old.bytes
             entries.remove(relative)
         }
-        val lines = entries[relative]?.lines ?: if (version.size <= 128 * 1024) {
+        return entries[relative]?.lines ?: run {
             val loaded = file.bufferedReader().useLines { sequence ->
                 sequence.take(4097).map { context.ensureActive(); it }.toList()
             }
@@ -44,7 +44,24 @@ internal class SourceSearchCache(private val maxBytes: Long = 4L * 1024 * 1024) 
                 }
                 loaded
             } else null
-        } else null
+        }
+    }
+
+    fun lineWindow(file: File, relative: String, start: Int, count: Int, context: CoroutineContext): List<String> {
+        require(file.isFile && start >= 1 && count >= 1)
+        context.ensureActive()
+        val cached = cachedLines(file, relative, context)
+        return if (cached != null) cached.drop(start - 1).take(count)
+        else file.bufferedReader().useLines { source ->
+            source.drop(start - 1).take(count).map { context.ensureActive(); it }.toList()
+        }
+    }
+
+    fun matches(file: File, relative: String, query: String, context: CoroutineContext): List<String> {
+        context.ensureActive()
+        val version = stamp(file) ?: return emptyList()
+        if (version.size > 1_000_000) return emptyList()
+        val lines = cachedLines(file, relative, context)
         fun collect(source: Sequence<String>): List<String> {
             val hits = ArrayList<String>()
             for ((index, line) in source.withIndex()) {

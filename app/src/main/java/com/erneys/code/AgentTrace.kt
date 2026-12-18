@@ -46,6 +46,8 @@ internal class AgentTrace(val id: String, private val file: File, private val re
         private set
     private var capped = false
 
+    internal fun safeDetail(detail: String): String = redactDiagnostic(redact(detail))
+
     @Synchronized fun event(kind: String, detail: String) {
         if (capped) return
         try {

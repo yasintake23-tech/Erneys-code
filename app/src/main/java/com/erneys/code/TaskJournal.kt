@@ -41,11 +41,14 @@ internal data class TaskJournal(
     val pushesUsed: Int = 0,
     val traceId: String = ""
 ) {
-    fun before(tool: String): TaskJournal = copy(pendingOperation = tool, phase = "executing",
+    fun before(tool: String): TaskJournal = copy(pendingOperation = pendingOperation.ifBlank { tool }, phase = "executing",
         autoEligible = autoEligible && pendingOperation.isBlank())
     fun after(tool: String, ok: Boolean, receipt: String?, definiteNoPush: Boolean = false): TaskJournal = copy(
-        steps = steps + 1, pendingOperation = if (ok || definiteNoPush || !requiresMutationReview(tool)) "" else pendingOperation,
-        phase = if (ok || definiteNoPush || !requiresMutationReview(tool)) "running" else "interrupted",
+        steps = steps + 1,
+        pendingOperation = if ((pendingOperation == tool || pendingOperation == "terminal") &&
+            (ok || definiteNoPush || !requiresMutationReview(tool))) "" else pendingOperation,
+        phase = if ((pendingOperation.isBlank() || pendingOperation == tool || pendingOperation == "terminal") &&
+            (ok || definiteNoPush || !requiresMutationReview(tool))) "running" else "interrupted",
         autoEligible = autoEligible && (ok || definiteNoPush || !requiresMutationReview(tool)),
         receipts = if (ok && receipt != null) (receipts + ("$tool · " + receipt.take(700))).takeLast(12) else receipts
     )
@@ -71,10 +74,10 @@ internal fun journalMutation(tool: String): Boolean = tool in setOf(
     "create_file", "write_file", "replace_text", "apply_patch", "edit_files_batch", "propose_file", "create_directory",
     "delete_file", "delete_files_batch", "move_file", "rename_file", "git_checkout", "git_pull", "git_fetch", "git_stage", "git_stage_all",
     "git_commit", "git_push", "git_deliver", "github_dispatch", "github_cancel_run", "github_rerun_failed",
-    "github_terminal_run", "github_download_apk", "web_download", "terminal"
+    "github_terminal_run", "github_download_apk", "web_download", "terminal", "terminal_git_rm"
 )
 
 /** A failed remote operation can have committed side effects before returning an error. */
 internal fun requiresMutationReview(tool: String): Boolean = tool in setOf("git_checkout", "git_pull", "git_fetch", "git_stage", "git_stage_all",
     "git_commit", "git_push", "git_deliver", "github_dispatch", "github_cancel_run", "github_rerun_failed",
-    "github_terminal_run", "github_download_apk", "web_download", "terminal", "delete_file", "delete_files_batch", "rename_file", "move_file")
+    "github_terminal_run", "github_download_apk", "web_download", "terminal", "terminal_git_rm", "delete_file", "delete_files_batch", "rename_file", "move_file")
