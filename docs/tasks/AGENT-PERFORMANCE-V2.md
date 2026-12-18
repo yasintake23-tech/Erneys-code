@@ -25,3 +25,6 @@
 - [ ] Compose/Room pagination, profiling and TTFT/throughput/cache telemetry.
 
 No policy bypass, force push, automatic quota reset, or unsupported performance claims. Existing release signing and default-branch publication remain unchanged.
+
+## CI run #56 follow-up
+Kotlin checks, Rust regressions and both native ABI builds passed. The Android symbol-index assertion failed; the old workflow skipped APK on the feature branch. The follow-up keeps tests enabled, improves Kotlin AST error recovery and diagnostic assertions, and permits a signed, architecture-verified development APK candidate before emulator smoke. Candidate is not proof that device tests pass.

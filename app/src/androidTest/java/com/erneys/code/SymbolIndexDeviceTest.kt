@@ -17,14 +17,18 @@ class SymbolIndexDeviceTest {
             val ws = Workspace(File(base, "projects"), File(base, "private"))
             ws.create("demo")
             ws.write("demo", "Main.kt", null, "class Example { fun target() = 1 }")
+            val parsed = SyntaxSymbols.parse("Main.kt", ws.read("demo", "Main.kt"), EmptyCoroutineContext)
+            assertNotNull("Kotlin native parser returned no syntax result", parsed)
+            assertTrue("Kotlin function missing from syntax result: ${parsed?.symbols}", parsed!!.symbols.any { it.name == "target" })
             val index = PersistentSymbolIndex(ws, "demo")
-            assertTrue(index.search("target", "", EmptyCoroutineContext).rows.any { it.contains("target") })
+            val found = index.search("target", "", EmptyCoroutineContext)
+            assertTrue("Index did not return target: $found", found.rows.any { it.contains("target") })
             val reopened = PersistentSymbolIndex(ws, "demo")
-            assertTrue(reopened.search("Example", "", EmptyCoroutineContext).rows.isNotEmpty())
+            assertTrue("Reopened index lost class Example", reopened.search("Example", "", EmptyCoroutineContext).rows.isNotEmpty())
             ws.write("demo", "Main.kt", "class Example { fun target() = 1 }", "class Other { fun replacement() = 2 }")
             reopened.invalidate()
-            assertTrue(reopened.search("target", "", EmptyCoroutineContext).rows.isEmpty())
-            assertTrue(reopened.search("replacement", "", EmptyCoroutineContext).rows.isNotEmpty())
+            assertTrue("Stale target remained after edit", reopened.search("target", "", EmptyCoroutineContext).rows.isEmpty())
+            assertTrue("Updated declaration missing after edit", reopened.search("replacement", "", EmptyCoroutineContext).rows.isNotEmpty())
         } finally { base.deleteRecursively() }
     }
 }

@@ -17,6 +17,7 @@ import kotlin.coroutines.CoroutineContext
 
 internal data class SourceSymbol(val name: String, val kind: String, val start: Int, val end: Int)
 internal data class SymbolResults(val rows: List<String>, val complete: Boolean)
+internal data class ParsedSymbols(val symbols: List<SourceSymbol>, val complete: Boolean)
 
 /** Concrete syntax trees are built on-device. Only names, spans, and file fingerprints are persisted. */
 internal object SyntaxSymbols {
@@ -28,7 +29,7 @@ internal object SyntaxSymbols {
     private val imports = setOf("import_header", "import_declaration", "import_statement", "import_from_statement")
 
     fun supported(path: String) = path.substringAfterLast('.').lowercase(java.util.Locale.ROOT) in setOf("kt", "kts", "java", "py")
-    fun parse(path: String, source: String, context: CoroutineContext): List<SourceSymbol>? {
+    fun parse(path: String, source: String, context: CoroutineContext): ParsedSymbols? {
         if (!supported(path)) return null
         context.ensureActive()
         return try {
@@ -44,7 +45,10 @@ internal object SyntaxSymbols {
                 parser.parseString(source).use { tree ->
                     if (tree == null) return null
                     val root = tree.rootNode
-                    if (root.isNull || root.hasErrors()) return null
+                    if (root.isNull) return null
+                    // Tree-sitter can recover declaration nodes from incomplete editor buffers.
+                    // Do not throw away the entire file just because one subtree has a syntax error.
+                    val complete = !root.hasErrors()
                     val rows = ArrayList<SourceSymbol>()
                     val stack = ArrayDeque<TSNode>()
                     stack.add(root)
@@ -63,7 +67,10 @@ internal object SyntaxSymbols {
                             }
                         }
                         if (node.type in declarations) {
-                            val field = node.getChildByFieldName("name")
+                            // The pinned Kotlin grammar does not define a "name" field.
+                            // Use its direct identifier children; Java and Python define fields.
+                            val kotlin = path.endsWith(".kt", true) || path.endsWith(".kts", true)
+                            val field = if (kotlin) null else node.getChildByFieldName("name")
                             val nameNode = if (field != null && !field.isNull) field else
                                 (0 until node.namedChildCount).asSequence().map(node::getNamedChild)
                                     .firstOrNull { it.type in names }
@@ -80,12 +87,17 @@ internal object SyntaxSymbols {
                         }
                         for (i in node.namedChildCount - 1 downTo 0) stack.add(node.getNamedChild(i))
                     }
-                    rows
+                    ParsedSymbols(rows, complete)
                 }
             }
         } catch (cancelled: java.util.concurrent.CancellationException) { throw cancelled }
-        catch (_: LinkageError) { null }
-        catch (_: RuntimeException) { null }
+        catch (error: LinkageError) {
+            android.util.Log.w("ErneysSymbolIndex", "Native parser unavailable: " + error.javaClass.simpleName)
+            null
+        } catch (error: RuntimeException) {
+            android.util.Log.w("ErneysSymbolIndex", "Parser failed: " + error.javaClass.simpleName)
+            null
+        }
     }
 }
 
@@ -99,7 +111,7 @@ internal class PersistentSymbolIndex(private val workspace: Workspace, private v
     private var nextOffset = 0
     fun invalidate() { dirty = true; nextOffset = 0 }
     private fun open(): SQLiteDatabase = SQLiteDatabase.openOrCreateDatabase(workspace.symbolIndexFile(project), null).apply {
-        execSQL("CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, stamp TEXT NOT NULL, sha TEXT NOT NULL)")
+        execSQL("CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, stamp TEXT NOT NULL, sha TEXT NOT NULL, complete INTEGER NOT NULL)")
         execSQL("CREATE TABLE IF NOT EXISTS symbols(path TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, first_line INTEGER NOT NULL, last_line INTEGER NOT NULL)")
         execSQL("CREATE INDEX IF NOT EXISTS symbol_name ON symbols(name COLLATE NOCASE)")
         execSQL("CREATE INDEX IF NOT EXISTS symbol_path ON symbols(path)")
@@ -125,9 +137,9 @@ internal class PersistentSymbolIndex(private val workspace: Workspace, private v
                 // Briefly reuse an index during clustered searches; broker mutations invalidate immediately.
                 if (dirty || head != snapshotHead || path != lastScope || !fullScanComplete || now - lastScan > 2_000_000_000L) {
                     if (dirty || head != snapshotHead || path != lastScope) nextOffset = 0
-                    val old = linkedMapOf<String, Pair<String, String>>()
-                    db.rawQuery("SELECT path, stamp, sha FROM files", null).use { c ->
-                        while (c.moveToNext()) old[c.getString(0)] = c.getString(1) to c.getString(2)
+                    val old = linkedMapOf<String, Triple<String, String, Boolean>>()
+                    db.rawQuery("SELECT path, stamp, sha, complete FROM files", null).use { c ->
+                        while (c.moveToNext()) old[c.getString(0)] = Triple(c.getString(1), c.getString(2), c.getInt(3) != 0)
                     }
                     val scanStart = System.nanoTime()
                     var complete = true
@@ -147,27 +159,32 @@ internal class PersistentSymbolIndex(private val workspace: Workspace, private v
                             if (!allowedPath(relative, false) || !SyntaxSymbols.supported(relative) || !file.isFile) continue
                             val fileStamp = try { stamp(file) } catch (_: java.io.IOException) { complete = false; continue } ?: continue
                             val version = "$head:$fileStamp"
-                            if (old[relative]?.first == version) continue
+                            if (old[relative]?.first == version) {
+                                if (old[relative]?.third != true) complete = false
+                                continue
+                            }
                             val source = try { workspace.read(project, relative, 512 * 1024L) }
                                 catch (_: java.io.IOException) { complete = false; continue }
                                 catch (_: IllegalArgumentException) { complete = false; continue }
                             val hash = changeFingerprint(source)
                             if (old[relative]?.second == hash && stamp(file) == fileStamp) {
                                 db.update("files", ContentValues().apply { put("stamp", version) }, "path = ?", arrayOf(relative))
+                                if (old[relative]?.third != true) complete = false
                                 continue
                             }
                             db.delete("symbols", "path = ?", arrayOf(relative))
                             db.delete("files", "path = ?", arrayOf(relative))
                             val parsed = SyntaxSymbols.parse(relative, source, context)
                             if (parsed == null || stamp(file) != fileStamp) { complete = false; continue }
-                            parsed.forEach { symbol ->
+                            if (!parsed.complete) complete = false
+                            parsed.symbols.forEach { symbol ->
                                 context.ensureActive()
                                 db.insertOrThrow("symbols", null, ContentValues().apply {
                                     put("path", relative); put("name", symbol.name); put("kind", symbol.kind)
                                     put("first_line", symbol.start); put("last_line", symbol.end)
                                 })
                             }
-                            db.insertOrThrow("files", null, ContentValues().apply { put("path", relative); put("stamp", version); put("sha", hash) })
+                            db.insertOrThrow("files", null, ContentValues().apply { put("path", relative); put("stamp", version); put("sha", hash); put("complete", if (parsed.complete) 1 else 0) })
                         }
                         // Keep earlier pages on partial scans. Deleted entries are removed, and
                         // stale metadata is independently rejected when returning query results.

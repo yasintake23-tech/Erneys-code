@@ -176,7 +176,7 @@ jobs:
             app/build/outputs/androidTest-results/
 
   apk:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/codex/erneys-code-v1'
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/codex/erneys-code-v1' || github.ref == 'refs/heads/codex/agent-performance-v2')
     needs: [android-checks, native-android, native-regressions]
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -258,6 +258,14 @@ jobs:
             exit 1
           fi
           printf 'Verified permanent signing certificate: %s\n' "$actual"
+      # Keep a signed, architecture-verified candidate available on the development branch.
+      # Device smoke failures still fail CI; only the main branch publishes the usual final artifact.
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/codex/agent-performance-v2'
+        with:
+          name: ERNEYS-CODE-V1.4.2-APK-CANDIDATE
+          path: dist/ERNEYS-CODE-V1.4.2.apk
+          if-no-files-found: error
       - name: Enable KVM for the emulator
         run: |
           test -c /dev/kvm
