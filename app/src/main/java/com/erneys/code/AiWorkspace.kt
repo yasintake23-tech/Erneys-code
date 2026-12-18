@@ -82,6 +82,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
     val detected by vm.autoAction.collectAsStateWithLifecycle()
     val projects by vm.projects.collectAsStateWithLifecycle()
     val failed by vm.lastRequestFailed.collectAsStateWithLifecycle()
+    val lastAgentState by vm.agentState.collectAsStateWithLifecycle()
     val agent by vm.agentConversation.collectAsStateWithLifecycle()
     val liveAgent by vm.agentLive.collectAsStateWithLifecycle()
     val streamed by vm.response.collectAsStateWithLifecycle()
@@ -288,7 +289,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
             }
         }
         AnimatedVisibility(failed && !busy) {
-            TextButton(onClick = vm::retryLast, enabled = cooldown == 0L || readyFallback != null, modifier = Modifier.padding(horizontal = 12.dp)) { Text(t("Retry last request", "Son isteği yeniden dene")) }
+            TextButton(onClick = vm::retryLast, enabled = cooldown == 0L || readyFallback != null, modifier = Modifier.padding(horizontal = 12.dp)) { Text(if (lastAgentState == "budget_paused") t("Continue with new request budget", "Yeni istek bütçesiyle devam et") else t("Retry last request", "Son isteği yeniden dene")) }
         }
         if (!keyboardVisible && visible.isEmpty() && !busy) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             TextButton(onClick = { sheet = AiSheet.BROWSER }) { Text(t("Web research", "Web araştırma")) }
@@ -669,6 +670,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
             "completed" -> t("Codex response completed", "Codex yanıtı tamamlandı")
             "unverified" -> t("Push not verified", "Push doğrulanmadı")
             "cancelled" -> t("Codex task cancelled", "Codex görevi iptal edildi")
+            "budget_paused" -> t("Model request budget reached · paused", "Model istek bütçesi doldu · duraklatıldı")
             "timed_out" -> t("Task time limit reached", "Görev süre sınırı doldu")
             else -> t("Codex task failed", "Codex görevi başarısız")
         }

@@ -1897,7 +1897,14 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         } catch (cancelled: CancellationException) {
             agentState.value = "cancelled"; throw cancelled
         } catch (failure: Exception) {
-            agentState.value = "failed"; recordRateLimit(profile, failure); throw failure
+            if (localRequestBudgetReached(failure.message)) {
+                agentState.value = "budget_paused"
+                lastRequestFailed.value = true
+                notice(localized("Model request budget reached. Review saved changes before continuing with a new budget.",
+                    "Model istek bütçesi doldu. Yeni bütçeyle devam etmeden önce kayıtlı değişiklikleri inceleyin."))
+            } else {
+                agentState.value = "failed"; recordRateLimit(profile, failure); throw failure
+            }
         } finally {
             approvalReply?.complete(false)
             collector.cancel()
@@ -1913,10 +1920,12 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 }
                 val receiptNote = if (agentState.value == "unverified") "\n\n" + localized("ERNEYS verification: no successful push receipt was received.", "ERNEYS doğrulaması: başarılı push kaydı alınmadı.") else ""
                 val terminalNote = when (agentState.value) {
-                    "timed_out", "cancelled", "failed" -> {
+                    "budget_paused", "timed_out", "cancelled", "failed" -> {
                         val done = agentActivities.value.count { it.tool != "agent_update" && it.status == "completed" }
                         val last = agentActivities.value.lastOrNull { it.tool != "agent_update" }?.tool.orEmpty()
                         val reason = when (agentState.value) {
+                            "budget_paused" -> localized("Model request budget reached; task paused. Review the saved workspace before continuing.",
+                                "Model istek bütçesi doldu; görev duraklatıldı. Devam etmeden önce kayıtlı çalışma alanını inceleyin.")
                             "timed_out" -> localized("Task time budget reached.", "Görev süre bütçesi doldu.")
                             "cancelled" -> localized("Task stopped.", "Görev durduruldu.")
                             else -> localized("Task failed.", "Görev başarısız oldu.")
@@ -1942,7 +1951,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 recordSessionCost(profile, cost)
                 dao.record(Usage(conversation.id, settings.provider.name, settings.model, usageInput, usageOutput, counts.cached ?: 0, cost,
                     profileId = profile.id, reasoning = counts.reasoning ?: 0, projectName = name,
-                    outcome = when (agentState.value) { "completed" -> "success"; "cancelled" -> "cancelled"; else -> if ((rateCooldowns.value[rateKey(profile)] ?: 0L) > System.currentTimeMillis()) "rate_limit" else "failed" },
+                    outcome = when (agentState.value) { "completed" -> "success"; "cancelled" -> "cancelled"; "budget_paused" -> "budget_paused"; else -> if ((rateCooldowns.value[rateKey(profile)] ?: 0L) > System.currentTimeMillis()) "rate_limit" else "failed" },
                     measured = measured))
             }
             withContext(NonCancellable) {

@@ -1,8 +1,11 @@
 package com.erneys.code
 
+internal fun localRequestBudgetReached(message: String?): Boolean =
+    message.orEmpty().contains("Android turn request budget reached", ignoreCase = true)
+
 /** Only known transient errors are retried; permanent auth, billing and context failures stop. */
 internal fun agentRecoveryDelay(error: ProviderFailure, attempt: Int): Long? {
-    if (attempt < 0) return null
+    if (attempt < 0 || localRequestBudgetReached(error.message)) return null
     val message = error.message.orEmpty().lowercase(java.util.Locale.ROOT)
     if (error.status in setOf(400, 401, 402, 403, 404) ||
         listOf("insufficient_quota", "billing", "daily limit", "quota or billing", "context limit", "context length",
