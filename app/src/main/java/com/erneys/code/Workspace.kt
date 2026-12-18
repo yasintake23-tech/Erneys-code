@@ -85,9 +85,17 @@ class Workspace(private val projects: File, private val privateDir: File) {
             Files.copy(source.toPath(), target.toPath())
         } else Files.move(source.toPath(), target.toPath())
     }
-    fun scan(project: String, limit: Int = 12_000, skipGenerated: Boolean = false): Sequence<File> = root(project).walkTopDown()
-        .onEnter { (it == root(project) || !it.name.equals(".git", true) && (!skipGenerated || !skipGeneratedDirectory(it.name))) && !Files.isSymbolicLink(it.toPath()) }
-        .drop(1).filter { !Files.isSymbolicLink(it.toPath()) && !it.name.equals(".git", true) }.take(limit)
+    fun scan(project: String, limit: Int = 12_000, skipGenerated: Boolean = false, relativeRoot: String = ""): Sequence<File> {
+        val projectRoot = root(project)
+        val start = if (relativeRoot.isBlank()) projectRoot else resolve(project, relativeRoot)
+        require(start.isDirectory) { "Search root must be a directory" }
+        if (relativeRoot.isNotBlank() && relativeRoot.split('/').any {
+                it.equals(".git", true) || skipGenerated && skipGeneratedDirectory(it)
+            }) return emptySequence()
+        return start.walkTopDown()
+            .onEnter { (it == start || !it.name.equals(".git", true) && (!skipGenerated || !skipGeneratedDirectory(it.name))) && !Files.isSymbolicLink(it.toPath()) }
+            .drop(1).filter { !Files.isSymbolicLink(it.toPath()) && !it.name.equals(".git", true) }.take(limit)
+    }
 
     fun search(project: String, query: String, content: Boolean): List<String> {
         require(query.isNotBlank())

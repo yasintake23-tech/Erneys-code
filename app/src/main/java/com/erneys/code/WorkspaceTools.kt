@@ -109,6 +109,8 @@ class WorkspaceTools(
     private var pushCount = 0
     private val failedEdits = linkedMapOf<String, Int>()
     private val readReceipts = ReadReceipts()
+    private val sourceSearch = SourceSearchCache()
+    private val repeatedSearch = LinkedHashMap<String, Int>()
     private val startupSourceHashes = mutableMapOf<String, String>()
     private val taskId = id()
 
@@ -170,7 +172,22 @@ class WorkspaceTools(
             check(mode == AgentMode.AGENT || name !in writeTools) { "This mode is read-only" }
             check(!name.startsWith("github_") || policy.allowCi) { "GitHub access is outside the saved policy" }
             check(!name.startsWith("web_") || policy.allowWeb && publicWeb != null && approve != null) { "Web access is outside the saved policy" }
-            execute(name, args, context)
+            try {
+                val result = execute(name, args, context)
+                if (name in setOf("search_matches", "search_code", "search_files", "list_tree", "list_files")) {
+                    val key = changeFingerprint(name + args.toString() + result)
+                    val times = (repeatedSearch[key] ?: 0) + 1
+                    if (repeatedSearch.size >= 128 && key !in repeatedSearch) repeatedSearch.remove(repeatedSearch.keys.first())
+                    repeatedSearch[key] = times
+                    if (times >= 3) buildJsonObject {
+                        json.parseToJsonElement(result).jsonObject.forEach { (field, value) -> put(field, value) }
+                        put("progress_notice", "This exact search/listing returned the same result repeatedly. Reuse it, narrow the query or proceed with the next task step; do not repeat it without a reason.")
+                    }.toString() else result
+                } else result
+            } finally {
+                // An attempted mutation may change source/Git state even if it returns an error.
+                if (name in writeTools) { sourceSearch.clear(); repeatedSearch.clear() }
+            }
         }
         outcome.exceptionOrNull()?.let { if (it is java.util.concurrent.CancellationException) throw it }
         val editing = name in setOf("apply_patch", "replace_text", "write_file", "create_file", "edit_files_batch")
@@ -275,23 +292,14 @@ class WorkspaceTools(
                 require(allowedPath(dir, false))
                 val start = workspace.resolve(project, dir)
                 require(start.exists())
-                val files = if (start.isFile) sequenceOf(start) else workspace.scan(project, Int.MAX_VALUE, skipGenerated = true)
-                    .filter { it.isFile && (dir.isEmpty() || it.relativeTo(root).invariantSeparatorsPath.startsWith("$dir/")) }
+                val files = if (start.isFile) sequenceOf(start) else
+                    workspace.scan(project, Int.MAX_VALUE, skipGenerated = true, relativeRoot = dir).filter(File::isFile)
                 val matches = files.filter { allowedPath(it.relativeTo(root).invariantSeparatorsPath, false) && it.length() <= 1_000_000L }
                     .flatMap { file ->
                         context.ensureActive()
                         val relative = file.relativeTo(root).invariantSeparatorsPath
-                        val hits = mutableListOf<String>()
-                        runCatching {
-                            file.bufferedReader().useLines { lines ->
-                                lines.forEachIndexed { index, line ->
-                                    context.ensureActive()
-                                    if (hits.size < 100 && !line.contains('\u0000') && line.contains(query, true))
-                                        hits += "$relative:${index + 1}: ${line.take(500)}"
-                                }
-                            }
-                        }
-                        context.ensureActive()
+                        val hits = try { sourceSearch.matches(file, relative, query, context) }
+                        catch (failure: java.io.IOException) { context.ensureActive(); emptyList() }
                         hits.asSequence()
                     }
                 resultPage(matches, cursor())

@@ -21,11 +21,14 @@ data class SourceReadBudget(val defaultBytes: Int, val maxBytes: Int, val batchB
 
 /** Bounded independent reads; the calling broker holds its exclusive task lock until
  * all results are collected. Workers must not mutate broker maps or Git. */
+private val sourceReadPool = Executors.newFixedThreadPool(4) { work ->
+    Thread(work, "erneys-source-reader").apply { isDaemon = true }
+}
+
 internal fun <T, R> parallelReadPages(items: List<T>, context: CoroutineContext, read: (T) -> R): List<R> {
     context.ensureActive()
     if (items.size <= 1) return items.map(read)
-    val pool = Executors.newFixedThreadPool(minOf(items.size, 4))
-    val futures = items.map { item -> pool.submit(Callable {
+    val futures = items.map { item -> sourceReadPool.submit(Callable {
         context.ensureActive()
         read(item).also { context.ensureActive() }
     }) }
@@ -45,7 +48,6 @@ internal fun <T, R> parallelReadPages(items: List<T>, context: CoroutineContext,
         }
     } finally {
         futures.forEach { if (!it.isDone) it.cancel(true) }
-        pool.shutdownNow()
     }
 }
 
