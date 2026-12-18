@@ -94,6 +94,7 @@ fn compact_workspace_request(body: &mut Value, budget: usize) {
         selected.contains(value_str(&tool["name"]))).cloned().collect();
     body["tools"] = json!(filtered);
 
+    let body_output_reserve = body["max_output_tokens"].as_u64().unwrap_or(0).min(budget as u64) as usize;
     let Some(items) = body["input"].as_array_mut() else { return; };
     let read_names = ["read_file", "read_file_range", "read_lines", "list_files", "list_tree",
         "search_matches", "search_code", "search_files", "read_file_cached", "read_files_batch"];
@@ -139,14 +140,17 @@ fn compact_workspace_request(body: &mut Value, budget: usize) {
     let mut retained = HashSet::new();
     let mut kept_bytes = 0usize;
     let mut kept_pages = 0usize;
-    let source_budget = budget.saturating_mul(2).clamp(4096, 64000);
+    // The configured context is in tokens; this is only a conservative source-byte budget.
+    // Reserve the declared output and a share for instructions/tool schemas.
+    let output = body_output_reserve;
+    let source_budget = budget.saturating_sub(output).saturating_mul(2).clamp(4096, 64000);
     // Work backwards: the latest exact source copy is always retained.
     for item in items.iter_mut().rev() {
         if item["type"] != "function_call_output" { continue; }
         let id = value_str(&item["call_id"]);
         let Some((name, args)) = reads.get(id) else { continue; };
         let Ok(content) = text_parts(&item["output"]) else { continue; };
-        if content.len() < 96 || content.contains("Tool failed") ||
+        if content.is_empty() || content.contains("Tool failed") ||
             content.contains("\"success\":false") { continue; }
         let key = (name.clone(), args.clone(), content.clone());
         let cross_duplicate = if matches!(name.as_str(), "read_file" | "read_file_range") {
@@ -601,6 +605,19 @@ mod tests {
         assert!(value_str(&body["input"][2]["output"]).contains("Repeated read"));
         let chat = request(&body, "max_tokens", false).unwrap();
         assert_eq!(chat["parallel_tool_calls"], true);
+    }
+
+    #[test]
+    fn short_identical_search_results_are_pruned_without_losing_latest() {
+        let mut body = json!({"tools":[{"type":"function","name":"tool_catalog"}],"input":[
+            {"type":"function_call","name":"search_matches","call_id":"a","arguments":"{}"},
+            {"type":"function_call_output","call_id":"a","output":"no matches"},
+            {"type":"function_call","name":"search_matches","call_id":"b","arguments":"{}"},
+            {"type":"function_call_output","call_id":"b","output":"no matches"}
+        ]});
+        compact_workspace_request(&mut body, 8000);
+        assert!(value_str(&body["input"][1]["output"]).contains("Repeated read result"));
+        assert_eq!(body["input"][3]["output"], "no matches");
     }
 
     #[test]

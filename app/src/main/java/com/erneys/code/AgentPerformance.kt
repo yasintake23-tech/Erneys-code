@@ -10,6 +10,8 @@ import kotlin.coroutines.CoroutineContext
 /** Bounds are byte budgets, not provider-reported token measurements. */
 data class SourceReadBudget(val defaultBytes: Int, val maxBytes: Int, val batchBytes: Int, val listing: Int) {
     fun perFile(count: Int): Int = minOf(maxBytes, batchBytes / count.coerceIn(1, 8))
+    // Limit serialized listing rows separately from full source read pages.
+    val listingBytes: Int get() = (batchBytes / 3).coerceIn(2048, 16_384)
     companion object {
         fun forContext(context: Int, output: Int): SourceReadBudget {
             val room = (context - output).coerceAtLeast(512)

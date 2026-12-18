@@ -228,7 +228,9 @@ class WorkspaceTools(
         fun argument(key: String) = (args[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
             ?: error("Missing or invalid string parameter '$key' for $name. Required: ${tools.firstOrNull { it.name == name }?.required?.joinToString().orEmpty()}")
         fun cursor() = args.str("cursor").ifBlank { "0" }.toInt().also { require(it >= 0) }
-        fun resultPage(entries: Sequence<String>, cursor: Int) = page(entries, cursor, readBudget?.listing ?: if (compact) 24 else 80)
+        fun resultPage(entries: Sequence<String>, cursor: Int) = page(entries, cursor,
+            readBudget?.listing ?: if (compact) 24 else 80,
+            readBudget?.listingBytes ?: if (compact) 8192 else 24_576)
         fun chargeBatch(count: Int) {
             require(count > 0)
             check(steps + count - 1 <= policy.inferenceRequests * 8) { "Task resource budget reached" }
@@ -269,9 +271,7 @@ class WorkspaceTools(
             "list_files", "list_tree", "terminal_find_files" -> {
                 val dir = path()
                 val entries = if (name == "list_files") workspace.children(project, dir).asSequence() else
-                    workspace.scan(project, Int.MAX_VALUE).filter { it.relativeTo(root).invariantSeparatorsPath.let {
-                        relative -> dir.isEmpty() || relative.startsWith("$dir/")
-                    } }
+                    workspace.scan(project, Int.MAX_VALUE, relativeRoot = dir)
                 resultPage(entries.filter { (name != "terminal_find_files" || it.isFile) && allowedPath(it.relativeTo(root).invariantSeparatorsPath, false) }
                     .map { it.relativeTo(root).invariantSeparatorsPath + if (it.isDirectory) "/" else "" }, cursor())
             }
@@ -1154,12 +1154,34 @@ private fun containsText(file: File, query: String, context: CoroutineContext): 
     }
 }.getOrDefault(false)
 
-private fun page(entries: Sequence<String>, cursor: Int, limit: Int = 80): String {
-    val indexed = entries.drop(cursor).take(limit + 1).toList()
+internal fun page(entries: Sequence<String>, cursor: Int, limit: Int = 80, byteLimit: Int = 24_576): String {
+    require(cursor >= 0 && limit > 0 && byteLimit >= 1024)
+    val iterator = entries.drop(cursor).iterator()
+    val selected = mutableListOf<String>()
+    var used = 0
+    var abbreviated = false
+    var more = false
+    while (iterator.hasNext()) {
+        if (selected.size >= limit) { more = true; break }
+        val original = iterator.next()
+        var text = original.take(1800)
+        var encoded = JsonPrimitive(text).toString().toByteArray().size + 1
+        // An oversized first row must advance the cursor rather than create an empty page.
+        if (selected.isEmpty()) {
+            while (encoded > byteLimit && text.length > 1) {
+                text = text.take(text.length / 2)
+                encoded = JsonPrimitive(text).toString().toByteArray().size + 1
+            }
+        }
+        if (used + encoded > byteLimit) { more = true; break }
+        abbreviated = abbreviated || text.length != original.length
+        selected += text
+        used += encoded
+    }
     return buildJsonObject {
-        putJsonArray("items") { indexed.take(limit).forEach { add(it.take(1800)) } }
-        if (indexed.size > limit) put("next_cursor", cursor + limit)
-        if (indexed.take(limit).any { it.length > 1800 }) put("notice", "Long lines abbreviated; read the relevant file range.")
+        putJsonArray("items") { selected.forEach { add(it) } }
+        if (more) put("next_cursor", cursor + selected.size)
+        if (abbreviated) put("notice", "Long lines abbreviated; read the relevant file range.")
     }.toString()
 }
 
