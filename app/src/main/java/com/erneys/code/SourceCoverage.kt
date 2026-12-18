@@ -6,9 +6,26 @@ import kotlinx.serialization.json.*
 internal class SourceCoverage {
     private data class Location(val path: String, val line: Int)
     private val seen = LinkedHashMap<Location, String>()
+    private val content = LinkedHashMap<Pair<String, String>, Unit>()
     private var generation = 0
-    fun invalidate() { seen.clear(); generation++ }
+    fun invalidate() { seen.clear(); content.clear(); generation++ }
     data class Stats(val fresh: Int, val repeated: Int)
+    private fun markContent(path: String, text: String): Boolean {
+        val key = path to changeFingerprint(text)
+        val repeated = key in content
+        content.remove(key)
+        if (content.size >= 24_000) content.remove(content.keys.first())
+        content[key] = Unit
+        return repeated
+    }
+    fun markText(path: String, text: String): Stats {
+        var fresh = 0
+        var repeated = 0
+        text.lineSequence().filter(String::isNotEmpty).forEach { line ->
+            if (markContent(path, line)) repeated++ else fresh++
+        }
+        return Stats(fresh, repeated)
+    }
     fun mark(path: String, page: JsonObject): Stats {
         var fresh = 0
         var repeated = 0
@@ -16,9 +33,12 @@ internal class SourceCoverage {
             val row = value as? JsonObject ?: continue
             if (row["truncated"]?.jsonPrimitive?.booleanOrNull == true) continue
             val number = row["line"]?.jsonPrimitive?.intOrNull ?: continue
+            val text = row.str("text")
             val key = Location(path, number)
-            val hash = changeFingerprint(row.str("text"))
-            if (seen[key] == hash) repeated++ else fresh++
+            val hash = changeFingerprint(text)
+            val sameLocation = seen[key] == hash
+            val sameContent = text.isNotEmpty() && markContent(path, text)
+            if (sameLocation || sameContent) repeated++ else fresh++
             seen.remove(key)
             if (seen.size >= 12_000) seen.remove(seen.keys.first())
             seen[key] = hash
@@ -57,7 +77,8 @@ internal class WorkProgress {
                 val empty = payload != null && listOf("items", "declarations", "lines").any { key ->
                     payload[key] is JsonArray && payload.arr(key).isEmpty()
                 }
-                if (novel == 0L && (repeated > 0 || empty)) noProgress++ else if (novel > 0) noProgress = 0
+                val repetitionDominates = repeated >= 20 && repeated > novel
+                if (empty || repetitionDominates || novel == 0L && repeated > 0) noProgress++ else if (novel > 0) noProgress = 0
                 if (stage in setOf(WorkStage.DISCOVER, WorkStage.FOCUS) && (reads >= 8 || noProgress >= 2)) stage = WorkStage.FOCUS
             }
             "create_file", "write_file", "replace_text", "apply_patch", "edit_files_batch", "propose_file" -> {

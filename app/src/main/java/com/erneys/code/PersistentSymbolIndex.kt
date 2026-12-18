@@ -28,13 +28,39 @@ internal object SyntaxSymbols {
     private val names = setOf("identifier", "simple_identifier", "type_identifier")
     private val imports = setOf("import_header", "import_declaration", "import_statement", "import_from_statement")
 
-    fun supported(path: String) = path.substringAfterLast('.').lowercase(java.util.Locale.ROOT) in setOf("kt", "kts", "java", "py")
+    private val indexedExtensions = setOf("kt", "kts", "java", "py", "js", "jsx", "mjs", "cjs", "ts", "tsx", "html", "htm", "css")
+    fun supported(path: String) = path.substringAfterLast('.').lowercase(java.util.Locale.ROOT) in indexedExtensions
+    private fun webSymbols(path: String, source: String, context: CoroutineContext): ParsedSymbols {
+        val extension = path.substringAfterLast('.').lowercase(java.util.Locale.ROOT)
+        val rows = mutableListOf<SourceSymbol>()
+        val declaration = when (extension) {
+            "js", "jsx", "mjs", "cjs", "ts", "tsx" -> Regex("^\\s*(?:export\\s+)?(?:default\\s+)?(?:async\\s+)?(?:function|class|interface|type|enum|const|let|var)\\s+([\\p{L}_$][\\p{L}\\p{N}_$]*)")
+            "css" -> Regex("^\\s*([^@{}][^{}]*?)\\s*\\{")
+            else -> Regex("\\bid\\s*=\\s*['\\\"]([^'\\\"]{1,100})['\\\"]")
+        }
+        val import = when (extension) {
+            "js", "jsx", "mjs", "cjs", "ts", "tsx" -> Regex("^\\s*import\\b.*")
+            "css" -> Regex("^\\s*@import\\b.*")
+            else -> Regex("<(?:script|link)\\b[^>]*(?:src|href)\\s*=\\s*['\\\"][^'\\\"]+['\\\"][^>]*>", RegexOption.IGNORE_CASE)
+        }
+        source.lineSequence().forEachIndexed { index, line ->
+            context.ensureActive()
+            import.find(line)?.value?.let { rows += SourceSymbol(it.trim(), "import", index + 1, index + 1) }
+            declaration.find(line)?.groupValues?.getOrNull(1)?.takeIf(String::isNotBlank)?.let {
+                rows += SourceSymbol(it.trim(), if (extension == "css") "selector" else if (extension in setOf("html", "htm")) "element_id" else "declaration", index + 1, index + 1)
+            }
+        }
+        return ParsedSymbols(rows, false)
+    }
     fun parse(path: String, source: String, context: CoroutineContext): ParsedSymbols? {
         if (!supported(path)) return null
         context.ensureActive()
         return try {
+            val extension = path.substringAfterLast('.').lowercase(java.util.Locale.ROOT)
+            if (extension in setOf("js", "jsx", "mjs", "cjs", "ts", "tsx", "html", "htm", "css"))
+                return webSymbols(path, source, context)
             check(loaded)
-            val language = when (path.substringAfterLast('.').lowercase(java.util.Locale.ROOT)) {
+            val language = when (extension) {
                 "kt", "kts" -> TSLanguageKotlin.getInstance()
                 "java" -> TSLanguageJava.getInstance()
                 else -> TSLanguagePython.getInstance()

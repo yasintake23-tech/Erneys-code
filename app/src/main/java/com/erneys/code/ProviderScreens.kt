@@ -251,6 +251,8 @@ import java.util.Locale
     var context by remember { mutableStateOf(configuration.context.toString()) }
     var timeout by remember { mutableStateOf(configuration.timeout.toString()) }
     var temp by remember { mutableStateOf(configuration.temperature?.toString().orEmpty()) }
+    val effectivePreview = runCatching { configuration.copy(context = context.toInt(), maxTokens = max.toInt()).requestLimits() }.getOrNull()
+
     var inputPrice by remember { mutableStateOf(configuration.inputPrice?.toString().orEmpty()) }
     var outputPrice by remember { mutableStateOf(configuration.outputPrice?.toString().orEmpty()) }
     var balance by remember { mutableStateOf(configuration.startingCredit?.toString().orEmpty()) }
@@ -360,6 +362,10 @@ import java.util.Locale
                 Text(t("When the endpoint does not publish limits, enter its actual context and output limits below. Maximum mode does not invent model capabilities.",
                     "API sınırlarını bildirmiyorsa gerçek bağlam ve çıktı sınırlarını aşağıya girin. Maksimum mod bilinmeyen model kapasitesini varsaymaz."), color = muted)
                 Input(context, { context = it }, t("Context window", "Bağlam penceresi"))
+                effectivePreview?.let { limits -> Text(t("Configured: $context context / $max output. Effective request limits: ${limits.context} / ${limits.maxTokens}.", "Girilen: $context bağlam / $max çıktı. Efektif istek sınırları: ${limits.context} / ${limits.maxTokens}."), color = muted, style = MaterialTheme.typography.labelSmall) }
+                if ((configuration.autoContext && configuration.discoveredContext == null) || (configuration.autoOutput && configuration.discoveredOutput == null))
+                    Text(t("The provider did not report every capacity. Automatic mode keeps the configured value; it cannot verify or infer the model maximum.", "Sağlayıcı tüm kapasite değerlerini bildirmedi. Otomatik mod girilen değeri korur; model maksimumunu doğrulayamaz veya tahmin edemez."), color = muted, style = MaterialTheme.typography.labelSmall)
+
                 Input(max, { max = it }, t("Maximum output tokens", "En fazla çıktı tokenı"))
                 Input(timeout, { timeout = it }, t("Timeout (seconds)", "Zaman aşımı (saniye)"))
                 Input(temp, { temp = it }, t("Temperature (optional)", "Sıcaklık (isteğe bağlı)"))

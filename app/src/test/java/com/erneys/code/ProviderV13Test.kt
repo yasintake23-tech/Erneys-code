@@ -56,6 +56,17 @@ class ProviderV13Test {
         assertEquals("high", groq.copy(reasoning = "high").requestLimits().reasoning)
         assertEquals("", groq.copy(reasoning = "xhigh").safeWireSettings().reasoning)
     }
+    @Test fun missingCapacityMetadataPreservesConfiguredValuesAndNeverClaimsMaximum() {
+        val settings = ProviderSettings(provider = Provider.CUSTOM, protocol = Protocol.CHAT, endpoint = "https://example.invalid/v1",
+            model = "fixture-model", autoContext = true, autoOutput = true, quotaFriendly = false)
+        assertEquals(16_000, settings.effectiveLimits().context)
+        assertEquals(2_048, settings.effectiveLimits().maxTokens)
+        val largerConfigured = settings.copy(context = 96_000, maxTokens = 12_000)
+        assertEquals(96_000, largerConfigured.requestLimits().context)
+        assertEquals(12_000, largerConfigured.requestLimits().maxTokens)
+    }
+
+
 
     @Test fun firstPartyReasoningParametersAreNormalizedWithoutTouchingCustomEndpoints() {
         val s = ProviderSettings(provider = Provider.OPENAI, protocol = Protocol.RESPONSES, model = "gpt-5.4", reasoning = "low", temperature = 0.4)

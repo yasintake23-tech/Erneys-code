@@ -32,6 +32,19 @@ class V15BatchToolsTest {
         repeat(6) { assertEquals("after $it", ws.read("demo", "f$it.txt")) }
     }
 
+    @Test fun byteOffsetsWorkOnReadFileAndLinePagesAllowFourHundredRows() {
+        val ws = Workspace(temp.newFolder(), temp.newFolder())
+        ws.create("demo")
+        ws.write("demo", "bytes.txt", null, "0123456789".repeat(40))
+        ws.write("demo", "lines.txt", null, "x\n".repeat(400))
+        val host = WorkspaceTools(ws, "demo", emptyList())
+        val bytePage = json.parseToJsonElement(success(call(host, "read_file", "path" to "bytes.txt", "bytes" to "256", "offset" to "10"))).jsonObject
+        assertEquals(10, bytePage["offset"]!!.jsonPrimitive.int)
+        val linePage = json.parseToJsonElement(success(call(host, "read_lines", "path" to "lines.txt", "start" to "1", "count" to "380"))).jsonObject
+        assertEquals(380, linePage.arr("lines").size)
+    }
+
+
     @Test fun failedExactMatchDoesNotPartiallyWriteAndAskCannotEdit() {
         val ws = Workspace(temp.newFolder(), temp.newFolder())
         ws.create("demo")

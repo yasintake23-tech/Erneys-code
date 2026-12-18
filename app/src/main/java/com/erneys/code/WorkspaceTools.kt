@@ -13,15 +13,15 @@ private val tools = listOf(
     ToolSpec("tool_catalog", "List permitted tools, or request additional tool definitions for the next model request. names is a comma-separated list of exact tool names. Request all needed permitted names together.", optional = listOf("names")),
     ToolSpec("list_files", "List a workspace directory (relative path, empty for root) with a continuation cursor", listOf("path"), listOf("cursor")),
     ToolSpec("list_tree", "List descendant paths with a continuation cursor", listOf("path"), listOf("cursor")),
-    ToolSpec("read_file", "Read a UTF-8 file page; large files report next byte offset", listOf("path"), listOf("bytes")),
+    ToolSpec("read_file", "Read a UTF-8 file page; large files report next byte offset", listOf("path"), listOf("bytes", "offset")),
     ToolSpec("read_file_range", "Read a UTF-8 file from a byte offset; use the returned next offset", listOf("path", "offset"), listOf("bytes")),
     ToolSpec("read_files_batch", "Read up to 8 related file pages in ONE call. requests is a structured JSON array (not a quoted string): [{\"path\":\"src/a.kt\",\"offset\":0,\"bytes\":2048}]. Combined output bounded. Each page reports eof, size, remaining bytes, and exact next_offset. Stop at eof even when complete=false. Small files receive full pages when capacity allows. Errors are per file; do not reread successful files. Pass known_receipt only when content is already in context.", listOf("requests")),
     ToolSpec("read_file_cached", "Read a page with a content receipt. Supply known_receipt only if this exact page is already available in your current context; omit it to get full content.", listOf("path"), listOf("offset", "bytes", "known_receipt")),
-    ToolSpec("read_lines", "Read exact numbered UTF-8 lines; count clamped to 200, use next_line for missing lines. Prefer read_lines_batch for several ranges.", listOf("path", "start"), listOf("count")),
+    ToolSpec("read_lines", "Read exact numbered UTF-8 lines; count clamped to 400, use next_line for missing lines. Prefer read_lines_batch for several ranges.", listOf("path", "start"), listOf("count")),
     ToolSpec("read_lines_batch", "Read up to 8 related line ranges in one call. ranges is an array of {path,start,count}. Overlapping ranges are merged, actual pages report next_line. Use exact source for edits.", listOf("ranges")),
     ToolSpec("search_matches", "Find literal text/symbol matches with file paths and line numbers; optional path scope and pagination", listOf("query"), listOf("path", "cursor")),
     ToolSpec("search_symbols", "Search persistent Kotlin/Java/Python syntax declarations and imports by identifier/prefix; returns file and start/end line hints. Read exact source before edits. Use search_matches for other languages or references.", listOf("query"), listOf("path", "cursor")),
-    ToolSpec("source_outline", "Return indexed declaration and import ranges for a single Kotlin/Java/Python file; use read_lines for exact source.", listOf("path"), listOf("cursor")),
+    ToolSpec("source_outline", "Return declaration and import hints for Kotlin, Java, Python, JavaScript, TypeScript, HTML or CSS; use read_lines for exact source.", listOf("path"), listOf("cursor")),
     ToolSpec("inspect_source", "Find up to three indexed Kotlin/Java/Python declarations AND return their exact current line ranges in one call; prefer this over search followed by repeated reads", listOf("query"), listOf("path")),
     ToolSpec("search_code", "Find files containing a literal string, with continuation", listOf("query"), listOf("cursor")),
     ToolSpec("search_files", "Find files by name, with continuation", listOf("query"), listOf("cursor")),
@@ -193,7 +193,7 @@ class WorkspaceTools(
                 val result = execute(name, args, context)
                 val phase = progress.observe(effectiveName, result)
                 val objectResult = runCatching { json.parseToJsonElement(result) as? JsonObject }.getOrNull()
-                val enriched = if (objectResult != null && effectiveName in setOf("read_lines", "read_lines_batch", "inspect_source",
+                val enriched = if (objectResult != null && effectiveName in setOf("read_file", "read_file_range", "read_lines", "read_lines_batch", "inspect_source",
                     "search_symbols", "source_outline", "search_matches", "search_code", "search_files", "list_tree", "list_files",
                     "read_files_batch", "git_status", "github_workflow_runs", "github_workflow_jobs")) buildJsonObject {
                     objectResult.forEach { (field, value) -> put(field, value) }
@@ -403,9 +403,9 @@ class WorkspaceTools(
             "read_lines" -> {
                 val relative = path()
                 val start = argument("start").toIntOrNull() ?: error("start must be a 1-based integer")
-                val count = args.str("count").ifBlank { "40" }.toIntOrNull()?.coerceIn(1, 200)
+                val count = args.str("count").ifBlank { "40" }.toIntOrNull()?.coerceIn(1, 400)
                     ?: error("count must be an integer")
-                linePage(relative, start, count, readBudget?.listingBytes ?: 8192).toString()
+                linePage(relative, start, count, readBudget?.listingBytes ?: if (compact) 8192 else 24_576).toString()
             }
             "read_lines_batch" -> {
                 val raw = argument("ranges")
@@ -417,11 +417,11 @@ class WorkspaceTools(
                     val spec = item.jsonObject
                     val relative = regularPath(spec.str("path"), false)
                     val start = spec.str("start").toIntOrNull()?.takeIf { it in 1..1_000_000 } ?: error("start must be a 1-based integer")
-                    val count = spec.str("count").ifBlank { "40" }.toIntOrNull()?.coerceIn(1, 200) ?: error("count must be an integer")
+                    val count = spec.str("count").ifBlank { "40" }.toIntOrNull()?.coerceIn(1, 400) ?: error("count must be an integer")
                     SourceLineRange(relative, start, start + count - 1)
                 }
                 val merged = mergeSourceRanges(ranges)
-                val bytes = ((readBudget?.batchBytes ?: 12_288) / merged.size).coerceIn(1024, 16_384)
+                val bytes = ((readBudget?.batchBytes ?: if (compact) 12_288 else 49_152) / merged.size).coerceIn(1024, 16_384)
                 buildJsonObject {
                     putJsonArray("ranges") { merged.forEach { range -> add(linePage(range.path, range.start, range.end - range.start + 1, bytes)) } }
                     put("requested_ranges", ranges.size); put("merged_ranges", merged.size)
@@ -502,7 +502,9 @@ class WorkspaceTools(
                                     val (receipt, hit) = readReceipts.unchanged(scope, safePage, spec.known)
                                     put("receipt", receipt); put("unchanged", hit)
                                     val stats = byteCoverage.mark(spec.relative, page, safePage)
+                                    val sourceStats = coverage.markText(spec.relative, page.text)
                                     put("new_bytes", stats.first); put("repeated_bytes", stats.second)
+                                    put("new_lines", sourceStats.fresh); put("repeated_lines", sourceStats.repeated)
                                     if (!hit) put("page", safePage)
                                 }
                             }
@@ -512,15 +514,21 @@ class WorkspaceTools(
             }
             "read_file", "read_file_range" -> {
                 val relative = path()
-                val offset = if (name == "read_file_range") argument("offset").toLong() else 0L
+                val offset = args.str("offset").ifBlank { "0" }.toLong().also { require(it >= 0) }
                 val bytes = args.str("bytes").toIntOrNull()?.coerceIn(256, readBudget?.maxBytes ?: if (compact) 8192 else 64000)
                     ?: (readBudget?.defaultBytes ?: if (compact) 4096 else 32000)
                 val result = if (relative in proposals) {
                     val text = read(relative)
                     sliceText(text, offset, bytes)
                 } else readRange(workspace.resolve(project, relative), offset, bytes)
+                val page = runCatching { json.parseToJsonElement(result) as? JsonObject }.getOrNull()
+                val text = page?.str("text") ?: result
+                val stats = coverage.markText(relative, text)
                 refreshStartupHash(relative, offset, bytes, result)
-                result
+                if (page == null) result else buildJsonObject {
+                    page.forEach { (key, value) -> put(key, value) }
+                    put("new_lines", stats.fresh); put("repeated_lines", stats.repeated)
+                }.toString()
             }
             "file_info" -> {
                 val file = workspace.resolve(project, path())
