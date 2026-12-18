@@ -291,10 +291,10 @@ import java.util.Locale
                     }
                 }
                 if (configuration.provider == Provider.BEDROCK) Input(configuration.region, { configuration = configuration.copy(region = it) }, t("AWS region", "AWS bölgesi"))
-                Input(configuration.endpoint, { configuration = configuration.copy(endpoint = it, discoveredContext = null, discoveredOutput = null) }, t("HTTPS API base URL", "HTTPS API temel adresi"))
+                Input(configuration.endpoint, { configuration = configuration.copy(endpoint = it, discoveredContext = null, discoveredOutput = null, tokenizer = "auto") }, t("HTTPS API base URL", "HTTPS API temel adresi"))
                 Input(configuration.model, { value ->
                     if (value != configuration.model) configuration = configuration.copy(model = value, discoveredContext = null,
-                        discoveredOutput = null, imageInputEnabled = false, reasoning = "")
+                        discoveredOutput = null, imageInputEnabled = false, reasoning = "", tokenizer = "auto")
                 }, t("Model ID", "Model kimliği"))
                 OutlinedTextField(key, { value ->
                     key = value
@@ -340,6 +340,20 @@ import java.util.Locale
                     Checkbox(configuration.autoOutput, { configuration = configuration.copy(autoOutput = it) })
                     Text(t("Use documented or discovered output limit", "Belgelenen veya keşfedilen çıktı sınırını kullan"))
                 }
+                Text(t("Local tokenizer", "Yerel tokenizer"), style = MaterialTheme.typography.labelLarge)
+                listOf("auto", "estimate", "o200k_base", "cl100k_base", "p50k_base", "r50k_base").forEach { encoding ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(selected = configuration.tokenizer == encoding,
+                            onClick = { configuration = configuration.copy(tokenizer = encoding) })
+                        Text(when (encoding) {
+                            "auto" -> t("Automatic (known model families)", "Otomatik (bilinen model aileleri)")
+                            "estimate" -> t("Conservative estimate", "Temkinli tahmin")
+                            else -> encoding
+                        })
+                    }
+                }
+                Text(t("For a custom endpoint choose a BPE encoding only if its provider documents it. Text counts exclude provider framing, tools and images.",
+                    "Özel API için yalnızca sağlayıcının belgelediği BPE kodlamasını seçin. Metin sayımı sağlayıcı mesaj şablonu, araçlar ve görselleri kapsamaz."), color = muted)
                 Input(context, { context = it }, t("Context window", "Bağlam penceresi"))
                 Input(max, { max = it }, t("Maximum output tokens", "En fazla çıktı tokenı"))
                 Input(timeout, { timeout = it }, t("Timeout (seconds)", "Zaman aşımı (saniye)"))

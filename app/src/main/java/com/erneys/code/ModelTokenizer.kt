@@ -11,6 +11,13 @@ internal object ModelTokenizer {
     private val registry by lazy { Encodings.newLazyEncodingRegistry() }
 
     internal fun encoding(settings: ProviderSettings): EncodingType? {
+        when (settings.tokenizer) {
+            "estimate" -> return null
+            "o200k_base" -> return EncodingType.O200K_BASE
+            "cl100k_base" -> return EncodingType.CL100K_BASE
+            "p50k_base" -> return EncodingType.P50K_BASE
+            "r50k_base" -> return EncodingType.R50K_BASE
+        }
         val host = runCatching { settings.base().host }.getOrNull()
         if (settings.provider != Provider.OPENAI || host != "api.openai.com") return null
         val model = settings.model.lowercase(java.util.Locale.ROOT)

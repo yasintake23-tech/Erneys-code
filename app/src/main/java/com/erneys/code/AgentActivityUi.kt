@@ -90,6 +90,7 @@ import androidx.compose.ui.unit.dp
                 "completed" -> t("Task activity", "Görev kaydı")
                 "unverified" -> t("Push not verified", "Push doğrulanmadı")
                 "cancelled" -> t("Task cancelled", "Görev iptal edildi")
+                "recovery_pending" -> t("Task interrupted · recovery pending", "Görev kesildi · kurtarma bekleniyor")
                 "budget_paused" -> t("Task paused · model request budget", "Görev duraklatıldı · model istek bütçesi")
                 "timed_out" -> t("Task time limit reached", "Görev süre sınırı doldu")
                 else -> t("Task failed", "Görev başarısız")

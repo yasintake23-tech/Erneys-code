@@ -11,6 +11,8 @@ class ModelTokenizerTest {
         assertEquals(2L, result.tokens)
         val custom = ProviderSettings(provider = Provider.CUSTOM, model = "gpt-4o")
         assertFalse(ModelTokenizer.count(custom, "hello world").exactText)
+        assertEquals(2L, ModelTokenizer.count(custom.copy(tokenizer = "o200k_base"), "hello world").tokens)
+        assertFalse(ModelTokenizer.count(open.copy(tokenizer = "estimate"), "hello world").exactText)
         assertTrue(ModelTokenizer.count(custom, "fun f() = \"Türkçe 😀\"").tokens > 0)
     }
 

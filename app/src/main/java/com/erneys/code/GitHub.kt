@@ -150,7 +150,7 @@ class LocalGit(private val root: File, private val controlledRemote: File? = nul
         val digest = java.security.MessageDigest.getInstance("SHA-256")
         for (i in 0 until cache.entryCount) {
             val entry = cache.getEntry(i)
-            digest.update("${entry.pathString}\u0000${entry.objectId.name}\u0000${entry.rawMode}\u0000${entry.stage}\n".toByteArray(Charsets.UTF_8))
+            digest.update("${entry.pathString}\u0000${entry.objectId.name()}\u0000${entry.rawMode}\u0000${entry.stage}\n".toByteArray(Charsets.UTF_8))
         }
         digest.digest().joinToString("") { "%02x".format(it) }
     }

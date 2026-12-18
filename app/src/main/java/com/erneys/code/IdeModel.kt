@@ -328,6 +328,8 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                 })
                 check(reply.str("turnId") == turn) { "The active turn changed" }
                 dao.append(Message(conversation.id, "user", text, execution = AgentMode.AGENT.name))
+                // A steered instruction is not captured by the original single-goal recovery record.
+                backgroundTasks?.checkpoint { it.copy(autoEligible = false) }
                 notice(localized("Instruction delivered to the active task", "Talimat çalışan göreve iletildi"))
             } catch (cancel: CancellationException) { throw cancel }
             catch (e: Exception) { notice(localized("Instruction was not confirmed. Check the current task before retrying.", "Talimat doğrulanmadı. Tekrarlamadan önce mevcut görevi kontrol edin.")) }
@@ -1043,6 +1045,10 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             }
             catch (error: Exception) {
                 if (agentState.value == "running") agentState.value = "failed"
+                if (automatic != null && agentState.value == "failed") backgroundTasks?.let { manager ->
+                    manager.checkpoint { it.copy(phase = "interrupted", autoEligible = false) }
+                    manager.retainInterruption()
+                }
                 lastRequestFailed.value = true
                 notice(failure(error))
             }
@@ -1797,15 +1803,21 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         if (automatic != null) {
             check(durableCounter != null && RecoveryLedger.previousProcessExited(durableCounter) &&
                 automatic.canAutoResume(System.currentTimeMillis(), NativeRequestProgress(initialRequests, safeRequests)))
-            check(recoveryPolicyHash(policy) == automatic.policyHash && recoverySettingsHash(settings) == automatic.settingsHash)
+            check(noSpendCaps(settings) && autoRecoveryEnabled.value && foreground &&
+                recoveryPolicyHash(policy) == automatic.policyHash && recoverySettingsHash(settings) == automatic.settingsHash)
+            val scope = "${profile.id}:${profile.destination()}"
+            val required = buildSet { add(SharingData.WORKSPACE); if (policy.allowCi) add(SharingData.CI) }
+            check(required.all { data -> grants().any { it.allows(SharingGrant(scope, data, name, conversation.id)) } })
             check(recoveryWorkspaceFingerprint(workspace, name, taskContext) == automatic.workspaceFingerprint)
         }
-        val initialFingerprint = recoveryWorkspaceFingerprint(workspace, name, taskContext).orEmpty()
+        val initialFingerprint = if (autoRecoveryEnabled.value && noSpendCaps(settings) && attachments.isEmpty())
+            recoveryWorkspaceFingerprint(workspace, name, taskContext).orEmpty() else ""
         backgroundTasks?.let { manager ->
             check(manager.checkpoint { it.copy(conversation = conversation.id, repository = association.value?.slug.orEmpty(),
                 branch = runCatching { LocalGit(workspace.root(name)).currentBranch() }.getOrDefault(""),
                 profileId = profile.id, mode = mode.name, baseline = runCatching { LocalGit(workspace.root(name)).head() }.getOrDefault(""),
-                expiresAt = System.currentTimeMillis() + clock.remaining(), requestsLimit = safeRequests, phase = "running",
+                expiresAt = minOf(automatic?.expiresAt ?: Long.MAX_VALUE, System.currentTimeMillis() + clock.remaining()),
+                requestsLimit = safeRequests, phase = "running",
                 destination = profile.destination(), model = settings.model, account = gitAccount.value?.login.orEmpty(),
                 goalSequence = savedGoal?.sequence?.takeIf { resumeRecord != null } ?: previousGoalMessage?.sequence ?: userSequence,
                 ownership = toolHost.continuationOwnership(), requestsUsed = initialRequests,
@@ -1873,7 +1885,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                         if (journalMutation(tool)) backgroundTasks?.let { manager ->
                             if (!manager.checkpoint { it.after(receiptTool, ok, receipt).copy(input = agentUsage.value.input, output = agentUsage.value.output,
                                 ownership = toolHost.continuationOwnership(),
-                                workspaceFingerprint = recoveryWorkspaceFingerprint(workspace, name, taskContext).orEmpty(),
+                                workspaceFingerprint = if (noSpendCaps(settings)) recoveryWorkspaceFingerprint(workspace, name, taskContext).orEmpty() else "",
                                 pushesUsed = toolHost.completedPushCount()) }) {
                                 manager.retainInterruption()
                                 error("Mutation result could not be persisted; review actual repository state")

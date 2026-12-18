@@ -671,6 +671,7 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
             "completed" -> t("Codex response completed", "Codex yanıtı tamamlandı")
             "unverified" -> t("Push not verified", "Push doğrulanmadı")
             "cancelled" -> t("Codex task cancelled", "Codex görevi iptal edildi")
+            "recovery_pending" -> t("Native process interrupted · recovery pending", "Native süreç kesildi · kurtarma bekleniyor")
             "budget_paused" -> t("Model request budget reached · paused", "Model istek bütçesi doldu · duraklatıldı")
             "timed_out" -> t("Task time limit reached", "Görev süre sınırı doldu")
             else -> t("Codex task failed", "Codex görevi başarısız")

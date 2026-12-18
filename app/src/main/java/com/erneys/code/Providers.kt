@@ -56,7 +56,8 @@ data class ProviderSettings(
     val requestLimit: Double? = null,
     val sessionLimit: Double? = null,
     val dailyLimit: Double? = null,
-    val quotaFriendly: Boolean = true
+    val quotaFriendly: Boolean = true,
+    val tokenizer: String = "auto"
 ) {
     fun protocols(): List<Protocol> = when (provider) {
         Provider.BEDROCK -> listOf(Protocol.RESPONSES, Protocol.CHAT, Protocol.MESSAGES, Protocol.CONVERSE)
@@ -102,6 +103,9 @@ data class ProviderSettings(
         base()
         require((!requireModel || model.isNotBlank()) && model.length <= 512 && model.none(Char::isISOControl)) { "Enter a documented model ID" }
         require(maxTokens in 1..262144 && timeout in 5..600 && context in 512..2000000)
+        require(tokenizer in setOf("auto", "estimate", "o200k_base", "cl100k_base", "p50k_base", "r50k_base")) {
+            "Unknown tokenizer selection"
+        }
         require(temperature == null || temperature.isFinite() && temperature in 0.0..2.0 &&
             (protocol !in listOf(Protocol.MESSAGES, Protocol.CONVERSE) || temperature <= 1.0))
         require(reasoning in listOf("", "none", "minimal", "low", "medium", "high", "xhigh"))

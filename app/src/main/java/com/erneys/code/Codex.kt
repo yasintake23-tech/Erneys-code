@@ -220,6 +220,11 @@ class CodexRuntime private constructor(
             require(initialRequests in 0 until requestLimit)
             val requestCounter = durableCounter ?: File.createTempFile("requests-", ".count", temp).apply { writeText("0") }
             check(NativeRequestProgress.read(requestCounter, requestLimit)?.used == initialRequests) { "Request ledger does not match recovery budget" }
+            if (durableCounter != null) {
+                // An old PID is not evidence that a newly launched process has exited.
+                val previousPid = File(requestCounter.parentFile, requestCounter.nameWithoutExtension + ".pid")
+                check(!previousPid.exists() || previousPid.delete()) { "Cannot reset native process identity" }
+            }
             val process = try { ProcessBuilder(binary.path).directory(sandbox)
                 .redirectError(ProcessBuilder.Redirect.to(File("/dev/null"))).apply {
                     environment().clear()

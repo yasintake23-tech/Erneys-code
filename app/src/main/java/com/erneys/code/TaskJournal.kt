@@ -39,10 +39,12 @@ internal data class TaskJournal(
     val autoEligible: Boolean = false,
     val pushesUsed: Int = 0
 ) {
-    fun before(tool: String): TaskJournal = copy(pendingOperation = tool, phase = "executing")
+    fun before(tool: String): TaskJournal = copy(pendingOperation = tool, phase = "executing",
+        autoEligible = autoEligible && pendingOperation.isBlank())
     fun after(tool: String, ok: Boolean, receipt: String?): TaskJournal = copy(
-        steps = steps + 1, pendingOperation = if (ok) "" else pendingOperation,
-        phase = if (ok) "running" else "interrupted",
+        steps = steps + 1, pendingOperation = if (ok || !requiresMutationReview(tool)) "" else pendingOperation,
+        phase = if (ok || !requiresMutationReview(tool)) "running" else "interrupted",
+        autoEligible = autoEligible && (ok || !requiresMutationReview(tool)),
         receipts = if (ok && receipt != null) (receipts + ("$tool · " + receipt.take(700))).takeLast(12) else receipts
     )
     fun timeLeft(now: Long): Long = if (expiresAt > now) expiresAt - now else 0L
@@ -69,3 +71,8 @@ internal fun journalMutation(tool: String): Boolean = tool in setOf(
     "git_commit", "git_push", "git_deliver", "github_dispatch", "github_cancel_run", "github_rerun_failed",
     "github_terminal_run", "github_download_apk", "web_download", "terminal"
 )
+
+/** A failed remote operation can have committed side effects before returning an error. */
+internal fun requiresMutationReview(tool: String): Boolean = tool in setOf("git_checkout", "git_pull", "git_fetch", "git_stage", "git_stage_all",
+    "git_commit", "git_push", "git_deliver", "github_dispatch", "github_cancel_run", "github_rerun_failed",
+    "github_terminal_run", "github_download_apk", "web_download", "terminal", "delete_file", "delete_files_batch", "rename_file", "move_file")
