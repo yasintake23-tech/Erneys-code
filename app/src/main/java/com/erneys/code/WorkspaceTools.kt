@@ -19,6 +19,7 @@ private val tools = listOf(
     ToolSpec("read_file_cached", "Read a page with a content receipt. Supply known_receipt only if this exact page is already available in your current context; omit it to get full content.", listOf("path"), listOf("offset", "bytes", "known_receipt")),
     ToolSpec("read_lines", "Read numbered UTF-8 source lines from a 1-based start; bounded result", listOf("path", "start"), listOf("count")),
     ToolSpec("search_matches", "Find literal text/symbol matches with file paths and line numbers; optional path scope and pagination", listOf("query"), listOf("path", "cursor")),
+    ToolSpec("search_symbols", "Search persistent Kotlin/Java/Python syntax declarations by identifier; returns file and start/end line hints. Read exact source before edits. Use search_matches for other languages or references.", listOf("query"), listOf("path", "cursor")),
     ToolSpec("search_code", "Find files containing a literal string, with continuation", listOf("query"), listOf("cursor")),
     ToolSpec("search_files", "Find files by name, with continuation", listOf("query"), listOf("cursor")),
     ToolSpec("file_info", "Get file type, size and modification time", listOf("path")),
@@ -110,6 +111,7 @@ class WorkspaceTools(
     private val failedEdits = linkedMapOf<String, Int>()
     private val readReceipts = ReadReceipts()
     private val sourceSearch = SourceSearchCache()
+    private val symbols = PersistentSymbolIndex(workspace, project)
     private val repeatedSearch = LinkedHashMap<String, Int>()
     private val startupSourceHashes = mutableMapOf<String, String>()
     private val taskId = id()
@@ -186,7 +188,7 @@ class WorkspaceTools(
                 } else result
             } finally {
                 // An attempted mutation may change source/Git state even if it returns an error.
-                if (name in writeTools) { sourceSearch.clear(); repeatedSearch.clear() }
+                if (name in writeTools) { sourceSearch.clear(); repeatedSearch.clear(); symbols.invalidate() }
             }
         }
         outcome.exceptionOrNull()?.let { if (it is java.util.concurrent.CancellationException) throw it }
@@ -284,6 +286,20 @@ class WorkspaceTools(
                         if (name == "search_files") it.name.contains(query, true) else containsText(it, query, context)
                 }.map { it.relativeTo(root).invariantSeparatorsPath }
                 resultPage(paths, cursor())
+            }
+            "search_symbols" -> {
+                val query = argument("query")
+                require(query.isNotBlank() && query.length <= 128)
+                val dir = args.str("path")
+                require(allowedPath(dir, false))
+                workspace.resolve(project, dir)
+                val found = symbols.search(query, dir, context)
+                val result = resultPage(found.rows.asSequence(), cursor())
+                buildJsonObject {
+                    json.parseToJsonElement(result).jsonObject.forEach { (field, value) -> put(field, value) }
+                    put("index_complete", found.complete)
+                    put("note", "Syntax declarations are hints. Use read_lines or search_matches to verify current code and find references; unindexed languages need literal search.")
+                }.toString()
             }
             "search_matches" -> {
                 val query = argument("query")

@@ -66,7 +66,7 @@ fn compact_workspace_request(body: &mut Value, budget: usize) {
     let Some(tools) = body["tools"].as_array() else { return; };
     if !tools.iter().any(|tool| tool["name"] == "tool_catalog") { return; }
     let core = ["tool_catalog", "workspace_permissions", "list_files", "list_tree", "read_file",
-        "read_file_cached", "read_files_batch", "read_lines", "search_matches", "git_status",
+        "read_file_cached", "read_files_batch", "read_lines", "search_matches", "search_symbols", "git_status",
         "git_branch", "terminal", "create_file", "write_file", "replace_text", "apply_patch",
         "edit_files_batch", "delete_file", "delete_files_batch", "create_directory", "git_diff",
         "git_stage", "git_stage_all", "git_commit", "git_push", "git_deliver"];
@@ -97,7 +97,7 @@ fn compact_workspace_request(body: &mut Value, budget: usize) {
     let body_output_reserve = body["max_output_tokens"].as_u64().unwrap_or(0).min(budget as u64) as usize;
     let Some(items) = body["input"].as_array_mut() else { return; };
     let read_names = ["read_file", "read_file_range", "read_lines", "list_files", "list_tree",
-        "search_matches", "search_code", "search_files", "read_file_cached", "read_files_batch"];
+        "search_matches", "search_symbols", "search_code", "search_files", "read_file_cached", "read_files_batch"];
     let mut reads: HashMap<String, (String, String)> = HashMap::new();
     for item in items.iter() {
         if item["type"] != "function_call" || !read_names.contains(&value_str(&item["name"])) { continue; }
