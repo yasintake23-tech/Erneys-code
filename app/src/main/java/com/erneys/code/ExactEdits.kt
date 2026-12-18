@@ -20,7 +20,7 @@ internal fun normalizeWorkspaceArguments(tool: String, args: JsonObject): JsonOb
     if (tool == "tool_catalog" && args["names"] is JsonArray) {
         put("names", (args["names"] as JsonArray).mapNotNull { (it as? JsonPrimitive)?.takeIf { v -> v.isString }?.content }.joinToString(","))
     }
-    for (key in listOf("edits", "requests", "paths")) {
+    for (key in listOf("edits", "requests", "paths", "ranges")) {
         val value = args[key]
         if (value is JsonArray) put(key, value.toString())
     }
@@ -97,26 +97,29 @@ internal fun applyExactPatch(original: String, patch: String, expectedPath: Stri
 
 /** Advertise native arrays; normalization still accepts older providers' JSON strings. */
 internal fun workspaceArgumentSchema(field: String): JsonObject = buildJsonObject {
-    if (field !in setOf("requests", "edits", "paths")) {
+    if (field !in setOf("requests", "edits", "paths", "ranges")) {
         put("type", "string")
     } else {
         put("type", "array")
         put("minItems", 1)
-        put("maxItems", when (field) { "requests" -> 8; "edits" -> 12; else -> 20 })
+        put("maxItems", when (field) { "requests", "ranges" -> 8; "edits" -> 12; else -> 20 })
         putJsonObject("items") {
             if (field == "paths") put("type", "string")
             else {
                 put("type", "object")
                 put("additionalProperties", false)
-                val properties = if (field == "requests") listOf("path", "offset", "bytes", "known_receipt")
-                    else listOf("path", "op", "old", "text", "patch")
+                val properties = when (field) {
+                    "requests" -> listOf("path", "offset", "bytes", "known_receipt")
+                    "ranges" -> listOf("path", "start", "count")
+                    else -> listOf("path", "op", "old", "text", "patch")
+                }
                 putJsonObject("properties") {
                     properties.forEach { key -> putJsonObject(key) {
-                        put("type", if (key in setOf("offset", "bytes")) "integer" else "string")
+                        put("type", if (key in setOf("offset", "bytes", "start", "count")) "integer" else "string")
                         if (key == "op") putJsonArray("enum") { listOf("create", "replace", "patch").forEach { add(it) } }
                     } }
                 }
-                putJsonArray("required") { add("path"); if (field == "edits") add("op") }
+                putJsonArray("required") { add("path"); if (field == "edits") add("op"); if (field == "ranges") add("start") }
             }
         }
     }
