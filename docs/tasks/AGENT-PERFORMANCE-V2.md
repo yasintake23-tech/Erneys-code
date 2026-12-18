@@ -1,25 +1,27 @@
 # Agent Intelligence & Performance V2
 
-## Implemented in source; CI/device validation pending
+## Implemented in source — CI and device validation pending
 - [x] Classify native request cap exhaustion as a resumable pause; retain the hard cap.
-- [x] Private atomic admitted-model-request counter; live and archived report; journal usage. Physical retries remain separate.
-- [x] Near-cap delivery advisory (not a hard stage quota).
-- [x] Scoped directory walks; bounded per-task source search cache with mutation invalidation.
-- [x] Repeated identical search/list result guidance.
-- [x] Reuse bounded read worker pool.
-- [x] Context-aware byte cap on listing/search results; advancing pagination.
-- [x] Native wire compaction deduplicates medium-sized repeated read results and reserves output space.
-- [x] Exact Git status/log/branch/fetch/pull/push commands avoid inference; existing scoped broker and remote verification remain mandatory.
-- [x] Regression fixtures for budget classification, bounded listing, cache invalidation, direct route and native compaction.
+- [x] Native atomic admitted-model-request ledger; live and archived report; process-death persistence before network dispatch.
+- [x] Near-cap delivery advisory; original request and time budgets preserved on eligible automatic recovery.
+- [x] Detect native process disconnect instead of hanging until task timeout.
+- [x] Foreground automatic recovery with original goal, verified prior process exit, matching profile/settings/account/branch, saved policy and sharing grant, workspace/index/dirty-content fingerprint, no pending ambiguous mutation, max three restarts; opt-out in Settings.
+- [x] Preserve push count on automatic recovery; ambiguous mutation failures remain reviewable; never blindly replay push/dispatch.
+- [x] Scoped directory walks; bounded source cache, mutation invalidation, repeat guidance, shared read worker pool.
+- [x] Persistent on-device Tree-sitter Kotlin/Java/Python syntax declarations and imports, SQLite symbol index, optional FTS5 prefix search, literal fallback, content fingerprints, incremental bounded scans and stale-row filtering.
+- [x] Expose search_symbols and source_outline, use exact read_lines before edits; other grammars fall back to literal search.
+- [x] JTokkit local BPE token counter for known OpenAI families; explicit encoding choice for custom APIs; conservative unknown fallback; direct chat and agent prompt/history budgeting integrated.
+- [x] Context-aware byte cap on listings/search, advancing pagination, native wire duplicate pruning and output reservation.
+- [x] Exact Git status/log/branch/fetch/pull/push avoid inference; scoped broker and remote verification retained.
+- [x] Unit regression fixtures for budgets, cache, tokenizer, routing and recovery eligibility, native compaction fixtures, Android syntax-index instrumentation and feature-branch emulator job.
 
-## Remaining
-- [ ] Complete durable logical request/physical retry/spend ledger across process death, hard stage reservations and automatic safe continuation under original limits.
-- [ ] Persistent incremental AST/symbol/FTS index and dependency graph.
-- [ ] Model-specific tokenizers and calibrated fallback; actual serialized request token accounting.
-- [ ] Multi-level structured memory and native cross-turn compaction, receipt invalidation and provider-aware caching.
-- [ ] AgentOrchestrator state machine and full no-progress recovery.
-- [ ] General deterministic CI pipeline, safe ambiguity reconciliation for all side effects, adaptive polling.
-- [ ] Compose/Room pagination and profiling, TTFT/throughput/cache metrics.
-- [ ] Kotlin/native CI, physical device, controlled remote and live provider benchmarks; do not claim measured performance gains without results.
+## Limits / work still open
+- [ ] Prove compile, lint, Rust build, emulator, physical device and paired live API benchmarks on this exact commit. No speedup claim until measured.
+- [ ] Automatic recovery with configured monetary caps requires durable cross-process cost reconciliation; ambiguous writes, one-time permissions, changed state, attachments or unsupported local/non-Git snapshots require review. Android force-stop cannot be bypassed. An exhausted hard cap cannot automatically grant a new one.
+- [ ] Exact proprietary tokenizers require their provider's documented encoding; chat/tool/image framing and full serialized native request accounting remain estimates where provider usage is unavailable.
+- [ ] Extend grammar coverage and resolve dependency/reference graph beyond import hints. FTS5 availability varies by Android SQLite version.
+- [ ] Hard stage budgets, full AgentOrchestrator state machine, structured cross-turn memory and native compaction with receipt-aware eviction, provider-aware prompt caching.
+- [ ] General deterministic CI pipeline, adaptive polling and all-side-effect reconciliation.
+- [ ] Compose/Room pagination, profiling and TTFT/throughput/cache telemetry.
 
-No policy bypass or force push. The direct Git mutation fast path requires saved scoped autonomous policy and clean tree for pull/push. No automatic replay. Current cache is per-task and metadata validated, not an authoritative persistent code index.
+No policy bypass, force push, automatic quota reset, or unsupported performance claims. Existing release signing and default-branch publication remain unchanged.

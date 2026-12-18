@@ -19,7 +19,8 @@ private val tools = listOf(
     ToolSpec("read_file_cached", "Read a page with a content receipt. Supply known_receipt only if this exact page is already available in your current context; omit it to get full content.", listOf("path"), listOf("offset", "bytes", "known_receipt")),
     ToolSpec("read_lines", "Read numbered UTF-8 source lines from a 1-based start; bounded result", listOf("path", "start"), listOf("count")),
     ToolSpec("search_matches", "Find literal text/symbol matches with file paths and line numbers; optional path scope and pagination", listOf("query"), listOf("path", "cursor")),
-    ToolSpec("search_symbols", "Search persistent Kotlin/Java/Python syntax declarations by identifier; returns file and start/end line hints. Read exact source before edits. Use search_matches for other languages or references.", listOf("query"), listOf("path", "cursor")),
+    ToolSpec("search_symbols", "Search persistent Kotlin/Java/Python syntax declarations and imports by identifier/prefix; returns file and start/end line hints. Read exact source before edits. Use search_matches for other languages or references.", listOf("query"), listOf("path", "cursor")),
+    ToolSpec("source_outline", "Return indexed declaration and import ranges for a single Kotlin/Java/Python file; use read_lines for exact source.", listOf("path"), listOf("cursor")),
     ToolSpec("search_code", "Find files containing a literal string, with continuation", listOf("query"), listOf("cursor")),
     ToolSpec("search_files", "Find files by name, with continuation", listOf("query"), listOf("cursor")),
     ToolSpec("file_info", "Get file type, size and modification time", listOf("path")),
@@ -289,12 +290,13 @@ class WorkspaceTools(
                 }.map { it.relativeTo(root).invariantSeparatorsPath }
                 resultPage(paths, cursor())
             }
-            "search_symbols" -> {
-                val query = argument("query")
-                require(query.isNotBlank() && query.length <= 128)
+            "search_symbols", "source_outline" -> {
+                val query = if (name == "source_outline") "" else argument("query")
+                require(name == "source_outline" || query.isNotBlank() && query.length <= 128)
                 val dir = args.str("path")
                 require(allowedPath(dir, false))
-                workspace.resolve(project, dir)
+                val target = workspace.resolve(project, dir)
+                if (name == "source_outline") require(target.isFile && SyntaxSymbols.supported(dir)) { "Choose a Kotlin, Java or Python source file" }
                 val found = symbols.search(query, dir, context)
                 val result = resultPage(found.rows.asSequence(), cursor())
                 buildJsonObject {

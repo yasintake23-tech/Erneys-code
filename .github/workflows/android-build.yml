@@ -141,6 +141,40 @@ jobs:
           path: app/src/main/jniLibs/${{ matrix.abi }}/libcodex_app_server.so
           if-no-files-found: error
 
+  agent-v2-device:
+    if: github.ref == 'refs/heads/codex/agent-performance-v2'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+          log-accepted-android-sdk-licenses: false
+      - name: Enable KVM
+        run: |
+          test -c /dev/kvm
+          sudo chmod a+rw /dev/kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          script: ./gradlew --stacktrace connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.erneys.code.SymbolIndexDeviceTest
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: agent-v2-index-device-reports
+          path: |
+            app/build/reports/androidTests/
+            app/build/outputs/androidTest-results/
+
   apk:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/codex/erneys-code-v1'
     needs: [android-checks, native-android, native-regressions]

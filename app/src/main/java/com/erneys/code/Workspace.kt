@@ -109,7 +109,7 @@ class Workspace(private val projects: File, private val privateDir: File) {
 
     private fun metadata(project: String): File = File(privateDir, root(project).name)
     internal fun symbolIndexFile(project: String): File =
-        File(metadata(project), "symbol-index-v1.sqlite").also { it.parentFile?.mkdirs() }
+        File(metadata(project), "symbol-index-v2.sqlite").also { it.parentFile?.mkdirs() }
     fun memory(project: String) = File(metadata(project), "memory.md").takeIf(File::isFile)?.readText().orEmpty()
     fun saveMemory(project: String, value: String) = atomic(File(metadata(project), "memory.md"), value.take(40_000))
     private fun draft(project: String, path: String): File {
