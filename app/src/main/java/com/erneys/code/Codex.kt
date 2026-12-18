@@ -217,7 +217,7 @@ class CodexRuntime private constructor(
                     }
                 }
             })
-            require(initialRequests in 0 until requestLimit)
+            require(requestCapAllows(requestLimit, initialRequests))
             val requestCounter = durableCounter ?: File.createTempFile("requests-", ".count", temp).apply { writeText("0") }
             check(NativeRequestProgress.read(requestCounter, requestLimit)?.used == initialRequests) { "Request ledger does not match recovery budget" }
             if (durableCounter != null) {
@@ -234,7 +234,7 @@ class CodexRuntime private constructor(
                     environment()["TMPDIR"] = temp.path
                     environment()["PATH"] = "/nonexistent"
                     environment()["ERNEYS_PROVIDER_KEY"] = secret.key
-                    environment()["ERNEYS_REQUEST_LIMIT"] = requestLimit.coerceIn(1, 256).toString()
+                    environment()["ERNEYS_REQUEST_LIMIT"] = requestLimit.coerceIn(0, 256).toString()
                     environment()["ERNEYS_REQUEST_COUNTER"] = requestCounter.path
                     environment()["ERNEYS_REQUEST_START"] = initialRequests.toString()
                     environment()["ERNEYS_MAX_OUTPUT_TOKENS"] = settings.maxTokens.toString()
@@ -266,7 +266,7 @@ class CodexRuntime private constructor(
                 throw failure
             }
             return CodexRuntime(process, CodexRpc(process.inputStream.reader(), process.outputStream.writer(), scope, onRequest), sandbox,
-                requestCounter, requestLimit.coerceIn(1, 256), durableCounter != null)
+                requestCounter, requestLimit.coerceIn(0, 256), durableCounter != null)
         }
     }
 }

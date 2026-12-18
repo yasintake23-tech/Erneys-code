@@ -1202,7 +1202,7 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
                         require(settings.sessionLimit == null || session + sum <= settings.sessionLimit) { "Agent team exceeds session spending limit" }
                         require(settings.dailyLimit == null || daily + sum <= settings.dailyLimit) { "Agent team exceeds daily spending limit" }
                     }
-                    check(name == null || projectPolicy.value.inferenceRequests >= teamRoles.size) { "Task request budget is below three agents" }
+                    check(name == null || projectPolicy.value.inferenceRequests == 0 || projectPolicy.value.inferenceRequests >= teamRoles.size) { "Task request budget is below three agents" }
                     dao.append(Message(thread.id, "user", prompt))
                     teamProgress.value = teamRoles.map { TeamProgress(it) }
                     agentState.value = "running"
@@ -1790,11 +1790,13 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
         val daily = dao.spend(startOfDay(), profile.id)
         val estimatePerCall = enforceBudget(settings, settings.context.toLong(), costFor(profile), daily)
         val spendingRoom = listOfNotNull(settings.sessionLimit?.minus(costFor(profile)), settings.dailyLimit?.minus(daily)).minOrNull()
-        val currentCap = if (spendingRoom != null && estimatePerCall != null && estimatePerCall > 0) {
-            (spendingRoom / estimatePerCall).toInt().coerceAtMost(policy.inferenceRequests)
-        } else policy.inferenceRequests
+        val affordable = if (spendingRoom != null && estimatePerCall != null && estimatePerCall > 0)
+            (spendingRoom / estimatePerCall).toInt() else null
+        val currentCap = effectiveRequestCap(policy.inferenceRequests, !noSpendCaps(settings), affordable)
         val safeRequests = automatic?.requestsLimit ?: currentCap
-        check(safeRequests > 0 && safeRequests <= currentCap) { "The remaining task budget cannot cover one request" }
+        check(safeRequests in 0..256 && (currentCap == 0 || safeRequests in 1..currentCap)) {
+            "The remaining task budget cannot cover the original request allowance"
+        }
         val durableCounter = if (backgroundTasks != null) {
             if (automatic != null) checkNotNull(RecoveryLedger.file(app.noBackupFilesDir, automatic.counterName))
             else RecoveryLedger.create(app.noBackupFilesDir)

@@ -101,7 +101,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
             TextButton(onClick = { advanced = !advanced }) { Text(t("Task budgets / advanced", "Görev bütçeleri / gelişmiş")) }
             if (advanced) {
             if (mode == DevelopmentPolicy.AUTONOMOUS && allowPush) Input(pushes, { pushes = it }, t("Push budget per task", "Görev başına push bütçesi"))
-            Input(requests, { requests = it }, t("Maximum inference requests", "En fazla model isteği"))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(requests == "0", { requests = if (it) "0" else "32" })
+                Text(t("No model request limit", "Model istek sınırı olmasın"))
+            }
+            if (requests != "0") Input(requests, { requests = it }, t("Maximum inference requests", "En fazla model isteği"))
+            Text(t("Unlimited requests can increase API cost. Time, spending, provider and security limits remain active. Set this before starting a task.",
+                "Sınırsız istek API maliyetini artırabilir. Süre, harcama, sağlayıcı ve güvenlik sınırları geçerlidir. Göreve başlamadan ayarlayın."), color = muted)
             Input(minutes, { minutes = it }, t("Task time budget (1–120 minutes)", "Görev süre bütçesi (1–120 dakika)"))
             }
             Button(onClick = {
@@ -111,7 +117,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
                     approvedChange = saved.approvedChange, allowWeb = allowWeb,
                     allowExistingChanges = mode == DevelopmentPolicy.AUTONOMOUS && allowExisting))
                 close()
-            }, enabled = (requests.toIntOrNull() ?: 0) in 1..256 && (minutes.toIntOrNull() ?: 0) in 1..120 && (pushes.toIntOrNull() ?: 0) in 1..5) {
+            }, enabled = (requests.toIntOrNull() ?: -1) in 0..256 && (minutes.toIntOrNull() ?: 0) in 1..120 && (pushes.toIntOrNull() ?: 0) in 1..5) {
                 Text(t("Save persistent permission for this scope", "Bu kapsam için sürekli izni kaydet"))
             }
         }

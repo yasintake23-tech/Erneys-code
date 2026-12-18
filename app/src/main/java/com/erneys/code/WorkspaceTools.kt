@@ -173,7 +173,8 @@ class WorkspaceTools(
         val outcome = runCatching {
             check(remainingBudget() > 0L) { "Task time budget reached" }
             // Permit hundreds of calls across requests while halting repeated no-progress operations.
-            check(++steps <= policy.inferenceRequests * 8) { "Task resource budget reached" }
+            steps++
+            check(policy.inferenceRequests == 0 || steps <= policy.inferenceRequests * 8) { "Task resource budget reached" }
             check(mode == AgentMode.AGENT || name !in writeTools) { "This mode is read-only" }
             check(!name.startsWith("github_") || policy.allowCi) { "GitHub access is outside the saved policy" }
             check(!name.startsWith("web_") || policy.allowWeb && publicWeb != null && approve != null) { "Web access is outside the saved policy" }
@@ -238,7 +239,7 @@ class WorkspaceTools(
             readBudget?.listingBytes ?: if (compact) 8192 else 24_576)
         fun chargeBatch(count: Int) {
             require(count > 0)
-            check(steps + count - 1 <= policy.inferenceRequests * 8) { "Task resource budget reached" }
+            check(policy.inferenceRequests == 0 || steps + count - 1 <= policy.inferenceRequests * 8) { "Task resource budget reached" }
             steps += count - 1
         }
         fun regularPath(relative: String, write: Boolean): String {

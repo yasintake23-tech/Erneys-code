@@ -9,15 +9,15 @@
 +            static REQUESTS: std::sync::OnceLock<std::sync::Mutex<usize>> = std::sync::OnceLock::new();
 +            let limit = std::env::var("ERNEYS_REQUEST_LIMIT")
 +                .ok().and_then(|value| value.parse::<usize>().ok())
-+                .filter(|limit| (1..=256).contains(limit)).unwrap_or(32);
++                .filter(|limit| *limit <= 256).unwrap_or(32);
 +            let remaining = {
 +                let counter = REQUESTS.get_or_init(|| std::sync::Mutex::new(
 +                    std::env::var("ERNEYS_REQUEST_START").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0)));
 +                let mut used = counter.lock().map_err(|_| ApiError::Stream("Android request counter unavailable".to_owned()))?;
-+                if *used >= limit {
++                if limit != 0 && *used >= limit {
 +                    return Err(ApiError::Stream("Android turn request budget reached".to_owned()));
 +                }
-+                *used += 1;
++                *used = used.checked_add(1).ok_or_else(|| ApiError::Stream("Android request counter overflow".to_owned()))?;
 +                if let Some(path) = std::env::var_os("ERNEYS_REQUEST_COUNTER") {
 +                    let path = std::path::PathBuf::from(path);
 +                    let temporary = path.with_extension("next");
@@ -38,10 +38,10 @@
 +                    };
 +                    persist().map_err(|_| ApiError::Stream("Android request counter unavailable".to_owned()))?;
 +                }
-+                limit - *used
++                if limit == 0 { usize::MAX } else { limit - *used }
 +            };
 +            let reserve = (limit / 4).clamp(2, 8).min(limit);
-+            if remaining <= reserve && body["tools"].as_array().is_some_and(|tools|
++            if limit != 0 && remaining <= reserve && body["tools"].as_array().is_some_and(|tools|
 +                tools.iter().any(|tool| tool["name"] == "tool_catalog")) {
 +                let instructions = body["instructions"].as_str().unwrap_or_default();
 +                body["instructions"] = serde_json::Value::String(format!(

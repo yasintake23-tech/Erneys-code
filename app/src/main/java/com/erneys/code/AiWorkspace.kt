@@ -678,7 +678,8 @@ internal fun AgentMode.isCodexMode() = this != AgentMode.ASK && this != AgentMod
         }
         StatusDot(state == "running" || state == "completed", if (approval != null) t("Waiting for your approval", "Onayınız bekleniyor") else title)
         requests?.let { progress ->
-            Text(t("Model requests: ${progress.used}/${progress.limit} · ${progress.remaining} remaining",
+            Text(if (progress.unlimited) t("Model requests: ${progress.used} · unlimited", "Model istekleri: ${progress.used} · sınırsız")
+                else t("Model requests: ${progress.used}/${progress.limit} · ${progress.remaining} remaining",
                 "Model istekleri: ${progress.used}/${progress.limit} · ${progress.remaining} kaldı"),
                 color = muted, style = MaterialTheme.typography.labelSmall)
         }

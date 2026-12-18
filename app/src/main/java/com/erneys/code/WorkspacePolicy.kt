@@ -75,7 +75,7 @@ data class WorkspacePolicy(
     val allowExistingChanges: Boolean = false
 ) {
     fun validate() {
-        require(inferenceRequests in 1..256 && minutes in 1..120 && pushes in 1..5)
+        require(inferenceRequests in 0..256 && minutes in 1..120 && pushes in 1..5)
         require(mode != DevelopmentPolicy.AUTONOMOUS || repository.isNotBlank() && branch.isNotBlank()) {
             "Select an explicit repository and branch for autonomous development"
         }
