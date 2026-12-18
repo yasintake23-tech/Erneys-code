@@ -354,6 +354,11 @@ import java.util.Locale
                 }
                 Text(t("For a custom endpoint choose a BPE encoding only if its provider documents it. Text counts exclude provider framing, tools and images.",
                     "Özel API için yalnızca sağlayıcının belgelediği BPE kodlamasını seçin. Metin sayımı sağlayıcı mesaj şablonu, araçlar ve görselleri kapsamaz."), color = muted)
+                OutlinedButton(onClick = {
+                    configuration = configuration.copy(quotaFriendly = false, autoContext = true, autoOutput = true)
+                }) { Text(t("Use maximum documented model capacity", "Modelin belgelenen maksimum kapasitesini kullan")) }
+                Text(t("When the endpoint does not publish limits, enter its actual context and output limits below. Maximum mode does not invent model capabilities.",
+                    "API sınırlarını bildirmiyorsa gerçek bağlam ve çıktı sınırlarını aşağıya girin. Maksimum mod bilinmeyen model kapasitesini varsaymaz."), color = muted)
                 Input(context, { context = it }, t("Context window", "Bağlam penceresi"))
                 Input(max, { max = it }, t("Maximum output tokens", "En fazla çıktı tokenı"))
                 Input(timeout, { timeout = it }, t("Timeout (seconds)", "Zaman aşımı (saniye)"))

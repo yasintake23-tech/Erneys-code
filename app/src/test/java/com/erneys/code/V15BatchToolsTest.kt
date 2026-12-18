@@ -224,7 +224,8 @@ class V15BatchToolsTest {
         assertEquals(256L, files[1].jsonObject["next_offset"]!!.jsonPrimitive.long)
     }
     @Test fun eofAndInvalidOffsetDoNotPoisonOtherBatchItems() {
-        val ws = workspace()
+        val ws = Workspace(temp.newFolder(), temp.newFolder())
+        ws.create("demo")
         ws.write("demo", "a.txt", null, "0123456789")
         ws.write("demo", "b.txt", null, "valid")
         val host = WorkspaceTools(ws, "demo", emptyList())
