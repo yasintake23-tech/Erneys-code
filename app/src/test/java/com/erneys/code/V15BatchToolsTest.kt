@@ -9,12 +9,16 @@ import org.junit.rules.TemporaryFolder
 class V15BatchToolsTest {
     @get:Rule val temp = TemporaryFolder()
 
-    private fun call(host: WorkspaceTools, tool: String, key: String, data: String): JsonObject =
+    private fun call(host: WorkspaceTools, tool: String, vararg args: Pair<String, String>): JsonObject =
         host.handle("item/tool/call", buildJsonObject {
             put("tool", tool)
-            putJsonObject("arguments") { put(key, data) }
+            putJsonObject("arguments") { args.forEach { (key, value) -> put(key, value) } }
         })
+    private fun call(host: WorkspaceTools, tool: String, key: String, data: String): JsonObject = call(host, tool, key to data)
+
     private fun ok(result: JsonObject) = result["success"]!!.jsonPrimitive.boolean
+    private fun value(result: JsonObject): String = result.arr("contentItems").single().jsonObject.str("text")
+    private fun success(result: JsonObject): String = value(result).also { assertTrue(it, ok(result)) }
 
     @Test fun sixEditsUseOneCheckpointAndPreserveOperationBudget() {
         val ws = Workspace(temp.newFolder(), temp.newFolder())
