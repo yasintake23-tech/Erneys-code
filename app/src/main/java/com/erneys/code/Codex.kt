@@ -24,8 +24,8 @@ class CodexRpc(
     reader: Reader,
     private val writer: Writer,
     parent: CoroutineScope,
-    private val onRequest: suspend (String, JsonObject) -> JsonObject,
-    private val safeError: (String) -> String = ::redactDiagnostic
+    private val safeError: (String) -> String = ::redactDiagnostic,
+    private val onRequest: suspend (String, JsonObject) -> JsonObject
 ) : Closeable {
     private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[Job]) + Dispatchers.IO)
     private val pending = ConcurrentHashMap<Long, CompletableDeferred<JsonObject>>()
@@ -269,9 +269,9 @@ class CodexRuntime private constructor(
                 if (durableCounter == null) requestCounter.delete()
                 throw failure
             }
-            return CodexRuntime(process, CodexRpc(process.inputStream.reader(), process.outputStream.writer(), scope, onRequest, { message ->
+            return CodexRuntime(process, CodexRpc(process.inputStream.reader(), process.outputStream.writer(), scope, safeError = { message ->
                 redactDiagnostic((listOf(secret.key) + secret.headers.values).filter { it.length >= 4 }.fold(message) { value, credential -> value.replace(credential, "[redacted]") })
-            }), sandbox,
+            }, onRequest = onRequest), sandbox,
                 requestCounter, requestLimit.coerceIn(0, 256), durableCounter != null)
         }
     }
