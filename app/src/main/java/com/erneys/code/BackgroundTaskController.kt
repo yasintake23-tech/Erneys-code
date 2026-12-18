@@ -32,11 +32,13 @@ internal class BackgroundTaskController(private val context: Context) {
     val recovery = MutableStateFlow(readJournal())
     private var currentJournal: TaskJournal? = null
 
-    fun start(project: String, branch: String, conversation: String): BackgroundLease {
+    fun start(project: String, branch: String, conversation: String, automatic: TaskJournal? = null): BackgroundLease {
         val lease = synchronized(gate) {
             check(active.value == null) { "Another background task is active" }
             // Do not erase evidence of an interrupted task without an explicit review.
-            check(recovery.value == null) { "Review the interrupted task in Settings before starting again" }
+            check(if (automatic == null) recovery.value == null else recovery.value?.id == automatic.id) {
+                "Review the interrupted task in Settings before starting again"
+            }
             BackgroundLease(UUID.randomUUID().toString(), project, branch, conversation, System.currentTimeMillis()).also {
                 active.value = it
             }
@@ -52,14 +54,19 @@ internal class BackgroundTaskController(private val context: Context) {
     }
 
     // Called on the worker before any provider request or native tool is started.
-    fun persist(lease: BackgroundLease): Boolean = synchronized(gate) {
+    fun persist(lease: BackgroundLease, automatic: TaskJournal? = null): Boolean = synchronized(gate) {
         if (active.value?.id != lease.id) return@synchronized false
-        val journal = TaskJournal(lease.id, lease.project, lease.branch, lease.conversation, lease.started)
+        if (automatic != null && recovery.value?.id != automatic.id) return@synchronized false
+        val journal = automatic?.copy(id = lease.id, phase = "running", autoRestarts = automatic.autoRestarts + 1)
+            ?: TaskJournal(lease.id, lease.project, lease.branch, lease.conversation, lease.started)
         val saved = store.edit().putString("active_id", lease.id)
             .putString("project", lease.project).putString("branch", lease.branch)
             .putString("conversation", lease.conversation).putLong("started", lease.started)
             .putString("journal", json.encodeToString(journal)).commit()
-        if (saved) currentJournal = journal
+        if (saved) {
+            currentJournal = journal
+            if (automatic != null) recovery.value = null
+        }
         saved
     }
 

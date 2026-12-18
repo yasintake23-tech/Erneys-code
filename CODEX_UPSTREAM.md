@@ -16,3 +16,5 @@ Official Codex rust-v0.115.0 is pinned at f028679abb30051cec2434e624cd99975986b4
 Some provider documentation requests returned HTTP 403 in the development environment. Presets do not imply that a particular model, price, account entitlement or agent capability is available.
 
 Agent Performance V2: patch 0003 records admitted native model requests in a private atomic counter and adds a near-limit advisory. Hard configured limit, pinned upstream revision, protocol and broker policy unchanged. Native build and device verification pending.
+
+Recovery ledger: Android patch 0003 admits requests against an initial persisted count, syncs the private count before network dispatch and records native PID. Persistent tasks disable transport-level hidden retry; host recovery must respect the original hard cap.

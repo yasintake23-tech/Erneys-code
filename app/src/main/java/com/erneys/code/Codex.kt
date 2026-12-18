@@ -31,6 +31,7 @@ class CodexRpc(
     private val counter = AtomicLong()
     private val events = MutableSharedFlow<RpcEvent>(extraBufferCapacity = 64)
     val notifications = events.asSharedFlow()
+    internal val disconnected = CompletableDeferred<Unit>()
     private val closed = AtomicBoolean(false)
     private val source = reader.buffered()
     private val reading = scope.launch {
@@ -71,6 +72,7 @@ class CodexRpc(
             // Report disconnect through pending RPCs, not an uncaught coroutine exception.
         } finally {
             closed.set(true)
+            disconnected.complete(Unit)
             pending.values.forEach { it.completeExceptionally(RpcFailure(-1, "Codex App Server disconnected")) }
         }
     }
@@ -121,7 +123,8 @@ class CodexRuntime private constructor(
     val rpc: CodexRpc,
     private val runtimeWorkspace: File,
     private val requestCounter: File,
-    private val requestLimit: Int
+    private val requestLimit: Int,
+    private val persistentCounter: Boolean
 ) : Closeable {
     internal fun requestProgress(): NativeRequestProgress? = NativeRequestProgress.read(requestCounter, requestLimit)
     suspend fun thread(saved: String?, settings: ProviderSettings, tools: JsonArray, ephemeral: Boolean = false,
@@ -145,15 +148,21 @@ class CodexRuntime private constructor(
     override fun close() {
         rpc.close()
         process.destroyForcibly()
-        requestCounter.delete()
-        File(requestCounter.parentFile, requestCounter.nameWithoutExtension + ".next").delete()
+        runCatching { process.waitFor(1500, java.util.concurrent.TimeUnit.MILLISECONDS) }
+        if (!persistentCounter) {
+            requestCounter.delete()
+            File(requestCounter.parentFile, requestCounter.nameWithoutExtension + ".next").delete()
+            File(requestCounter.parentFile, requestCounter.nameWithoutExtension + ".pid").delete()
+        }
     }
 
     companion object {
         fun executable(context: Context) = File(context.applicationInfo.nativeLibraryDir, "libcodex_app_server.so")
         fun compatible(settings: ProviderSettings) = settings.protocol in setOf(Protocol.RESPONSES, Protocol.CHAT, Protocol.MESSAGES)
         fun start(context: Context, scope: CoroutineScope, profile: ProviderProfile, secret: ProfileSecret,
-                  requestLimit: Int = 32, parallelReadOnly: Boolean = false, onRequest: suspend (String, JsonObject) -> JsonObject): CodexRuntime {
+                  requestLimit: Int = 32, parallelReadOnly: Boolean = false,
+                  durableCounter: File? = null, initialRequests: Int = 0,
+                  onRequest: suspend (String, JsonObject) -> JsonObject): CodexRuntime {
             val binary = executable(context)
             check(binary.isFile && binary.canExecute()) { "Codex ARM64 executable is missing from this build" }
             val settings = profile.settings.safeWireSettings()
@@ -208,7 +217,9 @@ class CodexRuntime private constructor(
                     }
                 }
             })
-            val requestCounter = File.createTempFile("requests-", ".count", temp).apply { writeText("0") }
+            require(initialRequests in 0 until requestLimit)
+            val requestCounter = durableCounter ?: File.createTempFile("requests-", ".count", temp).apply { writeText("0") }
+            check(NativeRequestProgress.read(requestCounter, requestLimit)?.used == initialRequests) { "Request ledger does not match recovery budget" }
             val process = try { ProcessBuilder(binary.path).directory(sandbox)
                 .redirectError(ProcessBuilder.Redirect.to(File("/dev/null"))).apply {
                     environment().clear()
@@ -220,6 +231,7 @@ class CodexRuntime private constructor(
                     environment()["ERNEYS_PROVIDER_KEY"] = secret.key
                     environment()["ERNEYS_REQUEST_LIMIT"] = requestLimit.coerceIn(1, 256).toString()
                     environment()["ERNEYS_REQUEST_COUNTER"] = requestCounter.path
+                    environment()["ERNEYS_REQUEST_START"] = initialRequests.toString()
                     environment()["ERNEYS_MAX_OUTPUT_TOKENS"] = settings.maxTokens.toString()
                     environment()["ERNEYS_CONTEXT_BUDGET"] = settings.context.toString()
                     if (settings.supportsParallelReadCalls()) {
@@ -227,7 +239,7 @@ class CodexRuntime private constructor(
                         if (parallelReadOnly) environment()["ERNEYS_PARALLEL_READ_ONLY"] = "1"
                     }
                     // Retry bounded pre-stream HTTP rejections only; retain strict paid-budget accounting.
-                    if (listOf(settings.requestLimit, settings.sessionLimit, settings.dailyLimit).all { it == null })
+                    if (durableCounter == null && listOf(settings.requestLimit, settings.sessionLimit, settings.dailyLimit).all { it == null })
                         environment()["ERNEYS_RATE_RETRY"] = "1"
                     if (settings.protocol == Protocol.CHAT) {
                         environment()["ERNEYS_CHAT_COMPLETIONS"] = "1"
@@ -245,11 +257,11 @@ class CodexRuntime private constructor(
                     secret.headers.values.forEachIndexed { index, value -> environment()["ERNEYS_HEADER_$index"] = value }
                 }.start()
             } catch (failure: Exception) {
-                requestCounter.delete()
+                if (durableCounter == null) requestCounter.delete()
                 throw failure
             }
             return CodexRuntime(process, CodexRpc(process.inputStream.reader(), process.outputStream.writer(), scope, onRequest), sandbox,
-                requestCounter, requestLimit.coerceIn(1, 256))
+                requestCounter, requestLimit.coerceIn(1, 256), durableCounter != null)
         }
     }
 }

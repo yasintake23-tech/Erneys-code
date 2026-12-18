@@ -16,15 +16,19 @@ internal fun remainingTaskMillis(deadline: Long, now: Long = System.nanoTime()):
 
 
 // Extensions are explicit and capped by the original task start, not by the current time.
-internal class AdjustableTaskClock(minutes: Int, private val start: Long = System.nanoTime()) {
-    private val end = java.util.concurrent.atomic.AtomicLong(taskDeadline(minutes, start))
+internal class AdjustableTaskClock(minutes: Int, private val start: Long = System.nanoTime(),
+                                   remainingMillis: Long? = null, elapsedMillis: Long = 0L) {
+    private val originalStart = start - TimeUnit.MILLISECONDS.toNanos(elapsedMillis.coerceIn(0L, 120 * 60_000L))
+    private val end = java.util.concurrent.atomic.AtomicLong(
+        remainingMillis?.let { start + TimeUnit.MILLISECONDS.toNanos(it.coerceIn(0L, 120 * 60_000L)) }
+            ?: taskDeadline(minutes, start))
     fun remaining(now: Long = System.nanoTime()): Long = remainingTaskMillis(end.get(), now)
     fun extend(minutes: Int, now: Long = System.nanoTime()): Boolean {
         require(minutes in 1..120)
         while (true) {
             val old = end.get()
             if (old - now <= 0L) return false
-            val next = minOf(taskDeadline(120, start), old + TimeUnit.MINUTES.toNanos(minutes.toLong()))
+            val next = minOf(taskDeadline(120, originalStart), old + TimeUnit.MINUTES.toNanos(minutes.toLong()))
             if (next <= old) return false
             if (end.compareAndSet(old, next)) return true
         }

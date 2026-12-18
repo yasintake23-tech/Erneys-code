@@ -1,17 +1,19 @@
 --- a/codex-rs/codex-api/src/endpoint/responses.rs
 +++ b/codex-rs/codex-api/src/endpoint/responses.rs
-@@ -81,6 +81,43 @@
+@@ -81,6 +81,59 @@
  
          let mut body = serde_json::to_value(&request)
              .map_err(|e| ApiError::Stream(format!("failed to encode responses request: {e}")))?;
 +        #[cfg(target_os = "android")]
 +        {
-+            static REQUESTS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
++            static REQUESTS: std::sync::OnceLock<std::sync::Mutex<usize>> = std::sync::OnceLock::new();
 +            let limit = std::env::var("ERNEYS_REQUEST_LIMIT")
 +                .ok().and_then(|value| value.parse::<usize>().ok())
 +                .filter(|limit| (1..=256).contains(limit)).unwrap_or(32);
 +            let remaining = {
-+                let mut used = REQUESTS.lock().map_err(|_| ApiError::Stream("Android request counter unavailable".to_owned()))?;
++                let counter = REQUESTS.get_or_init(|| std::sync::Mutex::new(
++                    std::env::var("ERNEYS_REQUEST_START").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0)));
++                let mut used = counter.lock().map_err(|_| ApiError::Stream("Android request counter unavailable".to_owned()))?;
 +                if *used >= limit {
 +                    return Err(ApiError::Stream("Android turn request budget reached".to_owned()));
 +                }
@@ -19,8 +21,22 @@
 +                if let Some(path) = std::env::var_os("ERNEYS_REQUEST_COUNTER") {
 +                    let path = std::path::PathBuf::from(path);
 +                    let temporary = path.with_extension("next");
-+                    std::fs::write(&temporary, used.to_string()).and_then(|_| std::fs::rename(&temporary, &path))
-+                        .map_err(|_| ApiError::Stream("Android request counter unavailable".to_owned()))?;
++                    // Record the process identity before any request can be sent. A recovering
++                    // host must observe this process has exited before reusing its ledger.
++                    let pid_path = path.with_extension("pid");
++                    let persist = || -> std::io::Result<()> {
++                        use std::io::Write;
++                        let mut pid = std::fs::File::create(&pid_path)?;
++                        write!(pid, "{}", std::process::id())?;
++                        pid.sync_all()?;
++                        let mut file = std::fs::File::create(&temporary)?;
++                        write!(file, "{}", *used)?;
++                        file.sync_all()?;
++                        std::fs::rename(&temporary, &path)?;
++                        if let Some(parent) = path.parent() { std::fs::File::open(parent)?.sync_all()?; }
++                        Ok(())
++                    };
++                    persist().map_err(|_| ApiError::Stream("Android request counter unavailable".to_owned()))?;
 +                }
 +                limit - *used
 +            };

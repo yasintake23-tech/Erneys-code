@@ -30,14 +30,28 @@ internal data class TaskJournal(
     val account: String = "",
     val goalSequence: Long = 0,
     val ownership: ContinuationOwnership = ContinuationOwnership(),
-    val requestsUsed: Int = 0
+    val requestsUsed: Int = 0,
+    val counterName: String = "",
+    val policyHash: String = "",
+    val settingsHash: String = "",
+    val workspaceFingerprint: String = "",
+    val autoRestarts: Int = 0,
+    val autoEligible: Boolean = false,
+    val pushesUsed: Int = 0
 ) {
     fun before(tool: String): TaskJournal = copy(pendingOperation = tool, phase = "executing")
     fun after(tool: String, ok: Boolean, receipt: String?): TaskJournal = copy(
-        steps = steps + 1, pendingOperation = "", phase = "running",
+        steps = steps + 1, pendingOperation = if (ok) "" else pendingOperation,
+        phase = if (ok) "running" else "interrupted",
         receipts = if (ok && receipt != null) (receipts + ("$tool · " + receipt.take(700))).takeLast(12) else receipts
     )
     fun timeLeft(now: Long): Long = if (expiresAt > now) expiresAt - now else 0L
+    fun canAutoResume(now: Long, counter: NativeRequestProgress): Boolean =
+        autoEligible && phase in setOf("running", "interrupted") && pendingOperation.isBlank() &&
+            autoRestarts in 0..2 && timeLeft(now) >= 5_000L && requestsLimit == counter.limit &&
+            counter.used >= requestsUsed && counter.remaining > 0 &&
+            policyHash.isNotBlank() && settingsHash.isNotBlank() && workspaceFingerprint.isNotBlank() &&
+            goalSequence > 0 && counterName.matches(Regex("requests-[a-zA-Z0-9-]+[.]count"))
     fun matchesContinuation(project: String, conversation: String, repository: String, branch: String,
                             profileId: String, destination: String, model: String, account: String): Boolean =
         this.project == project && this.conversation == conversation && this.repository == repository && this.branch == branch &&
