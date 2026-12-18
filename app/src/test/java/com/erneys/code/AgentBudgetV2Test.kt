@@ -20,6 +20,14 @@ class AgentBudgetV2Test {
         assertEquals(source, actual)
     }
 
+    @Test fun directGitRoutingIsExactAndHonorsReadOnlyModes() {
+        assertEquals("git_status", directGitTool("git status", AgentMode.ASK))
+        assertEquals("git_push", directGitTool("git push", AgentMode.AUTO))
+        assertNull(directGitTool("git push", AgentMode.REVIEW))
+        assertNull(directGitTool("git push --force", AgentMode.AGENT))
+        assertNull(directGitTool("should I git push?", AgentMode.AGENT))
+    }
+
     @Test fun nativeBudgetStopIsNotProviderRetry() {
         val message = "stream disconnected before completion: Android turn request budget reached"
         assertTrue(localRequestBudgetReached(message))

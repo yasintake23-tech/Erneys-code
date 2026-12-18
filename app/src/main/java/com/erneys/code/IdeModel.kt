@@ -1444,6 +1444,13 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             autoAction.value = obvious
             return
         }
+        val direct = if (name != null && attachments.isEmpty() && !resume && !existingUser && revise == null)
+            directGitTool(prompt, mode) else null
+        if (direct != null && name != null) {
+            changeComposer("")
+            directGitTask(name, prompt, direct)
+            return
+        }
         if (profile == null) { notice("Choose an AI provider"); return }
         routeJob = viewModelScope.launch {
             routing.value = true
@@ -1500,6 +1507,81 @@ class IdeModel(private val app: Application) : AndroidViewModel(app) {
             } catch (cancel: CancellationException) { throw cancel }
             catch (error: Exception) { recordRateLimit(profile, error); notice(failure(error)) }
             finally { routing.value = false; if (!working.value) requestPhase.value = "" }
+        }
+    }
+
+    /** Explicit Git commands use the same broker without an inference request or source upload. */
+    private fun directGitTask(name: String, prompt: String, tool: String) = runTask {
+        check(project.value == name)
+        val conversation = active.value?.takeIf { it.project == name }
+            ?: Conversation(title = prompt.take(70), project = name).also { dao.save(it); active.value = it }
+        prefs.save("conversation-$name", conversation.id)
+        val mutation = tool in setOf("git_fetch", "git_pull", "git_push")
+        val mode = if (mutation) AgentMode.AGENT else AgentMode.ASK
+        dao.append(Message(conversation.id, "user", prompt, execution = mode.name))
+        agentStart.value = System.currentTimeMillis()
+        agentUsage.value = Tokens()
+        verifiedGit.value = emptyList()
+        val entry = AgentActivity(id(), tool, "", System.currentTimeMillis())
+        agentActivities.value = listOf(entry)
+        var resultText = ""
+        var ok = false
+        try {
+            val local = LocalGit(workspace.root(name))
+            val repo = association.value
+            val actual = local.currentBranch()
+            val account = gitAccount.value
+            val scoped = scopedExecutionPolicy(projectPolicy.value, repo?.slug.orEmpty(), actual, account?.login.orEmpty())
+            if (mutation) {
+                check(scoped.mode == DevelopmentPolicy.AUTONOMOUS && repo != null && account != null) {
+                    "Direct Git mutation requires saved autonomous permissions for this account, repository and branch"
+                }
+                check(tabs.value.none { it.original != it.text }) { "Save open editor changes first" }
+                if (tool == "git_push" || tool == "git_pull") check(local.dirtyPaths().isEmpty()) {
+                    "Direct pull/push requires a clean tree; use an agent task for explicit file edits and staging"
+                }
+                if (tool == "git_push") check(scoped.allowCommit && scoped.allowPush) { "Saved push permission is disabled" }
+                backgroundTasks?.let { manager ->
+                    check(manager.checkpoint { it.copy(conversation = conversation.id, repository = repo.slug, branch = actual,
+                        account = account.login, baseline = local.head()).before(tool) }) { "Cannot persist Git operation intent" }
+                }
+            }
+            val token = if (mutation) vault.get("github") else ""
+            val host = WorkspaceTools(workspace, name, listOf(token), scoped, repo, token, account, github,
+                hasOpenEdits = { path -> tabs.value.any { it.path == path && it.original != it.text } },
+                explicitExistingPush = tool == "git_push")
+            host.mode = mode
+            val result = host.handle("item/tool/call", buildJsonObject {
+                put("tool", tool); putJsonObject("arguments") {}
+            }, currentCoroutineContext())
+            ok = result["success"]?.jsonPrimitive?.booleanOrNull == true
+            resultText = result.arr("contentItems").firstOrNull()?.jsonObject?.str("text").orEmpty()
+            if (ok && tool == "git_push") verifiedGit.value = listOf("git_push · $resultText")
+            if (mutation) backgroundTasks?.let { manager ->
+                if (ok) {
+                    check(manager.checkpoint { it.after(tool, true, resultText).copy(phase = "completed") }) {
+                        "Cannot persist Git result; review actual repository state"
+                    }
+                } else manager.retainInterruption()
+            }
+            if (ok && tool == "git_pull") { tabs.value = emptyList(); showFolder("") }
+            agentState.value = if (ok) "completed" else "failed"
+        } catch (cancelled: CancellationException) {
+            agentState.value = "cancelled"
+            throw cancelled
+        } catch (error: Exception) {
+            resultText = failure(error)
+            agentState.value = "failed"
+        } finally {
+            withContext(NonCancellable) {
+                agentActivities.value = listOf(entry.copy(status = if (ok && agentState.value == "completed") "completed" else "failed",
+                    elapsed = System.currentTimeMillis() - entry.started, detail = resultText.take(6000)))
+                val note = localized("Local Git command; no model requests were sent.", "Yerel Git komutu; model isteği gönderilmedi.")
+                val reply = Message(conversation.id, "assistant", "$note\n\n$resultText", execution = mode.name)
+                val sequence = dao.append(reply)
+                rememberReport(reply.copy(sequence = sequence))
+                refreshGit()
+            }
         }
     }
 

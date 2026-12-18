@@ -28,6 +28,19 @@ internal fun permissionQuestion(prompt: String): Boolean {
 internal fun explicitPush(prompt: String): Boolean = !permissionQuestion(prompt) &&
     Regex("""\bpush(?:la|layın|layabilir|la[rm]ısın)?\b|github[’' .a-z]*\s+(?:geri\s+)?(?:gönder|yükle)|(?:repo(?:ya|ya geri)|depoya)\s+(?:geri\s+)?(?:gönder|yükle)""", RegexOption.IGNORE_CASE).containsMatchIn(prompt)
 
+/** Only exact commands bypass inference; natural-language tasks still use the agent. */
+internal fun directGitTool(prompt: String, mode: AgentMode): String? {
+    val command = prompt.trim().lowercase(java.util.Locale.ROOT)
+    return when (command) {
+        "git status" -> "git_status"
+        "git log" -> "git_log"
+        "git branch" -> "git_branch"
+        "git fetch", "git pull", "git push" -> if (mode in setOf(AgentMode.AUTO, AgentMode.AGENT))
+            command.replace(' ', '_') else null
+        else -> null
+    }
+}
+
 internal fun explicitGitWrite(prompt: String): Boolean = !permissionQuestion(prompt) &&
     (explicitPush(prompt) || Regex("""\bcommit\b""", RegexOption.IGNORE_CASE).containsMatchIn(prompt))
 

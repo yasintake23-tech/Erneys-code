@@ -150,7 +150,7 @@ fn compact_workspace_request(body: &mut Value, budget: usize) {
         let id = value_str(&item["call_id"]);
         let Some((name, args)) = reads.get(id) else { continue; };
         let Ok(content) = text_parts(&item["output"]) else { continue; };
-        if content.is_empty() || content.contains("Tool failed") ||
+        if content.len() < 48 || content.contains("Tool failed") ||
             content.contains("\"success\":false") { continue; }
         let key = (name.clone(), args.clone(), content.clone());
         let cross_duplicate = if matches!(name.as_str(), "read_file" | "read_file_range") {
@@ -173,6 +173,8 @@ fn compact_workspace_request(body: &mut Value, budget: usize) {
         }
         let note = if cross_duplicate {
             "[Repeated read result: the identical path, offset and content are present in a receipt-bearing read in this request. Use that copy.]"
+        } else if duplicate && content.len() < 96 {
+            "[Repeated read result: use the later copy.]"
         } else if duplicate {
             "[Repeated read result: an identical full result occurs later in this request. Use that copy.]"
         } else {
@@ -611,13 +613,13 @@ mod tests {
     fn short_identical_search_results_are_pruned_without_losing_latest() {
         let mut body = json!({"tools":[{"type":"function","name":"tool_catalog"}],"input":[
             {"type":"function_call","name":"search_matches","call_id":"a","arguments":"{}"},
-            {"type":"function_call_output","call_id":"a","output":"no matches"},
+            {"type":"function_call_output","call_id":"a","output":"no matches in requested project source directory or matching files"},
             {"type":"function_call","name":"search_matches","call_id":"b","arguments":"{}"},
-            {"type":"function_call_output","call_id":"b","output":"no matches"}
+            {"type":"function_call_output","call_id":"b","output":"no matches in requested project source directory or matching files"}
         ]});
         compact_workspace_request(&mut body, 8000);
         assert!(value_str(&body["input"][1]["output"]).contains("Repeated read result"));
-        assert_eq!(body["input"][3]["output"], "no matches");
+        assert_eq!(body["input"][3]["output"], "no matches in requested project source directory or matching files");
     }
 
     #[test]
